@@ -1,5 +1,6 @@
-"""The look-up-only code check for built skills: the allowed modules, every refused rule,
-the known bypass shapes, the size cap and the file-list rule."""
+"""The code check for built skills (advice for the builder model; the sandbox is the
+lock): the allowed modules and carl, the sandbox messages, input and breakpoint, the
+size cap, syntax errors and the file-list rule."""
 
 import os
 import textwrap
@@ -16,18 +17,11 @@ from desk_buddy.skill_check import (
 )
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "skills"
+USE_FETCH = "won't work in the sandbox; use fetch() from carl instead"
 
 
 def problems(source: str) -> list[str]:
     return check_code(textwrap.dedent(source))
-
-
-def refused(source: str, *words: str) -> list[str]:
-    found = problems(source)
-    assert found, f"expected a problem for: {source!r}"
-    for word in words:
-        assert any(word in p for p in found), (word, found)
-    return found
 
 
 # --- allowed ---
@@ -47,102 +41,69 @@ def test_every_allowed_module_imports_cleanly(module):
         "import html.entities\n",
         "from xml.etree import ElementTree\n",
         "from xml.etree.ElementTree import fromstring\n",
-        "from urllib import request, parse\n",
-        "from http import client\n",
+        "from urllib import parse\n",
+        "from urllib.parse import urlencode, quote\n",
         "from email import utils\n",
-        "from os import environ, getenv, path\n",
-        "from os.path import join, dirname\n",
-        "from sys import stdin, stdout, stderr, exit, argv, version_info, maxsize\n",
+        "from os import environ, getenv, path, system\n",
+        "from sys import stdin, stdout, modules\n",
         "from json import loads as parse_json\n",
+        "from json import *\n",
+        "from __future__ import annotations\n",
+        "import carl\n",
+        "from carl import fetch, inputs, config, now\n",
+        "from carl import fetch, now, result\n",
     ],
 )
 def test_allowed_import_shapes(source):
     assert problems(source) == []
 
 
-def test_os_environ_getenv_and_path_are_allowed():
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class A(B):\n    def __init__(self):\n        super().__init__()\n",
+        "try:\n    pass\nexcept Exception as e:\n    name = type(e).__name__\n",
+        "class Lazy:\n    def __getattr__(self, name):\n        return name\n",
+        "x = {}.__class__.__name__\n",
+        "def main():\n    pass\n\nif __name__ == '__main__':\n    main()\n",
+        "import os\nos.system('x')\nos._exit(0)\n",
+        "import sys\nsys.modules\nx = sys\n",
+        "getattr(object(), 'x', None)\nsetattr\neval\nexec\n",
+        'open("x", "w")\n',
+        'from pathlib import Path\nPath("x").write_text("y")\n',
+        "s = 'a'.replace('a', 'b')\nitems = [1]\nitems.remove(1)\n",
+        "import random\nrandom._inst\n",
+    ],
+)
+def test_ordinary_code_the_old_rules_refused_now_passes(source):
+    """The sandbox makes these harmless (or makes them fail at run time)."""
+    assert problems(source) == []
+
+
+def test_an_html_parser_subclass_passes():
     assert (
         problems(
             """
-            import os
-            key = os.environ.get("SPORTS_API_KEY", "")
-            other = os.getenv("X")
-            os.environ["Y"] = "z"
-            here = os.path.join(os.path.dirname("a/b"), "c")
-            """
-        )
-        == []
-    )
+            from __future__ import annotations
+
+            from html.parser import HTMLParser
 
 
-def test_sys_allowed_attributes():
-    assert (
-        problems(
-            """
-            import sys
-            data = sys.stdin.read()
-            sys.stdout.write(data)
-            print("x", file=sys.stderr)
-            if sys.version_info >= (3, 12) and len(sys.argv) < sys.maxsize:
-                sys.exit(0)
-            """
-        )
-        == []
-    )
+            class TitleParser(HTMLParser):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.titles: list[str] = []
+                    self._inside = False
 
+                def handle_starttag(self, tag, attrs):
+                    self._inside = tag == "h2"
 
-def test_main_guard_and_ordinary_code_are_allowed():
-    assert (
-        problems(
-            """
-            import json
-            from dataclasses import dataclass
+                def handle_data(self, data):
+                    if self._inside:
+                        self.titles.append(data.strip())
 
-
-            @dataclass
-            class Item:
-                title: str
-                url: str
-
-
-            class Counter:
-                def __init__(self):
-                    self.count = 0
-
-                def __str__(self):
-                    return str(self.count)
-
-
-            async def nothing():
-                return None
-
-
-            def main():
-                total = 0
-
-                def bump():
-                    nonlocal total
-                    total += 1
-
-                bump()
-                squares = [n * n for n in range(3)]
-                key = lambda item: item.title
-                with open("config.json", encoding="utf-8") as f:
-                    config = json.load(f)
-                with open("config.json", "rb") as f:
-                    raw = f.read()
-                with open("config.json", mode="r") as f:
-                    f.read()
-                match config:
-                    case {"place": str(place)}:
-                        pass
-                    case _:
-                        pass
-                return total, squares, key, raw
-
-
-            if __name__ == "__main__":
-                main()
+                def __repr__(self) -> str:
+                    return f"{type(self).__name__}({len(self.titles)})"
             """
         )
         == []
@@ -153,52 +114,34 @@ def test_hello_time_example_passes():
     assert check_code((EXAMPLES / "hello-time" / "main.py").read_text(encoding="utf-8")) == []
 
 
-def test_morning_brief_example_is_refused_only_for_its_known_extras():
-    """The hand-written morning brief goes beyond the built-skill rules in a few known
-    ways; a built version (below) does without them."""
+def test_morning_brief_example_is_refused_only_for_its_imports():
+    """The hand-written morning brief fetches with urllib.request and uses threads; a
+    built version (below) fetches through carl."""
     found = check_code((EXAMPLES / "morning-brief" / "main.py").read_text(encoding="utf-8"))
-    text = "\n".join(found)
-    for expected in (
-        "importing ipaddress",
-        "importing concurrent.futures",
-        "__name__ isn't allowed",  # type(exc).__name__ (an attribute)
-        "__file__ isn't allowed",
-        "os._exit isn't allowed",
-        ".open isn't allowed",  # _OPENER.open(...)
-    ):
-        assert expected in text, (expected, found)
-    allowed_kinds = (
-        "importing ipaddress",
-        "importing concurrent.futures",
-        "__name__ isn't allowed",
-        "__file__ isn't allowed",
-        "os._exit isn't allowed",
-        ".open isn't allowed",
+    assert len(found) == 3, found
+    assert found[0].endswith(
+        "importing ipaddress won't work; a built skill uses carl and a few standard modules"
     )
-    for problem in found:
-        assert any(kind in problem for kind in allowed_kinds), problem
+    assert found[1].endswith(f"importing urllib.request {USE_FETCH}")
+    assert "importing concurrent.futures won't work" in found[2]
 
 
 BUILT_BRIEF = '''
 """Today's weather and a few headlines, built the way the skill builder will."""
 
+from __future__ import annotations
+
 import html
 import json
 import math
 import re
-import sys
-import time
 import unicodedata
-import urllib.error
 import urllib.parse
-import urllib.request
 from html.parser import HTMLParser
-from pathlib import Path
 from xml.etree import ElementTree
 
-USER_AGENT = "desk-buddy-built-skill"
-TIMEOUT_S = 8
-MAX_BYTES = 2_000_000
+from carl import config, fetch, inputs, now, result
+
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 
 
@@ -206,21 +149,9 @@ class SourceFailed(Exception):
     """A source couldn't be fetched or read."""
 
 
-class SafeRedirects(urllib.request.HTTPRedirectHandler):
-    max_redirections = 3
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
-            raise SourceFailed("redirect refused")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-urllib.request.install_opener(urllib.request.build_opener(SafeRedirects()))
-
-
 class TitleParser(HTMLParser):
-    def reset(self):
-        super().reset()
+    def __init__(self):
+        super().__init__()
         self.titles = []
         self.inside = False
 
@@ -239,27 +170,13 @@ def clean(text, limit=110):
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def fetch(url):
-    deadline = time.monotonic() + TIMEOUT_S
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-            chunks, size = [], 0
-            while True:
-                if time.monotonic() > deadline:
-                    raise SourceFailed("too slow")
-                chunk = response.read1(65536)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_BYTES:
-                    raise SourceFailed("too big")
-                chunks.append(chunk)
-    except SourceFailed:
-        raise
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise SourceFailed(str(exc)) from None
-    return b"".join(chunks)
+def get(url, headers=None):
+    reply = fetch(url, headers=headers)
+    if "error" in reply:
+        raise SourceFailed(reply["error"])
+    if reply["status"] != 200:
+        raise SourceFailed(f"status {reply['status']}")
+    return reply["text"]
 
 
 def weather(place):
@@ -268,11 +185,11 @@ def weather(place):
             "latitude": f"{place['latitude']:.4f}",
             "longitude": f"{place['longitude']:.4f}",
             "daily": "temperature_2m_max,temperature_2m_min",
-            "timezone": "auto",
+            "timezone": now["tz"],
             "forecast_days": 1,
         }
     )
-    data = json.loads(fetch(f"{FORECAST_URL}?{query}"))
+    data = json.loads(get(f"{FORECAST_URL}?{query}&apikey={{{{WEATHER_KEY}}}}"))
     daily = data.get("daily") or {}
     high = daily.get("temperature_2m_max", [None])[0]
     low = daily.get("temperature_2m_min", [None])[0]
@@ -282,7 +199,7 @@ def weather(place):
 
 
 def headlines(url, count):
-    root = ElementTree.fromstring(fetch(url))
+    root = ElementTree.fromstring(get(url, {"Accept": "application/rss+xml"}))
     items = []
     for el in root.iter():
         if el.tag.rsplit("}", 1)[-1] in ("item", "entry"):
@@ -294,17 +211,8 @@ def headlines(url, count):
 
 
 def main():
-    try:
-        inputs = json.load(sys.stdin)
-    except ValueError:
-        inputs = {}
-    section = inputs.get("section", "all") if isinstance(inputs, dict) else "all"
-    try:
-        config = json.loads(Path("config.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        print(f"config.json: {exc}", file=sys.stderr)
-        return 2
-    parts, pages = [], []
+    section = inputs.get("section", "all")
+    parts, pages = [f"Good morning; it's {now['local'][11:16]}."], []
     try:
         if section in ("all", "weather"):
             parts.append(weather(config["place"]))
@@ -312,15 +220,13 @@ def main():
             for n, item in enumerate(headlines(config["feeds"]["world"], 3), start=1):
                 parts.append(f"{n}. {item['title']}")
                 pages.append(item)
-    except SourceFailed as exc:
-        print(f"source: {exc}", file=sys.stderr)
-        return 1
-    sys.stdout.write(json.dumps({"text": " ".join(parts), "pages": pages}) + "\\n")
-    return 0
+    except (SourceFailed, KeyError, ValueError) as exc:
+        result(f"I couldn't get the brief ({type(exc).__name__}).")
+        return
+    result({"text": " ".join(parts), "pages": pages})
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+main()
 '''
 
 
@@ -328,285 +234,123 @@ def test_a_realistic_built_skill_passes():
     assert check_code(BUILT_BRIEF) == []
 
 
-# --- imports refused ---
+# --- imports that won't work in the sandbox ---
 
 
 @pytest.mark.parametrize(
-    ("source", "word"),
+    ("source", "module"),
     [
-        ("import subprocess\n", "importing subprocess"),
-        ("import socket\n", "importing socket"),
-        ("import ctypes\n", "importing ctypes"),
-        ("import shutil\n", "importing shutil"),
-        ("import importlib\n", "importing importlib"),
-        ("import importlib.util\n", "importing importlib.util"),
-        ("from importlib import import_module\n", "importing importlib"),
-        ("import multiprocessing\n", "importing multiprocessing"),
-        ("import http.server\n", "importing http.server"),
-        ("from http import server\n", "importing http"),
-        ("import socketserver\n", "importing socketserver"),
-        ("import urllib\n", "importing urllib"),
-        ("import urllib.robotparser\n", "importing urllib.robotparser"),
-        ("import xml.sax\n", "importing xml.sax"),
-        ("import email\n", "importing email"),
-        ("import builtins\n", "importing builtins"),
-        ("import os.sys\n", "importing os.sys"),
-        ("import ipaddress\n", "importing ipaddress"),
-        ("from __future__ import annotations\n", "importing __future__"),
-        ("from . import helper\n", "relative imports"),
-        ("from .helper import x\n", "relative imports"),
-        ("from json import *\n", "import *"),
-        ("from os.path import *\n", "import *"),
-        ("import json, subprocess\n", "importing subprocess"),
+        ("import urllib.request\n", "urllib.request"),
+        ("import urllib\n", "urllib"),
+        ("import urllib.error\n", "urllib.error"),
+        ("from urllib import request\n", "urllib.request"),
+        ("from urllib.request import urlopen\n", "urllib.request"),
+        ("import http\n", "http"),
+        ("import http.client\n", "http.client"),
+        ("import http.server\n", "http.server"),
+        ("from http import client\n", "http"),
+        ("import ssl\n", "ssl"),
+        ("import socket\n", "socket"),
+        ("import requests\n", "requests"),
+        ("import httpx\n", "httpx"),
+        ("import aiohttp\n", "aiohttp"),
+        ("from requests import get\n", "requests"),
     ],
 )
-def test_refused_imports(source, word):
-    found = refused(source, word)
-    assert found[0].startswith("line 1: ")
+def test_network_modules_point_at_fetch(source, module):
+    assert problems(source) == [f"line 1: importing {module} {USE_FETCH}"]
 
 
-def test_import_message_is_actionable():
-    found = problems("import json\n\n\nimport subprocess\n")
-    assert found == [
-        "line 4: importing subprocess isn't allowed; built skills can only look things up"
+def test_from_urllib_names_each_refused_submodule():
+    assert problems("from urllib import parse, request, error\n") == [
+        f"line 1: importing urllib.error {USE_FETCH}",
+        f"line 1: importing urllib.request {USE_FETCH}",
     ]
 
 
-# --- names refused ---
-
-
 @pytest.mark.parametrize(
-    "name",
+    ("source", "module"),
     [
-        "eval",
-        "exec",
-        "compile",
-        "__import__",
-        "getattr",
-        "setattr",
-        "delattr",
-        "globals",
-        "locals",
-        "vars",
-        "breakpoint",
-        "input",
-        "memoryview",
-        "help",
+        ("import subprocess\n", "subprocess"),
+        ("import ctypes\n", "ctypes"),
+        ("import multiprocessing\n", "multiprocessing"),
+        ("import shutil\n", "shutil"),
+        ("import importlib\n", "importlib"),
+        ("import importlib.util\n", "importlib.util"),
+        ("from subprocess import run\n", "subprocess"),
     ],
 )
-def test_refused_names(name):
-    refused(f"x = {name}\n", name)
-    refused(f"{name}('1')\n", name)
-
-
-@pytest.mark.parametrize(
-    "attr",
-    [
-        "system",
-        "popen",
-        "spawnv",
-        "spawnl",
-        "execv",
-        "execvp",
-        "startfile",
-        "unlink",
-        "rmdir",
-        "rename",
-        "mkdir",
-        "makedirs",
-        "touch",
-        "chmod",
-        "symlink_to",
-        "hardlink_to",
-        "write_text",
-        "write_bytes",
-        "modules",
-        "_getframe",
-        "addaudithook",
-        "open",
-        "urlretrieve",
-        "attrgetter",
-        "methodcaller",
-        "get_field",
-        "get_type_hints",
-        "singledispatch",
-        "socket",
-        "os",
-        "sys",
-        "builtins",
-        "types",
-        "inspect",
-        "tempfile",
-        "_os",
-        "gi_frame",
-        "f_globals",
-        "f_builtins",
-        "co_code",
-        "tb_frame",
-    ],
-)
-def test_refused_attributes_on_any_object(attr):
-    refused(f"thing = object()\nthing.{attr}\n", f".{attr} isn't allowed")
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "from urllib.request import urlretrieve\n",
-        "from urllib.request import socket\n",
-        "from operator import attrgetter\n",
-        "from typing import get_type_hints\n",
-        "from functools import singledispatch\n",
-        "from collections import _sys\n",
-        "from random import _os\n",
-        "from json import __builtins__\n",
-    ],
-)
-def test_refused_names_imported_from_allowed_modules(source):
-    refused(source, "line 1: importing")
-
-
-def test_str_replace_and_list_remove_are_allowed():
-    assert problems("s = 'a'.replace('a', 'b')\nitems = [1]\nitems.remove(1)\n") == []
-
-
-# --- request bodies (built skills only fetch) ---
-
-SENDING = "sending data isn't allowed; built skills only fetch (GET)"
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "import urllib.request\nurllib.request.urlopen(url, data=b'x')\n",
-        "import urllib.request\nurllib.request.urlopen(url, b'x')\n",
-        "import urllib.request\nurllib.request.urlopen(url, None, 5)\n",
-        "import urllib.request\nurllib.request.urlopen(url, **options)\n",
-        "import urllib.request\nurllib.request.urlopen(url, method='POST')\n",
-        "from urllib.request import urlopen\nurlopen(url, data=b'x')\n",
-        "from urllib.request import urlopen as fetch_it\nfetch_it(url, b'x')\n",
-        "import urllib.request\nurllib.request.Request(url, data=b'x')\n",
-        "import urllib.request\nurllib.request.Request(url, b'x')\n",
-        "import urllib.request\nurllib.request.Request(url, method='POST')\n",
-        "import urllib.request\nurllib.request.Request(url, **options)\n",
-        "from urllib.request import Request\nRequest(url, b'x', {})\n",
-        "from urllib import request as r\nr.Request(url, method='PUT')\n",
-    ],
-)
-def test_request_bodies_are_refused(source):
+def test_process_modules_wont_work_in_the_sandbox(source, module):
     found = problems(source)
-    assert f"line 2: {SENDING}" in found, found
+    assert len(found) == 1
+    assert found[0].startswith(f"line 1: importing {module} won't work in the sandbox; ")
+    assert "fetch with carl" in found[0]
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("source", "module"),
     [
-        "import urllib.request\nurllib.request.urlopen(url)\n",
-        "import urllib.request\nurllib.request.urlopen(url, timeout=8)\n",
-        "import urllib.request\nurllib.request.Request(url, headers={'User-Agent': 'x'})\n",
-        "from urllib.request import Request, urlopen\nurlopen(Request(url), timeout=8)\n",
+        ("import zoneinfo\n", "zoneinfo"),
+        ("from zoneinfo import ZoneInfo\n", "zoneinfo"),
+        ("import tzdata\n", "tzdata"),
     ],
 )
-def test_plain_fetches_are_allowed(source):
-    assert problems(source) == []
-
-
-# --- dunders ---
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "().__class__.__bases__\n",
-        "x = __builtins__\n",
-        "x = {}\nx.__dict__\n",
-        "x = __file__\n",
-        "x = __spec__\n",
-        "__name__ = 'y'\n",
-        "type(x).__name__\n",
-        "(lambda: 0).__globals__\n",
-        "for __builtins__ in []: pass\n",
-        "match x:\n    case object(__class__=c): pass\n",
-        "match x:\n    case __builtins__: pass\n",
-    ],
-)
-def test_dunder_shapes_are_refused(source):
-    refused(source, "isn't allowed")
-
-
-def test_file_hint_points_at_config_json():
-    assert "Path('config.json')" in problems("x = __file__\n")[0]
-
-
-def test_main_guard_is_allowed():
-    assert problems("def main():\n    pass\n\nif __name__ == '__main__':\n    main()\n") == []
-
-
-# --- the known bypass shapes ---
+def test_zoneinfo_points_at_now(source, module):
+    assert problems(source) == [
+        f"line 1: {module} has no time zones in the sandbox; use now from carl "
+        "(local time, tz name and UTC offset)"
+    ]
 
 
 @pytest.mark.parametrize(
     ("source", "word"),
     [
-        ('import os\ngetattr(os, "sys" + "tem")("calc")\n', "getattr"),
-        ('import sys\nsys.modules["socket"]\n', "sys.modules"),
-        ("import urllib.request\nurllib.request.socket\n", ".socket"),
-        ("import urllib.request\nurllib.request.os.system('x')\n", ".os"),
-        ('open("x", "w")\n', "can't write files"),
-        ('open("x", "wb")\n', "can't write files"),
-        ('open("x", "r+")\n', "can't write files"),
-        ('open("x", "x")\n', "can't write files"),
-        ('open("x", mode="a")\n', "can't write files"),
-        ('m = "w"\nopen("x", m)\n', "constant"),
-        ('open("x", mode=m)\n', "constant"),
-        ('open("x", *["w"])\n', "*args"),
-        ('open("x", **{"mode": "w"})\n', "*args"),
-        ('o = open\no("x", "w")\n', "open can only be called directly"),
-        ('from pathlib import Path\nPath("x").write_text("y")\n', ".write_text"),
-        ('from pathlib import Path\nPath("x").open("w")\n', ".open"),
-        ('import io\nio.open("x", "w")\n', ".open"),
-        ('import io\nio.FileIO("x", "w")\n', ".FileIO"),
-        ('import gzip\ngzip.open("x", "wb")\n', ".open"),
-        ('import os\nos.system("x")\n', "os.system"),
-        ("import os\nos.kill(1, 9)\n", "os.kill"),
-        ("import os\nos._exit(0)\n", "os._exit"),
-        ('from os import system\nsystem("x")\n', "from os import system"),
-        ("from os import kill\n", "from os import kill"),
-        ('import os as o\no.system("x")\n', "o.system"),
-        ("import os as o\no.kill(1, 9)\n", "o.kill"),
-        ("import os.path\nos.kill(1, 9)\n", "os.kill"),
-        ("import os\nx = os\n", "can only be used as os.environ"),
-        ("import os\nprint(os)\n", "can only be used as os.environ"),
-        ("import sys\nsys.settrace(None)\n", "sys.settrace"),
-        ("import sys\nsys.path.append('x')\n", "sys.path"),
-        ("import sys as s\ns.modules\n", "s.modules"),
-        ("import sys\nx = sys\n", "can only be used"),
-        ("from sys import modules\n", "from sys import modules"),
-        ("from urllib import request as r\nr.socket\n", ".socket"),
-        ("import random\nrandom._os.kill(1, 9)\n", "._os"),
-        ("import collections\ncollections._sys.modules\n", "._sys"),
-        ("import gzip\ngzip.builtins.eval('1')\n", ".builtins"),
-        ("import typing\ntyping.types.CodeType\n", ".types"),
-        ("import operator\noperator.attrgetter('system')\n", ".attrgetter"),
-        ("import string\nstring.Formatter().get_field('0.x', [1], {})\n", ".get_field"),
-        ("def g():\n    yield\ng().gi_frame.f_builtins\n", ".gi_frame"),
-        (
-            "import urllib.request\nurllib.request.urlretrieve('https://a.b/c', 'x')\n",
-            "urlretrieve",
-        ),
-        ("import urllib.request\nurllib.request.URLopener()\n", "URLopener"),
-        (
-            "import urllib.request\nmatch urllib.request:\n    case object(socket=s): pass\n",
-            "matching on .socket",
-        ),
+        ("import ipaddress\n", "importing ipaddress"),
+        ("import builtins\n", "importing builtins"),
+        ("import xml.sax\n", "importing xml.sax"),
+        ("import email\n", "importing email"),
+        ("import urllib.robotparser\n", "importing urllib.robotparser"),
+        ("import carl.extra\n", "importing carl.extra"),
+        ("import carlton\n", "importing carlton"),
+        ("from xml.etree import ElementTree, ElementPath\n", "importing xml.etree"),
+        ("import json, subprocess\n", "importing subprocess"),
     ],
 )
-def test_known_bypass_shapes(source, word):
-    refused(source, word)
+def test_other_modules_are_refused(source, word):
+    found = problems(source)
+    assert len(found) == 1
+    assert found[0].startswith(f"line 1: {word} won't work")
 
 
-def test_open_without_a_mode_is_allowed():
-    assert problems('open("config.json")\nopen("config.json", "rt", encoding="utf-8")\n') == []
+@pytest.mark.parametrize("source", ["from . import helper\n", "from .helper import x\n"])
+def test_relative_imports_are_refused(source):
+    assert problems(source) == [
+        "line 1: relative imports won't work; a built skill is one file, main.py"
+    ]
+
+
+def test_import_message_names_its_line():
+    found = problems("import json\n\n\nimport socket\n")
+    assert found == [f"line 4: importing socket {USE_FETCH}"]
+
+
+# --- input and breakpoint ---
+
+
+def test_input_points_at_carl_inputs():
+    assert problems("x = input('name? ')\n") == [
+        "line 1: input won't work in the sandbox; read the inputs with from carl import inputs"
+    ]
+
+
+def test_breakpoint_is_refused():
+    assert problems("def f():\n    breakpoint()\n") == [
+        "line 2: breakpoint won't work in the sandbox; remove it"
+    ]
+
+
+def test_print_is_tolerated():
+    assert problems("print('debug')\n") == []
 
 
 # --- syntax, size and limits ---
@@ -639,12 +383,14 @@ def test_the_64_kb_cap_counts_utf8_bytes():
     assert "64 KB" in found[0]
 
 
-def test_problems_are_in_line_order_and_capped():
-    source = "".join(f"x{n} = eval\n" for n in range(MAX_PROBLEMS + 5))
-    found = check_code("import subprocess\n" + source)
+def test_problems_are_in_line_order_deduplicated_and_capped():
+    source = "".join(f"x{n} = input()\n" for n in range(MAX_PROBLEMS + 5))
+    found = check_code("import subprocess\nimport ssl; import ssl\n" + source)
     assert found[0].startswith("line 1: importing subprocess")
+    assert found[1] == f"line 2: importing ssl {USE_FETCH}"
+    assert found[2].startswith("line 3: input")
     assert len(found) == MAX_PROBLEMS + 1
-    assert found[-1] == "...and 6 more problems"
+    assert found[-1] == "...and 7 more problems"
 
 
 # --- check_files ---
