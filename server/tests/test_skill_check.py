@@ -409,11 +409,9 @@ def test_refused_names(name):
         "execv",
         "execvp",
         "startfile",
-        "remove",
         "unlink",
         "rmdir",
         "rename",
-        "replace",
         "mkdir",
         "makedirs",
         "touch",
@@ -468,10 +466,49 @@ def test_refused_names_imported_from_allowed_modules(source):
     refused(source, "line 1: importing")
 
 
-def test_replace_and_remove_messages_suggest_a_way_round():
-    found = problems("s = 'a'.replace('a', 'b')\nitems = [1]\nitems.remove(1)\n")
-    assert "re.sub" in found[0]
-    assert "comprehension" in found[1]
+def test_str_replace_and_list_remove_are_allowed():
+    assert problems("s = 'a'.replace('a', 'b')\nitems = [1]\nitems.remove(1)\n") == []
+
+
+# --- request bodies (built skills only fetch) ---
+
+SENDING = "sending data isn't allowed; built skills only fetch (GET)"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import urllib.request\nurllib.request.urlopen(url, data=b'x')\n",
+        "import urllib.request\nurllib.request.urlopen(url, b'x')\n",
+        "import urllib.request\nurllib.request.urlopen(url, None, 5)\n",
+        "import urllib.request\nurllib.request.urlopen(url, **options)\n",
+        "import urllib.request\nurllib.request.urlopen(url, method='POST')\n",
+        "from urllib.request import urlopen\nurlopen(url, data=b'x')\n",
+        "from urllib.request import urlopen as fetch_it\nfetch_it(url, b'x')\n",
+        "import urllib.request\nurllib.request.Request(url, data=b'x')\n",
+        "import urllib.request\nurllib.request.Request(url, b'x')\n",
+        "import urllib.request\nurllib.request.Request(url, method='POST')\n",
+        "import urllib.request\nurllib.request.Request(url, **options)\n",
+        "from urllib.request import Request\nRequest(url, b'x', {})\n",
+        "from urllib import request as r\nr.Request(url, method='PUT')\n",
+    ],
+)
+def test_request_bodies_are_refused(source):
+    found = problems(source)
+    assert f"line 2: {SENDING}" in found, found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import urllib.request\nurllib.request.urlopen(url)\n",
+        "import urllib.request\nurllib.request.urlopen(url, timeout=8)\n",
+        "import urllib.request\nurllib.request.Request(url, headers={'User-Agent': 'x'})\n",
+        "from urllib.request import Request, urlopen\nurlopen(Request(url), timeout=8)\n",
+    ],
+)
+def test_plain_fetches_are_allowed(source):
+    assert problems(source) == []
 
 
 # --- dunders ---

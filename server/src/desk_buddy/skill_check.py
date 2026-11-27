@@ -15,6 +15,11 @@ that isn't in its manifest. The check makes the obvious ways fail early and clea
 `check_files` checks the folder itself: a built skill is only `skill.json`, `main.py`,
 an optional `config.json` and an optional `.env`, all regular files, with no folders and
 no links.
+
+Built skills only fetch: a call to anything named `...urlopen` or `...Request` (or a
+name imported as one) with a `data=` or `method=` keyword, a second positional argument
+(the body), or `**kwargs` is refused. The runtime guard will check request methods too
+if it can (Task 3 of the skill builder plan decides).
 """
 
 from __future__ import annotations
@@ -107,12 +112,12 @@ REFUSED_ATTRIBUTES: dict[str, str] = {
     "system": "",
     "popen": "",
     "startfile": "",
-    # files: writing, deleting, moving
-    "remove": "for a list, use a comprehension or del items[i]",
+    # files: writing, deleting, moving (not remove or replace: str.replace and
+    # list.remove are too common, os is limited to three attributes, and the runtime
+    # guard stops Path.replace)
     "unlink": "",
     "rmdir": "",
     "rename": "",
-    "replace": "for text, use re.sub(re.escape(old), new, text)",
     "mkdir": "",
     "makedirs": "",
     "touch": "",
@@ -174,6 +179,11 @@ REFUSED_ATTRIBUTE_PREFIXES = (
     "co_",
 )
 WRITE_MODE_LETTERS = frozenset("wax+")
+
+# Calls that could send a request body: urlopen(url, data) and Request(url, data).
+SENDER_SUFFIXES = ("urlopen", "Request")
+SENDER_KEYWORDS = frozenset({"data", "method"})
+SENDING = "sending data isn't allowed; built skills only fetch (GET)"
 
 
 def check_code(source: str) -> list[str]:
@@ -262,6 +272,7 @@ class _Checker:
         self.sys_names: set[str] = set()  # names bound to the sys module
         self.attribute_bases: set[int] = set()  # ids of nodes that are X in X.attr
         self.callees: set[int] = set()  # ids of nodes that are f in f(...)
+        self.sender_names: set[str] = set()  # urlopen or Request imported under a name
 
     def add(self, node: ast.AST, message: str) -> None:
         line = getattr(node, "lineno", 1)
@@ -275,6 +286,10 @@ class _Checker:
                 self.attribute_bases.add(id(node.value))
             elif isinstance(node, ast.Call):
                 self.callees.add(id(node.func))
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name.endswith(SENDER_SUFFIXES):
+                        self.sender_names.add(alias.asname or alias.name)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.asname is None:
@@ -393,7 +408,20 @@ class _Checker:
         if problem:
             self.add(node, problem)
 
+    def is_sender(self, func: ast.expr) -> bool:
+        if isinstance(func, ast.Attribute):
+            return func.attr.endswith(SENDER_SUFFIXES)
+        if isinstance(func, ast.Name):
+            return func.id.endswith(SENDER_SUFFIXES) or func.id in self.sender_names
+        return False
+
     def check_call(self, node: ast.Call) -> None:
+        if self.is_sender(node.func):
+            if len(node.args) > 1 or any(
+                kw.arg is None or kw.arg in SENDER_KEYWORDS for kw in node.keywords
+            ):
+                self.add(node, SENDING)
+            return
         if not (isinstance(node.func, ast.Name) and node.func.id == "open"):
             return
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
