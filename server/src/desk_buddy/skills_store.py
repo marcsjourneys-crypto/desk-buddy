@@ -33,6 +33,7 @@ from desk_buddy.apps_store import AppEntry, Bookmark, check_names
 from desk_buddy.config import app_data_dir
 from desk_buddy.personality_store import LINE_BREAKERS
 from desk_buddy.settings_store import write_json_atomic
+from desk_buddy.tools.urls import is_public_host
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,10 @@ MAX_INPUT_DESCRIPTION = 200
 MAX_TEXT_LENGTH, DEFAULT_TEXT_LENGTH = 500, 300
 MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S = 120, 30
 TOOL_PREFIX = "skill_"
+MAX_SITES = 5  # hosts a built skill may fetch from
+MAX_KEYS = 2  # keys a built skill may read from its .env
+MAX_KEY_WHERE = 200
+MAX_HOST = 253
 # The name of the free-text value in a run's stdin JSON, so no choice may use it.
 TEXT_KEY = "text"
 
@@ -58,6 +63,11 @@ SLUG = re.compile(r"[a-z0-9-]{1,40}")
 CHOICE_NAME = re.compile(r"[a-z_]{1,20}")
 OPTION = re.compile(r"[a-z0-9 _-]{1,40}")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]{2,39}")
+# Lowercase ASCII labels of letters, digits and inner hyphens, at least two of them; the
+# last one not all digits, so no IP address passes.
+HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+HOST = re.compile(rf"(?:{HOST_LABEL}\.)+(?=[a-z0-9-]*[a-z-]){HOST_LABEL}")
 
 # Folders the fingerprint (and so a skill) never looks into, besides dot-folders.
 SKIPPED_DIRS = frozenset({".venv", "__pycache__"})
@@ -74,11 +84,23 @@ RESERVED_NAMES = frozenset(
 )
 
 MANIFEST_KEYS = frozenset(
-    {"name", "spoken_names", "description", "inputs", "needs_yes", "pages", "timeout_seconds"}
+    {
+        "name",
+        "spoken_names",
+        "description",
+        "inputs",
+        "needs_yes",
+        "pages",
+        "timeout_seconds",
+        "built",
+        "sites",
+        "keys",
+    }
 )
 INPUTS_KEYS = frozenset({"choices", "text"})
 CHOICE_KEYS = frozenset({"options", "description", "default"})
 TEXT_KEYS = frozenset({"description", "max_length", "required"})
+KEY_SPEC_KEYS = frozenset({"name", "where"})
 
 INVALID = "invalid"
 AVAILABLE = "available"  # valid, not approved
@@ -118,6 +140,15 @@ class TextInput:
 
 
 @dataclass(frozen=True)
+class KeySpec:
+    """A key a built skill reads from its .env: its name and where to get one (text for
+    the card, never a link)."""
+
+    name: str
+    where: str
+
+
+@dataclass(frozen=True)
 class Manifest:
     name: str
     spoken_names: tuple[str, ...]
@@ -128,6 +159,10 @@ class Manifest:
     timeout_seconds: int = DEFAULT_TIMEOUT_S
     # stdout is JSON: {"text": ..., "pages": [{"title", "url"}]} (pages CARL may open)
     pages: bool = False
+    # Written by the skill builder: may only look things up, from `sites`, with `keys`.
+    built: bool = False
+    sites: tuple[str, ...] = ()
+    keys: tuple[KeySpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -254,6 +289,18 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
     timeout = _int(
         p, raw.get("timeout_seconds", DEFAULT_TIMEOUT_S), "timeout_seconds", 1, MAX_TIMEOUT_S
     )
+    built = _bool(p, raw.get("built", False), "built")
+    sites: tuple[str, ...] = ()
+    keys: tuple[KeySpec, ...] = ()
+    if built:
+        sites = _sites(p, raw.get("sites"))
+        keys = _keys(p, raw.get("keys", []))
+        if needs_yes:
+            p.add("needs_yes", "A built skill only looks things up, and look-ups need no yes.")
+    else:
+        for key in ("sites", "keys"):
+            if key in raw:
+                p.add(key, 'Only a built skill ("built": true) can have this.')
     if p.errors:
         return None, tuple(p.errors)
     manifest = Manifest(
@@ -265,6 +312,9 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
         needs_yes=needs_yes,
         timeout_seconds=timeout,
         pages=pages,
+        built=built,
+        sites=sites,
+        keys=keys,
     )
     return manifest, ()
 
@@ -417,6 +467,62 @@ def _text_input(p: _Problems, value: Any) -> TextInput | None:
     if len(p.errors) > before:
         return None
     return TextInput(description, max_length, required)
+
+
+def _sites(p: _Problems, value: Any) -> tuple[str, ...]:
+    """A built skill's hosts: 1 to MAX_SITES public host names, each once."""
+    where = "sites"
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_SITES:
+        p.add(where, f"Required: a list of 1 to {MAX_SITES} site names, like api.example.com.")
+        return ()
+    sites: list[str] = []
+    for i, host in enumerate(value):
+        at = f"{where}.{i}"
+        if not isinstance(host, str) or len(host) > MAX_HOST or not HOST.fullmatch(host):
+            p.add(
+                at,
+                "A site must be a host name only, like api.example.com: lowercase letters, "
+                "digits, dots and -, with no address, port or *.",
+            )
+        elif not is_public_host(f"https://{host}/"):
+            p.add(at, "A site must be on the internet, not this computer or the local network.")
+        elif host in sites:
+            p.add(at, f"The site {host!r} is there twice.")
+        else:
+            sites.append(host)
+    return tuple(sites)
+
+
+def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
+    """A built skill's keys: at most MAX_KEYS of {"name", "where"}, each name once."""
+    where = "keys"
+    if not isinstance(value, list):
+        p.add(where, 'This must be a list: [{"name": "API_KEY", "where": "..."}].')
+        return ()
+    if len(value) > MAX_KEYS:
+        p.add(where, f"At most {MAX_KEYS} keys.")
+        return ()
+    keys: list[KeySpec] = []
+    for i, spec in enumerate(value):
+        at = f"{where}.{i}"
+        if not isinstance(spec, Mapping):
+            p.add(at, 'This must be an object: {"name": "API_KEY", "where": "..."}.')
+            continue
+        before = len(p.errors)
+        _unknown_keys(p, spec, KEY_SPEC_KEYS, at)
+        name = spec.get("name")
+        if not isinstance(name, str) or not KEY_NAME.fullmatch(name):
+            p.add(
+                f"{at}.name",
+                "A key's name must be 3-40 capital letters, digits and _, starting with a "
+                "letter, like SPORTS_API_KEY.",
+            )
+        elif any(k.name == name for k in keys):
+            p.add(f"{at}.name", f"The key {name!r} is there twice.")
+        where_text = _one_line(p, spec.get("where"), f"{at}.where", MAX_KEY_WHERE, required=True)
+        if len(p.errors) == before:
+            keys.append(KeySpec(name, where_text))
+    return tuple(keys)
 
 
 # --- the fingerprint ---

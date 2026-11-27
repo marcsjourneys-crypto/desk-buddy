@@ -17,6 +17,7 @@ from desk_buddy.skills_store import (
     MAX_APPROVED,
     MAX_MANIFEST_BYTES,
     Choice,
+    KeySpec,
     SkillsStore,
     TextInput,
     check_manifest,
@@ -350,6 +351,154 @@ def test_timeout_seconds(value, good):
         assert ok(manifest(timeout_seconds=value)).timeout_seconds == value
     else:
         assert "timeout_seconds" in errors_of(manifest(timeout_seconds=value))
+
+
+# --- built skills: built, sites and keys ---
+
+
+def built(**changes):
+    base = {"built": True, "sites": ["api.example.com"]}
+    base.update(changes)
+    return manifest(**base)
+
+
+def test_a_manifest_without_the_built_fields_is_unchanged():
+    m = ok(manifest())
+    assert m.built is False and m.sites == () and m.keys == ()
+
+
+def test_a_built_manifest_with_sites_and_keys():
+    m = ok(
+        built(
+            sites=["api.example.com", "www.example.gov.uk"],
+            keys=[
+                {"name": "SPORTS_API_KEY", "where": "Sign up free at example.com/keys."},
+                {"name": "ABC", "where": "  From the account page.  "},
+            ],
+            pages=True,
+        )
+    )
+    assert m.built is True and m.pages is True and m.needs_yes is False
+    assert m.sites == ("api.example.com", "www.example.gov.uk")
+    assert m.keys == (
+        KeySpec("SPORTS_API_KEY", "Sign up free at example.com/keys."),
+        KeySpec("ABC", "From the account page."),
+    )
+
+
+def test_built_with_no_keys_and_false_needs_yes():
+    m = ok(built(needs_yes=False))
+    assert m.keys == () and m.sites == ("api.example.com",)
+
+
+@pytest.mark.parametrize("value", [1, 0, "true", None])
+def test_built_is_a_real_boolean(value):
+    assert "built" in errors_of(manifest(built=value))
+
+
+def test_built_false_is_the_same_as_leaving_it_out():
+    assert ok(manifest(built=False)) == ok(manifest())
+
+
+def test_a_built_skill_needs_sites():
+    assert "sites" in errors_of(built(sites=...))
+    assert "sites" in errors_of(built(sites=[]))
+    assert "sites" in errors_of(built(sites="api.example.com"))
+
+
+def test_sites_and_keys_are_only_for_built_skills():
+    assert "sites" in errors_of(manifest(sites=["api.example.com"]))
+    assert "sites" in errors_of(manifest(built=False, sites=["api.example.com"]))
+    keys = [{"name": "API_KEY", "where": "here"}]
+    assert "keys" in errors_of(manifest(keys=keys))
+
+
+def test_a_built_skill_can_t_need_a_yes():
+    errors = errors_of(built(needs_yes=True))
+    assert "look-ups" in errors["needs_yes"]
+
+
+def test_one_to_five_sites():
+    five = [f"s{i}.example.com" for i in range(5)]
+    assert ok(built(sites=five)).sites == tuple(five)
+    assert "sites" in errors_of(built(sites=[*five, "s5.example.com"]))
+
+
+def test_a_site_only_once():
+    assert "sites.1" in errors_of(built(sites=["api.example.com", "api.example.com"]))
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "API.example.com",  # uppercase
+        "93.184.216.34",  # an IP address
+        "127.0.0.1",
+        "api.example.com:443",  # a port
+        "*.example.com",  # a wildcard
+        "example",  # no dot
+        "api.example.com.",  # a trailing dot
+        ".example.com",  # a leading dot
+        "api..example.com",  # an empty label
+        "exämple.com",  # not ASCII
+        "xn--exmple-cua.com/path",
+        "https://api.example.com",
+        "",
+        "localhost",
+        "router.lan",
+        "foo.local",
+        "printer.home.arpa",
+        "x" * 254 + ".com",
+        5,
+        None,
+    ],
+)
+def test_bad_sites(host):
+    assert "sites.0" in errors_of(built(sites=[host]))
+
+
+@pytest.mark.parametrize("host", ["a.co", "www.example.gov.uk", "my-api.example.com", "x1.io"])
+def test_good_sites(host):
+    assert ok(built(sites=[host])).sites == (host,)
+
+
+@pytest.mark.parametrize("name", ["ABC", "SPORTS_API_KEY", "K2_X", "A" + "B" * 39])
+def test_good_key_names(name):
+    assert ok(built(keys=[{"name": name, "where": "x"}])).keys[0].name == name
+
+
+@pytest.mark.parametrize(
+    "name", ["AB", "api_key", "1ABC", "_ABC", "A-B-C", "A" + "B" * 40, "ÄBC", 5, None]
+)
+def test_bad_key_names(name):
+    assert "keys.0.name" in errors_of(built(keys=[{"name": name, "where": "x"}]))
+
+
+def test_at_most_two_keys():
+    three = [{"name": f"KEY_{i}", "where": "x"} for i in range(3)]
+    assert len(ok(built(keys=three[:2])).keys) == 2
+    assert "keys" in errors_of(built(keys=three))
+
+
+def test_a_key_name_only_once():
+    keys = [{"name": "API_KEY", "where": "x"}, {"name": "API_KEY", "where": "y"}]
+    assert "keys.1.name" in errors_of(built(keys=keys))
+
+
+@pytest.mark.parametrize("where", ["x" * 201, "two\nlines", "", "flip‮here", 3, None])
+def test_bad_key_where(where):
+    assert "keys.0.where" in errors_of(built(keys=[{"name": "API_KEY", "where": where}]))
+
+
+def test_key_where_is_at_most_200_characters():
+    assert ok(built(keys=[{"name": "API_KEY", "where": "x" * 200}])).keys[0].where == "x" * 200
+
+
+def test_key_entries_are_objects_with_known_keys():
+    bad = [{"name": "API_KEY", "where": "x", "url": "https://example.com"}]
+    assert "keys.0.url" in errors_of(built(keys=bad))
+    assert "keys.0" in errors_of(built(keys=["API_KEY"]))
+    assert "keys" in errors_of(built(keys={"name": "API_KEY"}))
 
 
 def test_the_manifest_file_itself():
