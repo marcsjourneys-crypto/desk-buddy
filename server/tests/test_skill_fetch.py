@@ -792,6 +792,16 @@ def test_a_raw_key_header_is_dropped_on_a_redirect_elsewhere():
     assert [h.get("X-Api-Key") for _, h in fetcher.sent] == [KEY, None]
 
 
+def test_a_same_place_redirect_carrying_another_sites_key_is_refused():
+    # The key belongs to OTHER; SITE redirects (on its own place) to an address with it.
+    m = manifest(keys=(KeySpec(KEY_NAME, "the other site", OTHER),))
+    fetcher = EchoFetcher({"/a": f"/b?k={KEY}"})
+    with pytest.raises(sf.FetchRefused) as info:
+        session(fetcher, m=m).fetch(f"https://{SITE}/a")
+    assert info.value.reason == f"the key {KEY_NAME} only goes to {OTHER}"
+    assert len(fetcher.sent) == 1
+
+
 def test_fetch_refusals_never_carry_the_key(caplog):
     caplog.set_level(logging.DEBUG)
     s = session(EchoFetcher())

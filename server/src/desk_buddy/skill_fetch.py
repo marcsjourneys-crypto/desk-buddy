@@ -697,6 +697,8 @@ class _KeyRules:
                 headers = {k: v for k, v in headers.items() if k.lower() not in self._secret}
                 if url_has_key:
                     raise FetchRefused("redirected with a key to another place")
+            # Even on the same place: a key's value goes only to that key's own site.
+            self._session._only_to_its_site(target.url, target.host)
         with_key = url_has_key or any(k.lower() in self._secret for k in headers)
         if with_key and target.scheme != "https":
             raise FetchRefused("keys only go over https")

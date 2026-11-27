@@ -485,6 +485,25 @@ def test_unknown_key():
     assert has(problems(raw), "fetch 3 url", "OTHER_KEY")
 
 
+def test_key_in_the_fragment():
+    raw = with_key_fetch("https://api.example.com/v1?q=1#k={{API_KEY}}")
+    assert has(problems(raw), "fetch 3 url", "API_KEY", "#")
+    raw = with_key_fetch("https://api.example.com/v1#{value.place}")  # a placeholder is fine
+    assert problems(raw) == []
+
+
+def test_long_names_are_cut_in_problems():
+    long = "Z" * 300
+    raw = good()
+    raw[long] = 1
+    raw["values"][long] = 1
+    raw["maps"][long + "m"] = {"a": "b"}
+    raw["fetch"][0]["headers"] = {long + "h": "1"}
+    found = problems(raw)
+    assert len(found) >= 4
+    assert all("Z" * 41 not in p for p in found)
+
+
 # --- headers ---
 
 
@@ -643,9 +662,25 @@ def test_folder_good(tmp_path):
     assert check_folder(write_skill(tmp_path / "t", **{".env": "API_KEY=x"})) == []
 
 
-def test_folder_refuses_main_py(tmp_path):
-    found = check_folder(write_skill(tmp_path / "s", **{"main.py": "print(1)"}))
-    assert has(found, "main.py")
+@pytest.mark.parametrize("name", ["main.py", "config.json"])
+def test_folder_refuses_code_and_config(tmp_path, name):
+    found = check_folder(write_skill(tmp_path / "s", **{name: "{}"}))
+    assert has(found, name, "isn't allowed")
+
+
+def test_folder_that_is_a_link(tmp_path):
+    real = write_skill(tmp_path / "real")
+    link = tmp_path / "s"
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))  # no admin rights needed
+    except (ImportError, OSError):
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("this system won't make a link")
+    assert has(check_folder(link), "folder", "link")
 
 
 def test_folder_refuses_a_subfolder(tmp_path):
