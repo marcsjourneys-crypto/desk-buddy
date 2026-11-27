@@ -1243,6 +1243,12 @@ def test_create_chat_wires_the_smart_model_and_both_prompts():
     assert THINK_HARDER_TEXT not in off._system()
 
 
+def test_create_chat_without_the_smart_switch_is_haiku_only():
+    off = create_chat(Settings(anthropic_api_key="k", smart_thinking=False))
+    assert off._smart_model is None and not off.smart_available
+    assert THINK_HARDER_TEXT not in off._system()
+
+
 def test_create_chat_drops_the_rule_once_the_smart_model_is_blocked(monkeypatch):
     chat = create_chat(Settings(anthropic_api_key="k"))
     monkeypatch.setattr(llm_module, "_smart_blocked", {"claude-sonnet-5-5"})

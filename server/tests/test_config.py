@@ -538,6 +538,20 @@ def test_smart_model_off_turns_it_off(raw):
     assert s.smart_model == ""
 
 
+def test_the_smart_switch_is_on_by_default_and_off_means_haiku_only():
+    s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k"})
+    assert s.smart_thinking and s.active_smart_model == "claude-sonnet-5-5"
+    s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "SMART_THINKING": "off"})
+    assert s.smart_model == "claude-sonnet-5-5" and s.active_smart_model == ""
+    s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "SMART_MODEL": "off"})
+    assert s.smart_thinking and s.active_smart_model == ""
+
+
+def test_a_bad_smart_switch_is_a_clear_error():
+    with pytest.raises(ConfigError, match="SMART_THINKING"):
+        load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "SMART_THINKING": "maybe"})
+
+
 def test_a_valid_smart_model_id_is_kept():
     s = load_settings(
         env_path=None, environ={"ANTHROPIC_API_KEY": "k", "SMART_MODEL": "claude-opus-5-5"}

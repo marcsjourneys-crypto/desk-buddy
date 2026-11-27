@@ -731,6 +731,7 @@ def create_chat(
     if settings.llm_provider == "anthropic":
         # Haiku's prompt has the think_harder rule while the smart model is on and not
         # blocked (read per request); the smart model and any fallback get the plain one.
+        smart = settings.active_smart_model
         return ClaudeChat(
             anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key),
             model=settings.llm_model,
@@ -739,10 +740,10 @@ def create_chat(
                 settings,
                 tools,
                 personality(),
-                think_harder=bool(settings.smart_model) and not smart_blocked(settings.smart_model),
+                think_harder=bool(smart) and not smart_blocked(smart),
             ),
             plain_system=lambda: prompt_for(settings, tools, personality(), think_harder=False),
-            smart_model=settings.smart_model or None,
+            smart_model=smart or None,
             tools=tools,
             web_search_max=settings.web_search_max if settings.web_search else None,
             location=lambda: personality().about.location,

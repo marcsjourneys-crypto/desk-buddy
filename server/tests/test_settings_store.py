@@ -219,6 +219,23 @@ def test_the_smart_model_is_in_the_thinking_group_right_after_brain(store):
     assert groups[groups.index("Brain") + 1] == "Thinking"
 
 
+def test_the_smart_switch_comes_first_in_the_thinking_group(store):
+    keys = [e["key"] for e in store.view() if e["group"] == "Thinking"]
+    assert keys == ["SMART_THINKING", "SMART_MODEL"]
+    item = entry(store, "SMART_THINKING")
+    assert (item["kind"], item["applies"], item["value"]) == ("switch", "next question", True)
+
+
+def test_the_smart_switch_turns_it_off_and_keeps_the_model(store):
+    settings, errors = store.update({"SMART_MODEL": "claude-opus-5-5"})
+    settings, errors = store.update({"SMART_THINKING": "off"})
+    assert errors == {}
+    assert settings.smart_thinking is False and settings.active_smart_model == ""
+    assert entry(store, "SMART_MODEL")["value"] == "claude-opus-5-5"  # kept for turning on
+    settings, _ = store.update({"SMART_THINKING": "on"})
+    assert settings.active_smart_model == "claude-opus-5-5"
+
+
 def test_the_smart_model_can_be_turned_off_on_the_dashboard(store):
     settings, errors = store.update({"SMART_MODEL": "off"})
     assert errors == {}

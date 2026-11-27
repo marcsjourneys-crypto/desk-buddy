@@ -268,6 +268,7 @@ _CHAT_SETTINGS = (
     "llm_model",
     "llm_effort",
     "smart_model",
+    "smart_thinking",
     "obsidian_vault_path",
     "obsidian_daily_folder",
     "obsidian_ideas_folder",

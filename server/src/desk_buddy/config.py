@@ -23,6 +23,7 @@ ENV_KEYS = (
     "LLM_MODEL",
     "LLM_EFFORT",
     "SMART_MODEL",
+    "SMART_THINKING",
     "STT_MODEL",
     "STT_DEVICE",
     "STT_COMPUTE_TYPE",
@@ -68,6 +69,7 @@ DASHBOARD_KEYS = frozenset(
         "LLM_MODEL",
         "LLM_EFFORT",
         "SMART_MODEL",
+        "SMART_THINKING",
         "STT_MODEL",
         "STT_DEVICE",
         "STT_COMPUTE_TYPE",
@@ -132,6 +134,7 @@ class Settings:
     llm_model: str = "claude-haiku-5-5"
     llm_effort: str = "low"
     smart_model: str = "claude-sonnet-5-5"  # for hard questions; "" = off (Haiku only)
+    smart_thinking: bool = True  # the dashboard's switch; off = Haiku only
     stt_model: str = "base.en"
     stt_device: str = "cpu"
     stt_compute_type: str = "int8"
@@ -161,6 +164,11 @@ class Settings:
     wake_threshold: float | None = None  # blank: the robot's own (NVS) threshold
     follow_up_seconds: float = 5.0  # listening after a hands-free reply; 0 = off
     wake_end_silence: float = 0.8  # silence that ends a hands-free question
+
+    @property
+    def active_smart_model(self) -> str:
+        """The model for hard questions in use: "" when the switch is off or it's "off"."""
+        return self.smart_model if self.smart_thinking else ""
 
 
 def parse_env_file(text: str) -> dict[str, str]:
@@ -303,6 +311,7 @@ def _load(
         llm_model=_matching(get, "LLM_MODEL", Settings.llm_model, _LLM_MODEL),
         llm_effort=effort,
         smart_model=_smart_model(get),
+        smart_thinking=_switch(get, "SMART_THINKING", Settings.smart_thinking),
         stt_model=_stt_model(get),
         stt_device=device,
         stt_compute_type=_choice(
