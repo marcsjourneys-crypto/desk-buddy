@@ -413,6 +413,21 @@ def test_sites_and_keys_are_only_for_built_skills():
     assert "keys" in errors_of(manifest(keys=keys))
 
 
+def test_a_bad_built_value_is_the_only_error_about_sites_and_keys():
+    errors = errors_of(
+        manifest(built="yes", sites=["api.example.com"], keys=[{"name": "API_KEY", "where": "x"}])
+    )
+    assert set(errors) == {"built"}
+
+
+def test_keys_null_on_a_built_skill_must_be_a_list():
+    assert "must be a list" in errors_of(built(keys=None))["keys"]
+
+
+def test_unknown_keys_are_refused_on_a_built_manifest_too():
+    assert "colour" in errors_of(built(colour="red"))
+
+
 def test_a_built_skill_can_t_need_a_yes():
     errors = errors_of(built(needs_yes=True))
     assert "look-ups" in errors["needs_yes"]
@@ -449,6 +464,12 @@ def test_a_site_only_once():
         "foo.local",
         "printer.home.arpa",
         "x" * 254 + ".com",
+        "127.0.0.0x1",  # hex and numeric tricks
+        "0.0.0.0x0",
+        "1.2.3.04a",
+        "a.b1",  # a top-level name must be letters
+        "example.c",  # or at least two of them
+        "example.xn--",
         5,
         None,
     ],
@@ -457,9 +478,34 @@ def test_bad_sites(host):
     assert "sites.0" in errors_of(built(sites=[host]))
 
 
-@pytest.mark.parametrize("host", ["a.co", "www.example.gov.uk", "my-api.example.com", "x1.io"])
+@pytest.mark.parametrize(
+    "host", ["a.co", "www.example.gov.uk", "my-api.example.com", "x1.io", "example.xn--p1ai"]
+)
 def test_good_sites(host):
     assert ok(built(sites=[host])).sites == (host,)
+
+
+def test_punycode_sites_are_kept_as_written():
+    # Deliberate: the card shows the raw xn-- form, so a look-alike name is visible.
+    assert ok(built(sites=["xn--pple-43d.com"])).sites == ("xn--pple-43d.com",)
+
+
+def test_a_site_is_at_most_253_characters():
+    # Valid labels (61, 61, 61 and 63 characters), three dots and ".com": 253 in all.
+    host = ".".join(["a" * 61] * 3 + ["a" * 63]) + ".com"
+    assert len(host) == 253
+    assert ok(built(sites=[host])).sites == (host,)
+    longer = "b" + host
+    assert len(longer) == 254
+    assert "sites.0" in errors_of(built(sites=[longer]))
+
+
+@pytest.mark.parametrize("host", ["router.lan", "foo.local", "printer.home.arpa", "x.localhost"])
+def test_local_sites_get_the_local_network_message(host):
+    errors = errors_of(built(sites=[host]))
+    assert errors["sites.0"] == (
+        "A site must be on the internet, not this computer or the local network."
+    )
 
 
 @pytest.mark.parametrize("name", ["ABC", "SPORTS_API_KEY", "K2_X", "A" + "B" * 39])
@@ -472,6 +518,65 @@ def test_good_key_names(name):
 )
 def test_bad_key_names(name):
     assert "keys.0.name" in errors_of(built(keys=[{"name": name, "where": "x"}]))
+
+
+RESERVED_KEY = "This name is used by Windows, Python or CARL; pick another, like SPORTS_API_KEY."
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PATH",
+        "PATHEXT",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONIOENCODING",
+        "UV_CACHE_DIR",
+        "UV_PROJECT_ENVIRONMENT",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "PROGRAMFILES",
+        "PROGRAMFILES_X86",
+        "COMMONPROGRAMFILES",
+        "ANTHROPIC_API_KEY",
+        "ROBOT_TOKEN",
+        "YOUTUBE_API_KEY",
+        "SPOTIFY_CLIENT_ID",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+    ],
+)
+def test_key_names_windows_python_or_carl_use_are_refused(name):
+    errors = errors_of(built(keys=[{"name": name, "where": "x"}]))
+    assert errors["keys.0.name"] == RESERVED_KEY
+
+
+def test_every_clean_env_and_carl_name_is_refused_as_a_key():
+    from desk_buddy.config import ENV_KEYS
+    from desk_buddy.tools.skills import CLEAN_ENV_NAMES
+
+    for name in (*CLEAN_ENV_NAMES, *ENV_KEYS):
+        assert skills_store.reserved_key_name(name), name
+        assert skills_store.reserved_key_name(name.lower()), name
+
+
+@pytest.mark.parametrize("name", ["SPORTS_API_KEY", "OPENWEATHER_KEY", "PATHFINDER_KEY", "UVX"])
+def test_ordinary_key_names_still_pass(name):
+    assert ok(built(keys=[{"name": name, "where": "x"}])).keys[0].name == name
 
 
 def test_at_most_two_keys():

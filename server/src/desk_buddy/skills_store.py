@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from desk_buddy.apps_store import AppEntry, Bookmark, check_names
-from desk_buddy.config import app_data_dir
+from desk_buddy.config import ENV_KEYS, app_data_dir
 from desk_buddy.personality_store import LINE_BREAKERS
 from desk_buddy.settings_store import write_json_atomic
 from desk_buddy.tools.urls import is_public_host
@@ -64,10 +64,58 @@ CHOICE_NAME = re.compile(r"[a-z_]{1,20}")
 OPTION = re.compile(r"[a-z0-9 _-]{1,40}")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]{2,39}")
-# Lowercase ASCII labels of letters, digits and inner hyphens, at least two of them; the
-# last one not all digits, so no IP address passes.
+# Environment variables a built skill's key may not be named after (compared uppercased:
+# Windows names are case-insensitive): loading one from the skill's .env could change how
+# Windows, Python, uv or a TLS library behave, or pass for one of CARL's own settings.
+RESERVED_KEY_NAMES = frozenset(
+    {
+        # Windows (tools/skills.py's CLEAN_ENV_NAMES and the usual others)
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "COMPUTERNAME",
+        "USERNAME",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "COMSPEC",
+        "NO_PROXY",
+        # set by clean_env for every run
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "PYTHONNOUSERSITE",
+        "UV_PROJECT_ENVIRONMENT",
+        "PYTHONPYCACHEPREFIX",
+    }
+    | set(ENV_KEYS)  # CARL's own settings and secrets
+)
+RESERVED_KEY_PREFIXES = (
+    "PYTHON",
+    "UV_",
+    "SSL_",
+    "REQUESTS_",
+    "CURL_",
+    "PROGRAMFILES",
+    "COMMONPROGRAMFILES",
+)
+RESERVED_KEY_SUFFIXES = ("_PROXY",)
+# Lowercase ASCII labels of letters, digits and inner hyphens, at least two of them. The
+# last one is a real top-level name: 2+ letters or punycode, so no IP address or numeric
+# trick (127.0.0.0x1) passes.
 HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-HOST = re.compile(rf"(?:{HOST_LABEL}\.)+(?=[a-z0-9-]*[a-z-]){HOST_LABEL}")
+TOP_LABEL = r"(?:[a-z]{2,63}|xn--[a-z0-9-]{0,58}[a-z0-9])"
+HOST = re.compile(rf"(?:{HOST_LABEL}\.)+{TOP_LABEL}")
 
 # Folders the fingerprint (and so a skill) never looks into, besides dot-folders.
 SKIPPED_DIRS = frozenset({".venv", "__pycache__"})
@@ -289,15 +337,18 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
     timeout = _int(
         p, raw.get("timeout_seconds", DEFAULT_TIMEOUT_S), "timeout_seconds", 1, MAX_TIMEOUT_S
     )
-    built = _bool(p, raw.get("built", False), "built")
+    built_raw = raw.get("built", False)
+    built = _bool(p, built_raw, "built")
     sites: tuple[str, ...] = ()
     keys: tuple[KeySpec, ...] = ()
+    # A "built" that isn't true or false is the one error to fix first: sites and keys
+    # are only checked once it is.
     if built:
         sites = _sites(p, raw.get("sites"))
         keys = _keys(p, raw.get("keys", []))
         if needs_yes:
             p.add("needs_yes", "A built skill only looks things up, and look-ups need no yes.")
-    else:
+    elif isinstance(built_raw, bool):
         for key in ("sites", "keys"):
             if key in raw:
                 p.add(key, 'Only a built skill ("built": true) can have this.')
@@ -493,6 +544,17 @@ def _sites(p: _Problems, value: Any) -> tuple[str, ...]:
     return tuple(sites)
 
 
+def reserved_key_name(name: str) -> bool:
+    """Whether a key can't be named this: an environment variable Windows, Python, uv, a
+    TLS or proxy setting, or CARL itself uses (case-insensitively)."""
+    upper = name.upper()
+    return (
+        upper in RESERVED_KEY_NAMES
+        or upper.startswith(RESERVED_KEY_PREFIXES)
+        or upper.endswith(RESERVED_KEY_SUFFIXES)
+    )
+
+
 def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
     """A built skill's keys: at most MAX_KEYS of {"name", "where"}, each name once."""
     where = "keys"
@@ -516,6 +578,11 @@ def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
                 f"{at}.name",
                 "A key's name must be 3-40 capital letters, digits and _, starting with a "
                 "letter, like SPORTS_API_KEY.",
+            )
+        elif reserved_key_name(name):
+            p.add(
+                f"{at}.name",
+                "This name is used by Windows, Python or CARL; pick another, like SPORTS_API_KEY.",
             )
         elif any(k.name == name for k in keys):
             p.add(f"{at}.name", f"The key {name!r} is there twice.")
