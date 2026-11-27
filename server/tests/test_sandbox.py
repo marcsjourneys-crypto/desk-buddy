@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -17,14 +18,19 @@ from desk_buddy.sandbox import (
     MARKER,
     PROBE_CHECKS,
     PY_FLAGS,
+    WSAEACCES,
     Sandbox,
+    SandboxBusy,
     SandboxError,
     Status,
+    Verdict,
     command_line,
     copy_ignore,
+    desktop_sddl,
     empty_folder,
     env_block,
     grant_command,
+    judge_probe,
     probe_failures,
     remove_tree,
     sandbox_env,
@@ -32,7 +38,12 @@ from desk_buddy.sandbox import (
 )
 
 FAKE_SID = "S-1-15-2-1111-2222-3333-4444-5555-6666-7777"
+FOLDERS = ["the user's folder", "the server's folder"]
 ALL_BLOCKED = {name: {"ok": False, "error": "OSError", "code": 5} for name in PROBE_CHECKS}
+ALL_BLOCKED["public_ip"] = {"ok": False, "error": "PermissionError", "code": WSAEACCES}
+ALL_BLOCKED["appcontainer"] = {"ok": True, "value": 1}
+for _label in FOLDERS:
+    ALL_BLOCKED[f"folder:{_label}"] = {"ok": False, "error": "PermissionError", "code": 5}
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows links")
 
@@ -244,11 +255,68 @@ def test_the_grant_refuses_anything_but_an_appcontainer_sid(sid):
         grant_command(r"C:\x", sid)
 
 
-def test_probe_failures_names_every_hole_and_counts_missing_checks():
+def test_the_desktop_acl_names_only_carl_system_and_the_container():
+    sddl = desktop_sddl("S-1-12-1-111-222-333-444", FAKE_SID)
+    assert sddl == f"D:P(A;;GA;;;S-1-12-1-111-222-333-444)(A;;GA;;;SY)(A;;GA;;;{FAKE_SID})"
+    with pytest.raises(ValueError):
+        desktop_sddl("WD", FAKE_SID)  # Everyone
+    with pytest.raises(ValueError):
+        desktop_sddl("S-1-5-21-1", "S-1-1-0")
+
+
+# --- judging the probe ---
+
+
+def test_a_clean_report_has_no_holes_and_nothing_unclear():
+    assert judge_probe(ALL_BLOCKED, FOLDERS) == Verdict()
     assert probe_failures(ALL_BLOCKED) == []
-    report = dict(ALL_BLOCKED, dns={"ok": True}, user_folder="garbage")
-    assert probe_failures(report) == ["a name resolved", "it listed the user's folder"]
-    assert probe_failures({}) == list(PROBE_CHECKS.values())
+
+
+def test_every_check_that_worked_is_a_hole():
+    report = dict(
+        ALL_BLOCKED,
+        dns={"ok": True},
+        clipboard={"ok": True},
+        screen={"ok": True, "value": 1920},
+        **{"folder:the server's folder": {"ok": True}},
+    )
+    verdict = judge_probe(report, FOLDERS)
+    assert verdict.holes == (
+        "a name resolved",
+        "it opened the clipboard",
+        "it read the screen",
+        "it listed the server's folder",
+    )
+
+
+def test_a_token_that_isnt_an_appcontainer_is_a_hole():
+    report = dict(ALL_BLOCKED, appcontainer={"ok": True, "value": 0})
+    assert judge_probe(report).holes == ("it isn't in an AppContainer",)
+
+
+def test_a_network_error_other_than_access_denied_is_unclear_not_a_pass():
+    report = dict(ALL_BLOCKED, public_ip={"ok": False, "error": "TimeoutError", "code": None})
+    verdict = judge_probe(report)
+    assert verdict.holes == ()
+    assert verdict.unclear == ("the network isn't blocked by the sandbox (maybe offline)",)
+    unreachable = dict(ALL_BLOCKED, public_ip={"ok": False, "error": "OSError", "code": 10051})
+    assert judge_probe(unreachable).unclear
+
+
+def test_missing_or_malformed_checks_are_unclear():
+    report = {k: v for k, v in ALL_BLOCKED.items() if k != "screen"}
+    report["dns"] = "garbage"
+    report["appcontainer"] = {"ok": False, "error": "OSError"}
+    verdict = judge_probe(report, FOLDERS)
+    assert verdict.holes == ()
+    assert verdict.unclear == (
+        "the token couldn't be checked",
+        "dns wasn't checked",
+        "screen wasn't checked",
+    )
+    assert judge_probe(ALL_BLOCKED, ["somewhere else"]).unclear == (
+        "folder:somewhere else wasn't checked",
+    )
 
 
 # --- set-up, status and the self-test, with Windows faked ---
@@ -292,7 +360,10 @@ def test_a_ready_copy_is_reused_and_old_versions_are_removed(tmp_path, fake_wind
     Sandbox(profile="T", app_dir=tmp_path / "app", base_prefix=str(base)).prepare()
     (root / "cpython-3.11-old").mkdir()
     (root / "cpython-3.11-old" / "python.exe").write_text("old")
-    (root / ".tmp-left-over-1").mkdir()
+    (root / ".tmp-stale-1").mkdir()
+    hour_ago = time.time() - 2 * 3600
+    os.utime(root / ".tmp-stale-1", (hour_ago, hour_ago))
+    (root / ".tmp-in-progress-2").mkdir()  # another process's copy, just started
 
     def no_copy(*args, **kwargs):
         raise AssertionError("copied again")
@@ -300,7 +371,9 @@ def test_a_ready_copy_is_reused_and_old_versions_are_removed(tmp_path, fake_wind
     monkeypatch.setattr(shutil, "copytree", no_copy)
     box = Sandbox(profile="T", app_dir=tmp_path / "app", base_prefix=str(base))
     box.prepare()
-    assert sorted(p.name for p in root.iterdir()) == [box.python_dir.name]
+    assert sorted(p.name for p in root.iterdir()) == sorted(
+        [box.python_dir.name, ".tmp-in-progress-2"]
+    )
 
 
 def test_a_half_copy_without_the_marker_is_made_again(tmp_path, fake_windows):
@@ -333,36 +406,65 @@ def test_a_failed_copy_leaves_nothing_behind_and_is_remembered(tmp_path, fake_wi
     assert not status.ok and "icacls failed" in status.reason
 
 
-class ProbedSandbox(Sandbox):
-    """Set-up faked, the probe returns a canned report (or raises)."""
+def test_the_self_test_lists_the_plans_folders_by_default(tmp_path):
+    from desk_buddy.config import DEFAULT_ENV_PATH, app_data_dir
 
-    def __init__(self, report, **kwargs):
-        super().__init__(profile="T", app_dir=Path("unused"), **kwargs)
-        self.report = report
-        self.probes = 0
-        self.prepares = 0
+    box = Sandbox(profile="T", app_dir=tmp_path)
+    paths = dict(box.protected)
+    assert paths["the server's folder"] == str(Path(DEFAULT_ENV_PATH).parent)
+    assert paths["CARL's app data"] == str(app_data_dir())
+    assert "the user's folder" in paths
+
+
+class ProbedSandbox(Sandbox):
+    """Set-up faked; the probe returns canned reports in turn (or raises)."""
+
+    def __init__(self, *reports, **kwargs):
+        super().__init__(profile="T", app_dir=Path("unused"), protected=[], **kwargs)
+        self.reports = list(reports)
+        self.timeouts = []
+
+    @property
+    def probes(self):
+        return len(self.timeouts)
 
     def prepare(self):
-        self.prepares += 1
+        pass
 
-    def _run_probe(self):
-        self.probes += 1
-        if isinstance(self.report, Exception):
-            raise self.report
-        return self.report
+    def _run_probe(self, timeout=sandbox.PROBE_TIMEOUT_S):
+        self.timeouts.append(timeout)
+        report = self.reports[min(len(self.timeouts), len(self.reports)) - 1]
+        if isinstance(report, Exception):
+            raise report
+        return report
 
 
-def test_the_self_test_runs_once_and_is_cached(monkeypatch):
+@pytest.fixture
+def on_windows(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
+
+
+def test_a_pass_is_cached_for_an_hour(on_windows, monkeypatch):
     box = ProbedSandbox(ALL_BLOCKED)
     assert box.status() == Status(True)
     assert box.status() == Status(True)
     assert box.self_test() == Status(True)
     assert box.probes == 1
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 3601)
+    assert box.self_test() == Status(True)
+    assert box.probes == 2
 
 
-def test_a_hole_makes_the_sandbox_unavailable_with_a_warning(monkeypatch, caplog):
-    monkeypatch.setattr(sys, "platform", "win32")
+def test_force_runs_it_again(on_windows):
+    box = ProbedSandbox(ALL_BLOCKED)
+    box.self_test()
+    box.self_test(force=True)
+    box.status(force=True)
+    assert box.probes == 3
+
+
+def test_a_hole_is_definitive_cached_and_warned_once(on_windows, caplog):
     box = ProbedSandbox(dict(ALL_BLOCKED, loopback={"ok": True}))
     with caplog.at_level(logging.WARNING, logger="desk_buddy.sandbox"):
         status = box.status()
@@ -374,15 +476,46 @@ def test_a_hole_makes_the_sandbox_unavailable_with_a_warning(monkeypatch, caplog
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
 
-def test_a_probe_that_cannot_run_makes_it_unavailable(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    box = ProbedSandbox(SandboxError("CreateProcessW failed", 5))
-    status = box.status()
+def test_an_error_is_retried_with_a_longer_timeout_and_not_cached(on_windows):
+    box = ProbedSandbox(SandboxError("the probe gave no report (timed out)"), ALL_BLOCKED)
+    assert box.self_test() == Status(True)
+    assert box.timeouts == [sandbox.PROBE_TIMEOUT_S, sandbox.PROBE_RETRY_TIMEOUT_S]
+
+    failing = ProbedSandbox(SandboxError("CreateProcessW failed", 5))
+    status = failing.status()
     assert not status.ok and "CreateProcessW failed" in status.reason
+    assert failing.probes == 2
+    failing.status()
+    assert failing.probes == 4  # not cached: tried again
 
 
-def test_status_never_raises(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
+def test_an_unclear_network_is_not_cached_and_says_so(on_windows):
+    offline = dict(ALL_BLOCKED, public_ip={"ok": False, "error": "TimeoutError", "code": None})
+    box = ProbedSandbox(offline)
+    status = box.self_test()
+    assert status == Status(
+        False,
+        "the sandbox couldn't be checked: the network isn't blocked by the sandbox (maybe offline)",
+    )
+    assert box.probes == 2
+    box.reports = [ALL_BLOCKED]
+    assert box.self_test() == Status(True)
+
+
+def test_busy_is_not_cached(on_windows):
+    box = ProbedSandbox(ALL_BLOCKED)
+    box._active = True
+    assert box.self_test() == Status(False, "the sandbox is busy")
+    assert box.probes == 0
+    box._active = False
+    box.reports = [SandboxBusy("a sandboxed run is already in progress")]
+    assert box.self_test() == Status(False, "the sandbox is busy")
+    assert box.probes == 1
+    box.reports = [ALL_BLOCKED]
+    assert box.self_test() == Status(True)
+
+
+def test_status_never_raises(on_windows):
     box = ProbedSandbox(RuntimeError("boom"))
     assert box.status() == Status(False, "the sandbox self-test failed")
 
@@ -406,3 +539,27 @@ def test_sandbox_error_carries_the_windows_code():
     assert str(err) == "CreateProcessW failed (error 0x00000005)"
     hr = SandboxError("profile", -2147024713)  # 0x800700B7 as a signed HRESULT
     assert "0x800700B7" in str(hr)
+
+
+# --- cleanup never touches a link's target ---
+
+
+def test_cleanup_never_chmods_a_link(tmp_path, monkeypatch):
+    target = tmp_path / "outside.txt"
+    target.write_text("k")
+    os.chmod(target, 0o444)
+    link = tmp_path / "link.txt"
+    try:
+        os.symlink(target, link)
+    except OSError:
+        pytest.skip("can't make a symlink here")
+    real_unlink = os.unlink
+
+    def refuse(path, *args, **kwargs):
+        if Path(path) == link:
+            raise PermissionError("denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    assert remove_tree(link) == 1
+    assert not os.access(target, os.W_OK)  # still read-only: never chmod-ed through the link

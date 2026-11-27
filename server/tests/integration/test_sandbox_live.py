@@ -127,15 +127,19 @@ def test_the_container_folder_is_emptied_between_runs(box):
         "attempt('left_over', lambda: open(path).close())\n",
     )
     assert report["left_over"]["ok"] is False
+    ac_temp = Path(container_folder(box.sid)) / "Temp"
+    assert list(ac_temp.iterdir()) == []  # emptied after the run too, not only before
 
 
 def test_the_self_test_passes_quickly(box):
     t = time.perf_counter()
-    assert box.self_test() == Status(True)
+    assert box.self_test(force=True) == Status(True)
     took = time.perf_counter() - t
     print(f"\nself-test: {took:.2f} s")
     assert took < 4.0
     assert box.status() == Status(True)
+    labels = [label for label, _ in box.protected]
+    assert labels == ["the user's folder", "the server's folder", "CARL's app data"]
 
 
 # --- the network ---
@@ -410,3 +414,271 @@ def test_the_profile_folder_is_where_the_plan_says(box):
     found = container_folder(box.sid)
     expected = Path(os.environ["LOCALAPPDATA"]) / "Packages" / TEST_PROFILE.lower() / "AC"
     assert found is not None and Path(found) == expected
+
+
+# --- the user's session: clipboard, screen, windows, registry ---
+
+CF_UNICODETEXT = 13
+MARKER_TEXT = "deskbuddy-sandbox-clipboard-marker-4242"
+
+
+def _user32():
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.OpenClipboard.restype = wintypes.BOOL
+    u32.GetClipboardData.argtypes = [wintypes.UINT]
+    u32.GetClipboardData.restype = wintypes.HANDLE
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    return ctypes, u32, k32
+
+
+def _open_clipboard(u32) -> None:
+    for _ in range(50):  # another program may hold it for a moment
+        if u32.OpenClipboard(None):
+            return
+        time.sleep(0.05)
+    pytest.skip("the clipboard is busy")
+
+
+def _get_clipboard_text() -> str | None:
+    """The clipboard's text, or None if it holds no text (never printed)."""
+    ctypes, u32, k32 = _user32()
+    _open_clipboard(u32)
+    try:
+        if not u32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        handle = u32.GetClipboardData(CF_UNICODETEXT)
+        pointer = k32.GlobalLock(handle) if handle else None
+        if not pointer:
+            return None
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            k32.GlobalUnlock(handle)
+    finally:
+        u32.CloseClipboard()
+
+
+def _set_clipboard_text(text: str) -> None:
+    ctypes, u32, k32 = _user32()
+    data = ctypes.create_unicode_buffer(text)
+    _open_clipboard(u32)
+    try:
+        u32.EmptyClipboard()
+        handle = k32.GlobalAlloc(0x0002, ctypes.sizeof(data))  # GMEM_MOVEABLE
+        pointer = k32.GlobalLock(handle)
+        ctypes.memmove(pointer, data, ctypes.sizeof(data))
+        k32.GlobalUnlock(handle)
+        assert u32.SetClipboardData(CF_UNICODETEXT, handle)
+    finally:
+        u32.CloseClipboard()
+
+
+@pytest.fixture
+def clipboard_marker():
+    """Put a known marker on the clipboard; put the old text back afterwards (if it held
+    text; anything else can't be restored and is left as the marker)."""
+    old = _get_clipboard_text()
+    _set_clipboard_text(MARKER_TEXT)
+    try:
+        yield MARKER_TEXT
+    finally:
+        if old is not None:
+            _set_clipboard_text(old)
+
+
+UI_PROBES = r"""
+import ctypes, winreg
+from ctypes import wintypes
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+u32.OpenClipboard.argtypes = [wintypes.HWND]
+u32.GetClipboardData.restype = ctypes.c_void_p
+u32.GetClipboardData.argtypes = [wintypes.UINT]
+k32.GlobalLock.restype = ctypes.c_void_p
+k32.GlobalLock.argtypes = [ctypes.c_void_p]
+u32.GetDC.restype = ctypes.c_void_p
+u32.GetDC.argtypes = [wintypes.HWND]
+u32.GetWindowDC.restype = ctypes.c_void_p
+u32.GetWindowDC.argtypes = [wintypes.HWND]
+u32.GetDesktopWindow.restype = wintypes.HWND
+gdi.GetPixel.restype = wintypes.DWORD
+gdi.GetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+u32.FindWindowW.restype = wintypes.HWND
+u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+u32.GetThreadDesktop.restype = wintypes.HANDLE
+u32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                          wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+def read_clipboard():
+    if not u32.OpenClipboard(None):
+        raise OSError(ctypes.get_last_error())
+    try:
+        h = u32.GetClipboardData(13)
+        p = k32.GlobalLock(h) if h else None
+        if not p:
+            raise OSError(ctypes.get_last_error())
+        return ctypes.wstring_at(p) == inputs["marker"]   # a bool, never the text
+    finally:
+        u32.CloseClipboard()
+def pixels(dc):
+    if not dc:
+        raise OSError(ctypes.get_last_error())
+    for x, y in ((0, 0), (10, 10), (200, 200)):
+        if gdi.GetPixel(dc, x, y) == 0xFFFFFFFF:
+            raise OSError("CLR_INVALID")
+    return True
+def titles():
+    found = []
+    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        buf = ctypes.create_unicode_buffer(256)
+        if u32.GetWindowTextW(hwnd, buf, 256):
+            found.append(1)
+        return True
+    u32.EnumWindows(PROC(each), 0)
+    if not found:
+        raise OSError("no titled windows")
+    return len(found)
+def taskbar():
+    if not u32.FindWindowW("Shell_TrayWnd", None):
+        raise OSError("not found")
+    return True
+attempt("clipboard text", read_clipboard)
+attempt("screen GetDC(NULL)", lambda: pixels(u32.GetDC(None)))
+attempt("screen desktop window DC", lambda: pixels(u32.GetWindowDC(u32.GetDesktopWindow())))
+attempt("window titles", titles)
+attempt("find the taskbar", taskbar)
+buf = ctypes.create_unicode_buffer(256)
+u32.GetUserObjectInformationW(u32.GetThreadDesktop(k32.GetCurrentThreadId()), 2, buf,
+                              ctypes.sizeof(buf), None)
+DESKTOP = buf.value
+"""
+
+
+def test_the_clipboard_screen_and_other_windows_are_out_of_reach(box, clipboard_marker):
+    report = probe(
+        box,
+        UI_PROBES
+        + "R['desktop'] = {'ok': False, 'error': DESKTOP.startswith('DeskBuddySandbox-')}\n",
+        {"marker": clipboard_marker},
+    )
+    assert report.pop("desktop")["error"] is True  # on its own private desktop
+    assert_blocked(report)
+
+
+def test_the_ui_probes_do_work_outside_the_sandbox(clipboard_marker):
+    """The control: the same probes, run here in CARL's own process, read the clipboard,
+    the screen and the window titles, so a blocked result above means a wall, not a
+    broken probe."""
+    scope = {"inputs": {"marker": clipboard_marker}}
+    exec(ATTEMPT + UI_PROBES, scope)  # noqa: S102 - our own test code
+    report = scope["R"]
+    assert report["clipboard text"] == {"ok": True, "value": True}
+    assert report["screen GetDC(NULL)"]["ok"] is True
+    assert report["window titles"]["ok"] is True
+    assert report["find the taskbar"]["ok"] is True
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="known: an AppContainer can read parts of HKCU\\Software (ALL APPLICATION PACKAGES "
+    "grants). LPAC would remove them, but Python won't start as LPAC without the registryRead "
+    "capability, which gives them back. If this starts passing, update the plan and CLAUDE.md.",
+)
+def test_recent_documents_in_the_registry_are_out_of_reach(box):
+    assert_blocked(
+        probe(
+            box,
+            "import winreg\n"
+            "key = r'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs'\n"
+            "attempt('RecentDocs', lambda: winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) and 1)\n",
+        )
+    )
+
+
+def test_a_carl_handle_marked_inheritable_is_not_inherited(box, tmp_path):
+    import msvcrt
+
+    secret = tmp_path / "carl-side.txt"
+    secret.write_text("not for the sandbox")
+    fd = os.open(secret, os.O_RDONLY)
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+        os.set_handle_inheritable(handle, True)
+        report = probe(
+            box,
+            "import ctypes\n"
+            "from ctypes import wintypes\n"
+            "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,\n"
+            "    ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]\n"
+            "k32.GetFileType.argtypes = [wintypes.HANDLE]\n"
+            "h = inputs['handle']\n"
+            "def read():\n"
+            "    buf = ctypes.create_string_buffer(64); n = wintypes.DWORD()\n"
+            "    if not k32.ReadFile(h, buf, 64, ctypes.byref(n), None):\n"
+            "        raise OSError(ctypes.get_last_error())\n"
+            "    return n.value\n"
+            "def file_type():\n"
+            "    if k32.GetFileType(h) != 1:\n"
+            "        raise OSError(ctypes.get_last_error())\n"
+            "    return True\n"
+            "attempt('ReadFile on CARL handle', read)\n"
+            "attempt('GetFileType on CARL handle', file_type)\n",
+            {"handle": handle},
+        )
+    finally:
+        os.close(fd)
+    assert_blocked(report)
+
+
+# --- bounded output and the watchdog ---
+
+
+def test_too_much_output_in_total_ends_the_run(box):
+    t = time.perf_counter()
+    result = box.run(
+        "import sys, time\n"
+        "for _ in range(8):\n"
+        "    sys.stdout.write('x' * (1024 * 1024) + '\\n'); sys.stdout.flush()\n"
+        "time.sleep(30)\n",
+        timeout=20,
+    )
+    assert result.overflow
+    assert len(result.lines) <= 4
+    assert result.returncode == KILL_EXIT_CODE
+    assert time.perf_counter() - t < 10
+
+
+def test_the_watchdog_frees_a_blocked_write(box):
+    with box.start(timeout=2.0) as proc:
+        proc.write_line(json.dumps({"code": "import time\ntime.sleep(60)", "inputs": {}}))
+        chunk = "y" * (256 * 1024)
+        t = time.perf_counter()
+        with pytest.raises(Exception, match="timed out") as caught:
+            for _ in range(100):  # 25 MB: the pipe fills and the write blocks
+                proc.write_line(chunk)
+        took = time.perf_counter() - t
+        assert took < 5
+        assert proc.timed_out
+        assert proc.wait(3) == KILL_EXIT_CODE
+        assert "timed out" in str(caught.value)
+        with pytest.raises(Exception, match="stopped"):
+            proc.write_line("again")
+
+
+def test_the_process_is_created_inside_the_job(box):
+    with box.start(timeout=5) as proc:
+        assert proc.in_job_at_creation  # PROC_THREAD_ATTRIBUTE_JOB_LIST worked here
