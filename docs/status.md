@@ -5,15 +5,15 @@ Where the project stands, so work can resume after a break. Update this when a m
 ## Waiting for your check
 
 1. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
-2. **Smart model** (`docs/plans/2026-11-26-smarter-model.md`, User check): steps 1–4 passed on 2026-11-27. Left: after a restart, untick **Use a smarter model for hard questions** (Settings → Thinking): "think hard, what's 12 squared?" has no label; tick it again. And the new stay: "think hard: …", then a few quick follow-ons; a question more than 2 minutes after the "think hard" one has no label, even though the follow-ons came sooner.
-3. **Morning brief**: tick it off (it already works in real use).
-4. **A TV evening** counting false wakes on the Live tab.
-5. **The servo sweep**, once the 5 V supply is wired.
+2. **Morning brief**: tick it off (it already works in real use).
+3. **A TV evening** counting false wakes on the Live tab.
+4. **The servo sweep**, once the 5 V supply is wired.
 
 ## 2026-11-27 — Smart model switch and stay
 
 - **Changed after the user's check:** an on/off switch (`SMART_THINKING`) heads the Thinking group, so turning the smart model off no longer means typing `off`; and the 2-minute stay counts from the "think hard" (or handover) question, so follow-ons no longer keep Sonnet on for good.
 - **Tests:** 2103 server tests pass (28 integration tests deselected).
+- **Check by the user: passed 2026-11-27** (all five smart model steps, the switch and the new stay).
 - **Not pushed yet.** Push only when the user asks.
 
 ## 2026-11-26 — Dashboard controls (user check pending)
@@ -23,7 +23,7 @@ Where the project stands, so work can resume after a break. Update this when a m
 - **Tests:** 2093 server tests pass (28 integration tests deselected).
 - **Pushed** 2026-11-26 (`71df65e`).
 
-## 2026-11-26 — Smart model for hard questions (user check pending)
+## 2026-11-26 — Smart model for hard questions (user check passed 2026-11-27)
 
 - **Built:** `docs/plans/2026-11-26-smarter-model.md`. Haiku answers by default; Sonnet 5.5 (`SMART_MODEL`) answers when the user says "think hard" (and similar phrases) or when Haiku hands the question over with `think_harder`, and stays on for questions within 2 minutes. A failure falls back to Haiku; a model the key can't use is blocked until restart. The Live tab labels smart replies.
 - **Also since the last push:** a 0.25 s pause after each spoken sentence, the page list kept until a newer one, the follow-up opening sooner, a bare "please" as yes, 5 follow-ups in a row.
