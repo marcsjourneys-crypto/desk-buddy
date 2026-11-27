@@ -140,8 +140,12 @@ def keyed_draft(slug="weather"):
         slug,
         manifest_changes={
             "keys": [
-                {"name": "WEATHER_KEY", "where": "weather.example, free"},
-                {"name": "OTHER_KEY", "where": "other.example"},
+                {
+                    "name": "WEATHER_KEY",
+                    "where": "weather.example, free",
+                    "site": "api.open-meteo.com",
+                },
+                {"name": "OTHER_KEY", "where": "other.example", "site": "api.open-meteo.com"},
             ]
         },
     )
@@ -663,6 +667,7 @@ def test_a_key_is_saved_and_never_shown_logged_or_sent(tmp_path, caplog):
         ("WEATHER_KEY", True),
         ("OTHER_KEY", True),
     ]
+    assert {k["site"] for k in card["keys"]} == {"api.open-meteo.com"}
     rig.builder.try_it({})
     rig.add(
         FakeStream([tool_use(keyed_draft())], "tool_use"),

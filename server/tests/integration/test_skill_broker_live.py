@@ -68,7 +68,7 @@ def manifest(**kw):
         description="A live test skill.",
         built=True,
         sites=(SITE,),
-        keys=(KeySpec("LIVE_API_KEY", "the test"),),
+        keys=(KeySpec("LIVE_API_KEY", "the test", SITE),),
         timeout_seconds=20,
     )
     base.update(kw)

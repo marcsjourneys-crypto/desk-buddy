@@ -32,7 +32,7 @@ def manifest(**kw) -> Manifest:
         description="A test skill.",
         built=True,
         sites=(SITE, OTHER),
-        keys=(KeySpec(KEY_NAME, "the test site"),),
+        keys=(KeySpec(KEY_NAME, "the test site", SITE),),
         timeout_seconds=30,
     )
     base.update(kw)
@@ -1099,3 +1099,22 @@ def test_the_stderr_tail_is_scrubbed():
     assert res.stderr == "Traceback: echoed {{TEST_API_KEY}} and done"
     bad, _, _ = run([json.dumps({"result": 5})], stderr=f"x {KEY}")
     assert bad.summary == sb.BAD_OUTPUT and KEY not in bad.stderr
+
+
+def test_a_key_only_goes_to_its_own_site():
+    fetcher = EchoFetcher()
+    s = session(fetcher)
+    assert s.handle({"fetch": f"https://{OTHER}/?k={PH}"}) == {
+        "error": f"the key {KEY_NAME} only goes to {SITE}"
+    }
+    assert s.handle({"fetch": f"https://{OTHER}/", "headers": {"X-Api-Key": PH}}) == {
+        "error": f"the key {KEY_NAME} only goes to {SITE}"
+    }
+    assert fetcher.sent == []
+    assert s.handle({"fetch": f"https://{SITE.upper()}./?k={PH}"})["status"] == 200
+
+
+def test_a_key_header_is_dropped_on_a_redirect_to_another_card_site():
+    fetcher = EchoFetcher({"/a": f"https://{OTHER}/b"})
+    session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"Authorization": PH}})
+    assert [h.get("Authorization") for _, h in fetcher.sent] == [KEY, None]

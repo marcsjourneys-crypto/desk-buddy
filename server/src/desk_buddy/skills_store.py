@@ -148,7 +148,7 @@ MANIFEST_KEYS = frozenset(
 INPUTS_KEYS = frozenset({"choices", "text"})
 CHOICE_KEYS = frozenset({"options", "description", "default"})
 TEXT_KEYS = frozenset({"description", "max_length", "required"})
-KEY_SPEC_KEYS = frozenset({"name", "where"})
+KEY_SPEC_KEYS = frozenset({"name", "where", "site"})
 
 INVALID = "invalid"
 AVAILABLE = "available"  # valid, not approved
@@ -189,11 +189,12 @@ class TextInput:
 
 @dataclass(frozen=True)
 class KeySpec:
-    """A key a built skill reads from its .env: its name and where to get one (text for
-    the card, never a link)."""
+    """A key a built skill reads from its .env: its name, where to get one (text for
+    the card, never a link) and the one site (of the card's `sites`) it may be sent to."""
 
     name: str
     where: str
+    site: str
 
 
 @dataclass(frozen=True)
@@ -345,7 +346,7 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
     # are only checked once it is.
     if built:
         sites = _sites(p, raw.get("sites"))
-        keys = _keys(p, raw.get("keys", []))
+        keys = _keys(p, raw.get("keys", []), sites)
         if needs_yes:
             p.add("needs_yes", "A built skill only looks things up, and look-ups need no yes.")
     elif isinstance(built_raw, bool):
@@ -555,11 +556,13 @@ def reserved_key_name(name: str) -> bool:
     )
 
 
-def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
-    """A built skill's keys: at most MAX_KEYS of {"name", "where"}, each name once."""
+def _keys(p: _Problems, value: Any, sites: tuple[str, ...]) -> tuple[KeySpec, ...]:
+    """A built skill's keys: at most MAX_KEYS of {"name", "where", "site"}, each name
+    once, each tied to one of the card's sites (the only one it is ever sent to)."""
     where = "keys"
+    shape = '[{"name": "API_KEY", "where": "...", "site": "api.example.com"}]'
     if not isinstance(value, list):
-        p.add(where, 'This must be a list: [{"name": "API_KEY", "where": "..."}].')
+        p.add(where, f"This must be a list: {shape}.")
         return ()
     if len(value) > MAX_KEYS:
         p.add(where, f"At most {MAX_KEYS} keys.")
@@ -568,7 +571,7 @@ def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
     for i, spec in enumerate(value):
         at = f"{where}.{i}"
         if not isinstance(spec, Mapping):
-            p.add(at, 'This must be an object: {"name": "API_KEY", "where": "..."}.')
+            p.add(at, f"This must be an object: {shape[1:-1]}.")
             continue
         before = len(p.errors)
         _unknown_keys(p, spec, KEY_SPEC_KEYS, at)
@@ -587,8 +590,15 @@ def _keys(p: _Problems, value: Any) -> tuple[KeySpec, ...]:
         elif any(k.name == name for k in keys):
             p.add(f"{at}.name", f"The key {name!r} is there twice.")
         where_text = _one_line(p, spec.get("where"), f"{at}.where", MAX_KEY_WHERE, required=True)
+        site = spec.get("site")
+        if not isinstance(site, str) or site not in sites:
+            p.add(
+                f"{at}.site",
+                'Required: the one site from "sites" this key is sent to (it never goes '
+                "anywhere else).",
+            )
         if len(p.errors) == before:
-            keys.append(KeySpec(name, where_text))
+            keys.append(KeySpec(name, where_text, site))
     return tuple(keys)
 
 

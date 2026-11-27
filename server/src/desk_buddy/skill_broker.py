@@ -23,8 +23,9 @@ address it resolves to must be public, and the connection goes to that checked a
 (the host name kept for TLS and the Host header), so DNS rebinding can't move it;
 redirects are followed here (at most MAX_REDIRECTS), each checked the same way; request
 headers from an allowlist; `{{NAME}}` placeholders replaced by the skill's own keys (only
-names its card declares) after the skill wrote them, and never allowed to change the
-scheme, host or port. Keys never enter the sandbox, and are scrubbed from every reply.
+names its card declares, each only in a request to the site its card entry names, and
+only over https) after the skill wrote them, and never allowed to change the scheme,
+host or port. Keys never enter the sandbox, and are scrubbed from every reply.
 Only the content type of the response's headers is passed back.
 
 The log gets `Skills: <slug> fetched <host> -> <status>` (the host only: a path or query
@@ -682,7 +683,8 @@ class FetchSession:
     """The fetches of one run: the count, the request checks, the keys and the log.
 
     Keys: a `{{NAME}}` placeholder is replaced (in the address, URL-quoted, or in a
-    header value) only for a name the card declares and the user saved. A request or
+    header value) only for a name the card declares and the user saved, and only in a
+    request to the one site the card ties that key to. A request or
     redirect that carries a key must use https; a header with a key is dropped when a
     redirect leaves the scheme, host and port it was written for, and a redirect address
     that carries a key to another place is refused. Every key value, in any form a site
@@ -709,6 +711,7 @@ class FetchSession:
             for spec in manifest.keys
             if isinstance(keys.get(spec.name), str) and keys[spec.name]
         }
+        self._key_sites = {spec.name: spec.site.lower() for spec in manifest.keys}
         # name -> every form of its value a site might echo back
         self._forms = {
             name: key_forms(value)
@@ -805,21 +808,22 @@ class FetchSession:
         if not isinstance(raw_headers, dict):
             raise FetchRefused("headers must be a dict of text names and text values")
         url = self._url(template)
-        headers, secret = self._headers(raw_headers)
+        headers, secret = self._headers(raw_headers, _place(url)[1].removesuffix("."))
         return url, url != template, headers, secret
 
     def _url(self, template: str) -> str:
         if len(template) > MAX_FETCH_URL:
             raise FetchRefused(f"the address is over {MAX_FETCH_URL} characters")
         before = _place(template)
-        url = PLACEHOLDER.sub(lambda m: quote(self._key(m[1]), safe=""), template)
+        host = before[1].removesuffix(".")
+        url = PLACEHOLDER.sub(lambda m: quote(self._key(m[1], host), safe=""), template)
         if _place(url) != before:
             raise FetchRefused("a key can't change the address's site")
         # raises FetchRefused (and again in the fetcher)
         check_target(url, self.sites, any_port=self._fetcher.any_port)
         return url
 
-    def _headers(self, raw: Mapping[Any, Any]) -> tuple[dict[str, str], set[str]]:
+    def _headers(self, raw: Mapping[Any, Any], host: str) -> tuple[dict[str, str], set[str]]:
         if len(raw) > MAX_HEADERS:
             raise FetchRefused(f"at most {MAX_HEADERS} headers")
         headers: dict[str, str] = {}
@@ -836,7 +840,7 @@ class FetchSession:
             if not isinstance(value, str):
                 raise FetchRefused("a header value must be text")
             _check_header_value(value)
-            filled = PLACEHOLDER.sub(lambda m: self._key(m[1]), value)
+            filled = PLACEHOLDER.sub(lambda m: self._key(m[1], host), value)
             if filled != value:
                 secret.add(name.lower())
                 _check_header_value(filled)
@@ -845,10 +849,15 @@ class FetchSession:
             headers["User-Agent"] = USER_AGENT
         return headers, secret
 
-    def _key(self, name: str) -> str:
+    def _key(self, name: str, host: str) -> str:
+        """The value for a placeholder in a request to `host`: only a declared, saved
+        key, and only for the one site its card entry names."""
         value = self._keys.get(name)
         if not value:
             raise FetchRefused(f"no key saved for {name}")
+        site = self._key_sites[name]
+        if host != site:
+            raise FetchRefused(f"the key {name} only goes to {site}")
         return value
 
 

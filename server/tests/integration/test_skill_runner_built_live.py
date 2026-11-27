@@ -82,7 +82,7 @@ def write_skill(root, code, slug="live-weather", timeout=20):
         "description": "A live test skill.",
         "built": True,
         "sites": [SITE],
-        "keys": [{"name": "LIVE_API_KEY", "where": "the test"}],
+        "keys": [{"name": "LIVE_API_KEY", "where": "the test", "site": SITE}],
         "timeout_seconds": timeout,
         "inputs": {"choices": {"town": {"options": ["leeds", "york"], "default": "leeds"}}},
     }

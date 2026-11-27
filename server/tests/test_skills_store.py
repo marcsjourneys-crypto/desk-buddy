@@ -372,8 +372,16 @@ def test_a_built_manifest_with_sites_and_keys():
         built(
             sites=["api.example.com", "www.example.gov.uk"],
             keys=[
-                {"name": "SPORTS_API_KEY", "where": "Sign up free at example.com/keys."},
-                {"name": "ABC", "where": "  From the account page.  "},
+                {
+                    "name": "SPORTS_API_KEY",
+                    "where": "Sign up free at example.com/keys.",
+                    "site": "api.example.com",
+                },
+                {
+                    "name": "ABC",
+                    "where": "  From the account page.  ",
+                    "site": "www.example.gov.uk",
+                },
             ],
             pages=True,
         )
@@ -381,8 +389,8 @@ def test_a_built_manifest_with_sites_and_keys():
     assert m.built is True and m.pages is True and m.needs_yes is False
     assert m.sites == ("api.example.com", "www.example.gov.uk")
     assert m.keys == (
-        KeySpec("SPORTS_API_KEY", "Sign up free at example.com/keys."),
-        KeySpec("ABC", "From the account page."),
+        KeySpec("SPORTS_API_KEY", "Sign up free at example.com/keys.", "api.example.com"),
+        KeySpec("ABC", "From the account page.", "www.example.gov.uk"),
     )
 
 
@@ -409,13 +417,17 @@ def test_a_built_skill_needs_sites():
 def test_sites_and_keys_are_only_for_built_skills():
     assert "sites" in errors_of(manifest(sites=["api.example.com"]))
     assert "sites" in errors_of(manifest(built=False, sites=["api.example.com"]))
-    keys = [{"name": "API_KEY", "where": "here"}]
+    keys = [{"name": "API_KEY", "where": "here", "site": "api.example.com"}]
     assert "keys" in errors_of(manifest(keys=keys))
 
 
 def test_a_bad_built_value_is_the_only_error_about_sites_and_keys():
     errors = errors_of(
-        manifest(built="yes", sites=["api.example.com"], keys=[{"name": "API_KEY", "where": "x"}])
+        manifest(
+            built="yes",
+            sites=["api.example.com"],
+            keys=[{"name": "API_KEY", "where": "x", "site": "api.example.com"}],
+        )
     )
     assert set(errors) == {"built"}
 
@@ -510,14 +522,19 @@ def test_local_sites_get_the_local_network_message(host):
 
 @pytest.mark.parametrize("name", ["ABC", "SPORTS_API_KEY", "K2_X", "A" + "B" * 39])
 def test_good_key_names(name):
-    assert ok(built(keys=[{"name": name, "where": "x"}])).keys[0].name == name
+    assert (
+        ok(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
+        == name
+    )
 
 
 @pytest.mark.parametrize(
     "name", ["AB", "api_key", "1ABC", "_ABC", "A-B-C", "A" + "B" * 40, "ÄBC", 5, None]
 )
 def test_bad_key_names(name):
-    assert "keys.0.name" in errors_of(built(keys=[{"name": name, "where": "x"}]))
+    assert "keys.0.name" in errors_of(
+        built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])
+    )
 
 
 RESERVED_KEY = "This name is used by Windows, Python or CARL; pick another, like SPORTS_API_KEY."
@@ -561,7 +578,7 @@ RESERVED_KEY = "This name is used by Windows, Python or CARL; pick another, like
     ],
 )
 def test_key_names_windows_python_or_carl_use_are_refused(name):
-    errors = errors_of(built(keys=[{"name": name, "where": "x"}]))
+    errors = errors_of(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}]))
     assert errors["keys.0.name"] == RESERVED_KEY
 
 
@@ -576,31 +593,46 @@ def test_every_clean_env_and_carl_name_is_refused_as_a_key():
 
 @pytest.mark.parametrize("name", ["SPORTS_API_KEY", "OPENWEATHER_KEY", "PATHFINDER_KEY", "UVX"])
 def test_ordinary_key_names_still_pass(name):
-    assert ok(built(keys=[{"name": name, "where": "x"}])).keys[0].name == name
+    assert (
+        ok(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
+        == name
+    )
 
 
 def test_at_most_two_keys():
-    three = [{"name": f"KEY_{i}", "where": "x"} for i in range(3)]
+    three = [{"name": f"KEY_{i}", "where": "x", "site": "api.example.com"} for i in range(3)]
     assert len(ok(built(keys=three[:2])).keys) == 2
     assert "keys" in errors_of(built(keys=three))
 
 
 def test_a_key_name_only_once():
-    keys = [{"name": "API_KEY", "where": "x"}, {"name": "API_KEY", "where": "y"}]
+    keys = [
+        {"name": "API_KEY", "where": "x", "site": "api.example.com"},
+        {"name": "API_KEY", "where": "y", "site": "api.example.com"},
+    ]
     assert "keys.1.name" in errors_of(built(keys=keys))
 
 
 @pytest.mark.parametrize("where", ["x" * 201, "two\nlines", "", "flip‮here", 3, None])
 def test_bad_key_where(where):
-    assert "keys.0.where" in errors_of(built(keys=[{"name": "API_KEY", "where": where}]))
+    assert "keys.0.where" in errors_of(
+        built(keys=[{"name": "API_KEY", "where": where, "site": "api.example.com"}])
+    )
 
 
 def test_key_where_is_at_most_200_characters():
-    assert ok(built(keys=[{"name": "API_KEY", "where": "x" * 200}])).keys[0].where == "x" * 200
+    assert (
+        ok(built(keys=[{"name": "API_KEY", "where": "x" * 200, "site": "api.example.com"}]))
+        .keys[0]
+        .where
+        == "x" * 200
+    )
 
 
 def test_key_entries_are_objects_with_known_keys():
-    bad = [{"name": "API_KEY", "where": "x", "url": "https://example.com"}]
+    bad = [
+        {"name": "API_KEY", "where": "x", "url": "https://example.com", "site": "api.example.com"}
+    ]
     assert "keys.0.url" in errors_of(built(keys=bad))
     assert "keys.0" in errors_of(built(keys=["API_KEY"]))
     assert "keys" in errors_of(built(keys={"name": "API_KEY"}))
@@ -1156,3 +1188,21 @@ def test_a_symlinked_file_makes_the_skill_invalid(tmp_path):
     except OSError as exc:
         pytest.skip(f"symlinks aren't allowed here ({exc})")
     assert inspect_skill(folder).status == INVALID
+
+
+@pytest.mark.parametrize("site", [None, "", "other.example.com", 3, "API.EXAMPLE.COM"])
+def test_a_key_must_name_one_of_the_sites(site):
+    spec = {"name": "API_KEY", "where": "x"}
+    if site is not None:
+        spec["site"] = site
+    assert "keys.0.site" in errors_of(built(keys=[spec]))
+
+
+def test_a_key_tied_to_its_site():
+    m = ok(
+        built(
+            sites=["api.example.com", "www.example.com"],
+            keys=[{"name": "API_KEY", "where": "x", "site": "www.example.com"}],
+        )
+    )
+    assert m.keys == (KeySpec("API_KEY", "x", "www.example.com"),)

@@ -64,7 +64,7 @@ def manifest_json(slug="weather", **more):
         "description": "Today's weather.",
         "built": True,
         "sites": [SITE],
-        "keys": [{"name": KEY_NAME, "where": "open-meteo.com, free"}],
+        "keys": [{"name": KEY_NAME, "where": "open-meteo.com, free", "site": SITE}],
     }
     data.update(more)
     return data
@@ -88,7 +88,7 @@ def built_skill(
         pages=pages,
         built=True,
         sites=(SITE,),
-        keys=(KeySpec(KEY_NAME, "open-meteo.com, free"),) if keys else (),
+        keys=(KeySpec(KEY_NAME, "open-meteo.com, free", SITE),) if keys else (),
         timeout_seconds=20,
     )
     return Skill(slug, folder, manifest, "0" * 64, status="approved", approved=True)

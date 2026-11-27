@@ -272,7 +272,13 @@ class SkillBuilder:
             "sites": list(m.sites),
             "pages": m.pages,
             "keys": [
-                {"name": k.name, "where": k.where, "saved": bool(saved.get(k.name))} for k in m.keys
+                {
+                    "name": k.name,
+                    "where": k.where,
+                    "site": k.site,
+                    "saved": bool(saved.get(k.name)),
+                }
+                for k in m.keys
             ],
             "inputs": {
                 "choices": [

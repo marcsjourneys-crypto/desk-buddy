@@ -173,9 +173,10 @@ known.
 - "built": true (always; the server sets it).
 - "sites": 1 to {MAX_SITES} host names the skill fetches from, exactly as in the \
 addresses (like api.open-meteo.com): only the hosts it really fetches, no paths, ports \
-or *.
+or *. Every host a redirect goes to must be in "sites" too.
 - "keys" (optional): at most {MAX_KEYS} of {{"name": "SPORTS_API_KEY", "where": "where \
-to get one, in plain words, at most {MAX_KEY_WHERE} characters"}}. A name is 3 to 40 \
+to get one, in plain words, at most {MAX_KEY_WHERE} characters", "site": "the one host \
+from sites the key is sent to"}}. A name is 3 to 40 \
 capital letters, digits and _, starting with a letter, not a name Windows or Python use. \
 Prefer sources that need no key; use a key only when there's no good free source.
 - "pages" (optional, default false): true when the result offers links CARL can open \
@@ -209,18 +210,20 @@ site has no https). It returns a dict: {{"status": number, "text": the body as t
 "content_type": ..., "url": the final address}} (plus "truncated": true past \
 {body_kb} KB), or {{"error": "why"}} when it failed or was refused. At most \
 {MAX_FETCHES} fetches a run, {FETCH_TIMEOUT_S:.0f} s each, {MAX_REDIRECTS} redirects, \
-and only on the card's sites. Headers: at most {MAX_HEADERS}, only Accept, \
-Accept-Language, User-Agent, Authorization, X-Api-Key and X-... names.
+and only on the card's sites, on their standard ports. Headers: at most {MAX_HEADERS}, \
+only Accept, Accept-Language, User-Agent, Authorization, X-Api-Key and X-... names \
+(not X-Forwarded-..., X-Real-IP or the method-override and URL-rewrite ones).
 - Keys never enter the sandbox. Write a key as a placeholder, {{{{SPORTS_API_KEY}}}}, in \
 the address or a header value, for a key declared in "keys"; CARL puts the real key in \
-when it fetches. If no key was saved yet, the fetch returns an error saying so.
+when it fetches, only in an https fetch to that key's "site". If no key was saved yet, \
+the fetch returns an error saying so.
 - Print nothing. End with result(text): one short result, which ends the program. CARL \
 says it out loud, so write it as speech: a sentence or three, plain words, no markdown, \
 lists, symbols or web addresses, numbers rounded sensibly. CARL's model gets at most \
 {STDOUT_LIMIT} characters of it.
 - For "pages": true, end with result({{"text": "...", "pages": [{{"title": "...", \
-"url": "https://..."}}]}}) with at most {MAX_PAGES} pages (public http or https \
-addresses), numbered in the text in the same order.
+"url": "https://..."}}]}}) with at most {MAX_PAGES} pages (http or https addresses on \
+the card's sites, never with a key in them), numbered in the text in the same order.
 - Every fetch can fail: check "error" and "status", and catch errors while reading the \
 data, then give a friendly one-line result ("Sorry, I couldn't reach the bus times just \
 now."). Never let it crash with a traceback when a page is down or a key is missing."""
