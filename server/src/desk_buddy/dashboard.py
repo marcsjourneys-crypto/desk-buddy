@@ -115,13 +115,13 @@ def create_dashboard(
     Skills API. `skill_runner` is None when uv wasn't found (skills can't be approved);
     `skill_sync` runs `uv sync` (a fake in tests). `setup_lock` allows one skill setup at
     a time (shared with the skill builder's Install; a new one by default). Without
-    `builder`, the skill builder's API answers 503; its progress lines go out as `builder`
-    events. `control` takes the Live tab's buttons
-    as events ("stop", "forget", and the talk button's "down" and "up"), on the event
-    loop; without it the controls answer 503. A talk held longer than `talk_max_hold`
-    seconds is released by the server, and so is one held when an event socket closes
-    (the tab went away). `call_later` schedules that cap (the running loop's by default;
-    a fake in tests)."""
+    `builder`, the skill builder's API answers 503; the end of each operation goes out as
+    a `builder` event (its progress lines are wired to the bus in `__main__`). `control`
+    takes the Live tab's buttons as events ("stop", "forget", and the talk button's
+    "down" and "up"), on the event loop; without it the controls answer 503. A talk held
+    longer than `talk_max_hold` seconds is released by the server, and so is one held
+    when an event socket closes (the tab went away). `call_later` schedules that cap (the
+    running loop's by default; a fake in tests)."""
     app = FastAPI(title="CARL dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{HOST}:{port}", f"localhost:{port}"}
     origins = {f"http://{h}" for h in hosts}
@@ -395,11 +395,6 @@ def create_dashboard(
 
     # --- the skill builder ---
 
-    if builder is not None:
-        # From the builder's worker thread: publish never blocks or raises. The lines are
-        # the builder's own ("Reading www.example.org…"), never a key.
-        builder.on_progress = lambda line: bus.publish("builder", text=line)
-
     def no_builder() -> JSONResponse:
         return JSONResponse({"error": "The skill builder isn't available."}, status_code=503)
 
@@ -419,7 +414,9 @@ def create_dashboard(
         except Exception as exc:
             log.warning("Dashboard: the skill builder's %s failed (%s)", op, type(exc).__name__)
             outcome = skills_setup.Outcome(500, {"error": "That didn't work."})
-        bus.publish("builder", done=True, op=op, status=outcome.status)
+        # To the open pages only (never the history, like the progress lines `__main__`
+        # wires to the bus): they refresh the builder and the skills list.
+        bus.publish("builder", keep=False, done=True, op=op, status=outcome.status)
         return JSONResponse(outcome.body, status_code=outcome.status)
 
     @app.get("/api/builder")

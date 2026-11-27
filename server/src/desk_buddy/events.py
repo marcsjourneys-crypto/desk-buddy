@@ -52,13 +52,16 @@ class EventBus:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    def publish(self, type_: str, **fields: Any) -> None:
-        """Record an event and send it to every subscriber. Safe from any thread."""
+    def publish(self, type_: str, *, keep: bool = True, **fields: Any) -> None:
+        """Record an event and send it to every subscriber. Safe from any thread. With
+        `keep=False` it only goes to the pages open now and is never kept in the history
+        (the skill builder's progress must not push out the Live tab's events)."""
         try:
             event = {k: _bounded(v) for k, v in fields.items()}
             with self._lock:
                 event.update(type=type_, ts=self._now(), id=next(self._ids))
-                self._ring.append(event)
+                if keep:
+                    self._ring.append(event)
                 loop = self._loop
             if loop is None or loop.is_closed():
                 return
@@ -101,7 +104,7 @@ class EventBus:
 
 
 class _NullBus:
-    def publish(self, type_: str, **fields: Any) -> None:
+    def publish(self, type_: str, *, keep: bool = True, **fields: Any) -> None:
         pass
 
     def recent(self) -> list[dict[str, Any]]:

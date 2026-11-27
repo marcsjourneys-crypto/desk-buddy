@@ -235,6 +235,9 @@ async def _run(settings: Settings) -> None:
             other_names=lambda: taken_names(*apps.snapshot()[1:]),
             location=lambda: personality.current().about.location,
             setup_lock=setup_lock,
+            # Progress lines ("Reading www.example.org…") go to the open dashboard pages
+            # only: never kept in the history, so they can't push out the Live tab's events.
+            on_progress=lambda line: bus.publish("builder", keep=False, text=line),
         )
         dashboard_app = create_dashboard(
             port=settings.dashboard_port,

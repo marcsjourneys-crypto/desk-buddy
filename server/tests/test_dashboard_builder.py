@@ -286,6 +286,11 @@ def test_a_failing_builder_is_a_json_500_that_logs_only_its_type(tmp_path, caplo
 # --- progress and the event loop ---
 
 
+def wire(builder, d):
+    """What `__main__` does: progress lines go to the open pages, never the history."""
+    builder.on_progress = lambda line: d.bus.publish("builder", keep=False, text=line)
+
+
 async def events_until_done(ws):
     seen = []
     while True:
@@ -300,17 +305,20 @@ def test_progress_lines_and_the_end_go_out_as_builder_events(tmp_path):
 
     async def run():
         async with running(tmp_path, builder=fake) as d:
-            assert fake.on_progress is not None  # wired to the bus
+            assert fake.on_progress is None  # the dashboard leaves it to __main__
+            wire(fake, d)
             async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
                 answer = await send(d, "POST", "/api/builder/message", {"text": "weather"})
-                return answer, await events_until_done(ws)
+                return answer, await events_until_done(ws), d.bus.recent()
 
-    (status, body, _), seen = asyncio.run(run())
+    (status, body, _), seen, history = asyncio.run(run())
     assert (status, body) == (200, {"reply": "Here it is."})
     builder_events = [e for e in seen if e["type"] == "builder"]
     assert [e.get("text") for e in builder_events] == ["Working on send…", None]
     done = builder_events[-1]
     assert done["done"] is True and done["op"] == "message" and done["status"] == 200
+    # Neither is kept: the Live tab's history is never filled with builder events.
+    assert not [e for e in history if e["type"] == "builder"]
 
 
 def test_a_slow_builder_never_blocks_the_event_loop(tmp_path):
@@ -319,6 +327,7 @@ def test_a_slow_builder_never_blocks_the_event_loop(tmp_path):
 
     async def run():
         async with running(tmp_path, builder=fake) as d:
+            wire(fake, d)
             async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
                 slow = asyncio.create_task(
                     send(d, "POST", "/api/builder/message", {"text": "weather"})
@@ -355,6 +364,7 @@ def test_a_saved_key_appears_in_no_response_event_or_log(tmp_path, caplog):
     async def run():
         bodies, events = [], []
         async with running(tmp_path, builder=rig.builder) as d:
+            wire(rig.builder, d)
             async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
                 calls = [
                     ("POST", "/api/builder/key", {"name": "WEATHER_KEY", "value": PLANTED_KEY}),

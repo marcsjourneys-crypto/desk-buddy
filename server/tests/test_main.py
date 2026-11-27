@@ -793,7 +793,11 @@ def test_one_skill_builder_is_made_and_given_to_the_dashboard(monkeypatch, fakes
     assert builder._runner is made["skill_runner"] is not None
     assert builder._setup_lock is made["setup_lock"] is not None
     assert builder.drafts_dir == tmp_path / "desk-buddy" / "skill-drafts"  # never the real one
-    assert builder.on_progress is not None  # the dashboard wired it to the event bus
+    # Its progress lines go to the event bus, for the open pages only (never the history).
+    sent = []
+    made["bus"].publish = lambda *args, **kwargs: sent.append((args, kwargs))
+    builder.on_progress("Reading www.example.org…")
+    assert sent == [(("builder",), {"keep": False, "text": "Reading www.example.org…"})]
     # The settings are the dashboard's latest; names and location come from the stores.
     live = made["live"]
     assert builder._settings() is live.latest

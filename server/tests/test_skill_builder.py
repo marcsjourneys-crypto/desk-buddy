@@ -616,6 +616,21 @@ def test_after_stop_every_operation_is_refused(tmp_path):
     assert rig.builder.state()["busy"] is False
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["answered", "failed"])
+def test_each_messages_client_is_closed_once_its_call_is_done(tmp_path, fails):
+    rig = Rig(tmp_path)
+    error = RuntimeError("boom") if fails else None
+    client = ClosableClient(*[FakeStream([text("Which town?")], error=error)] * 3)
+    rig.client = client
+    if fails:  # an unexpected error goes up to the dashboard, which answers 500
+        with pytest.raises(RuntimeError):
+            rig.builder.send("weather")
+    else:
+        assert rig.builder.send("weather").status == 200
+    assert client.closed.is_set()  # no connection pool left open
+    assert rig.builder._client is None
+
+
 def test_stop_with_nothing_in_flight_closes_nothing(tmp_path):
     rig = Rig(tmp_path)
     rig.client = ClosableClient()

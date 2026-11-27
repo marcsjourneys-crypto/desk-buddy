@@ -450,9 +450,14 @@ class SkillBuilder:
             exc.saved = turn.saved
             raise
         finally:
+            # Each message gets its own client: close it once the call is done (unless
+            # stop() already took it and closed it), so no connection pool is left open.
             with self._mu:
-                if self._client is client:
+                mine = self._client is client
+                if mine:
                     self._client = None
+            if mine:
+                _close(client)
         return turn
 
     def _rounds(self, client: Any, model: str, turn: _Turn) -> None:

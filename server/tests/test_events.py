@@ -36,6 +36,26 @@ def test_a_subscriber_gets_the_history_then_live_events():
     assert left == 0
 
 
+def test_an_event_not_kept_reaches_open_pages_but_never_the_history():
+    bus = EventBus()
+    bus.publish("state", name="idle")
+
+    async def run():
+        queue, _ = bus.subscribe()
+        for n in range(HISTORY + 5):
+            bus.publish("builder", keep=False, text=f"line {n}")
+        live = [queue.get_nowait() for _ in range(queue.qsize())]
+        _, history = bus.subscribe()  # a page opened later
+        return live, history
+
+    live, history = asyncio.run(run())
+    assert len(live) == HISTORY + 5 and live[0]["text"] == "line 0"
+    assert all(e["type"] == "builder" and "keep" not in e for e in live)
+    assert [e["type"] for e in history] == ["state"]  # the Live tab's events stay
+    assert [e["type"] for e in bus.recent()] == ["state"]
+    NULL_BUS.publish("builder", keep=False, text="x")  # the null bus takes it too
+
+
 def test_events_from_worker_threads_reach_the_loop():
     bus = EventBus()
 
