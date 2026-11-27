@@ -110,6 +110,7 @@ NO_DRAFT = Outcome(404, {"error": "There's no draft yet: describe a skill first.
 TOO_LONG = "The builder took too long; try again."
 CANT_HELP = "Sorry, I can't help with that request."
 OVER_BUDGET = "This draft has used its budget. Start over, or install it."
+STOPPING = "CARL is shutting down."
 
 SAVE_DRAFT_TOOL: dict[str, Any] = {
     "name": SAVE_DRAFT,
@@ -225,6 +226,8 @@ class SkillBuilder:
         # Whether the model has been shown the draft's files or watched it being written
         # in this chat (not so for a draft reopened after a restart).
         self._context = False
+        self._stopping = False  # CARL is shutting down: no more operations
+        self._client: Any = None  # the client of the call in flight, closed by stop()
         self._find_draft()
 
     # --- availability and state ---
@@ -254,6 +257,17 @@ class SkillBuilder:
     @property
     def busy(self) -> bool:
         return self._op.locked()
+
+    def stop(self) -> None:
+        """At shutdown, from any thread: refuse further operations, and close the client
+        of a call in flight so its stream errors out at once (nothing is retried), so no
+        worker thread holds up CARL's exit. Never raises."""
+        with self._mu:
+            self._stopping = True
+            client, self._client = self._client, None
+        if client is not None:
+            _close(client)
+        log.debug("Builder: stopped")
 
     def state(self) -> dict[str, Any]:
         """For the page: availability, busy, the chat (plain text), the card. Never a key's
@@ -421,6 +435,13 @@ class SkillBuilder:
         if not model:
             raise BuilderError("The smart model is off.", 503)
         client = self._client_factory(settings)
+        with self._mu:
+            stopping = self._stopping
+            if not stopping:
+                self._client = client  # stop() closes it
+        if stopping:
+            _close(client)
+            raise BuilderError(STOPPING, 503)
         turn = _Turn(text=[])
         self._progress("Thinking…")
         try:
@@ -428,6 +449,10 @@ class SkillBuilder:
         except BuilderError as exc:
             exc.saved = turn.saved
             raise
+        finally:
+            with self._mu:
+                if self._client is client:
+                    self._client = None
         return turn
 
     def _rounds(self, client: Any, model: str, turn: _Turn) -> None:
@@ -436,6 +461,8 @@ class SkillBuilder:
         raises _Refused, so the caller rolls the message back."""
         calls = 0
         while True:
+            if self._stopping:
+                raise BuilderError(STOPPING, 503)
             message = self._call(client, model)
             calls += 1
             content = list(message.content)
@@ -495,21 +522,31 @@ class SkillBuilder:
                             if _field(block, "type") == "tool_use":
                                 self._progress("Writing the skill…")
                     message = stream.get_final_message()
-                self._count(getattr(message, "usage", None))
-                return message
-            except anthropic.BadRequestError as exc:
-                off = _web_tools_off(exc) - self._web_off
-                if off:
-                    for name in sorted(off):
-                        log.warning(WEB_OFF_HINT, name)
-                    self._web_off |= off
-                    continue
-                raise BuilderError(_api_problem(exc)) from None
-            except anthropic.APIError as exc:
-                raise BuilderError(_api_problem(exc)) from None
-            except ValueError:
-                # A tool input that couldn't be parsed at all (eager streaming).
-                raise BuilderError("The builder's answer couldn't be read; try again.") from None
+            except Exception as exc:
+                if self._stopping:
+                    # stop() closed the client under this call: whatever it raised, it's
+                    # over, and nothing is retried.
+                    raise BuilderError(STOPPING, 503) from None
+                if isinstance(exc, anthropic.BadRequestError):
+                    off = _web_tools_off(exc) - self._web_off
+                    if off:
+                        for name in sorted(off):
+                            log.warning(WEB_OFF_HINT, name)
+                        self._web_off |= off
+                        continue
+                    raise BuilderError(_api_problem(exc)) from None
+                if isinstance(exc, anthropic.APIError):
+                    raise BuilderError(_api_problem(exc)) from None
+                if isinstance(exc, ValueError):
+                    # A tool input that couldn't be parsed at all (eager streaming).
+                    raise BuilderError(
+                        "The builder's answer couldn't be read; try again."
+                    ) from None
+                raise
+            if self._stopping:  # closed just as it finished: don't act on it
+                raise BuilderError(STOPPING, 503)
+            self._count(getattr(message, "usage", None))
+            return message
 
     def _params(self, model: str) -> dict[str, Any]:
         # No "thinking" key: the smart model thinks adaptively by default ("disabled" is a
@@ -788,6 +825,8 @@ class SkillBuilder:
         error: str | None = None
         last: dict[str, Any] | None = None  # this click's last run (a fix may follow it)
         for run in range(1, MAX_TRY_RUNS + 1):
+            if self._stopping:
+                return Outcome(503, {"error": STOPPING})
             folder = self._folder()
             if folder is None:
                 return NO_DRAFT
@@ -1066,7 +1105,10 @@ class SkillBuilder:
 
     def _operation(self, fn: Callable[[], Outcome], *, available: bool = True) -> Outcome:
         """Run `fn` unless another operation is running (busy) or, with `available`, the
-        builder is unavailable. Saving a key and discarding work either way."""
+        builder is unavailable. Saving a key and discarding work either way; nothing runs
+        once stop() was called."""
+        if self._stopping:
+            return Outcome(503, {"error": STOPPING})
         if available:
             reason = self.availability()
             if reason is not None:
@@ -1206,6 +1248,18 @@ def check_inputs(manifest: Manifest, raw: Mapping[str, Any]) -> dict[str, Any]:
 def run_inputs(checked: Mapping[str, Any]) -> dict[str, Any]:
     """What a run gets: the choices, and the text only when there is some."""
     return {k: v for k, v in checked.items() if not (k == TEXT_KEY and not v)}
+
+
+def _close(client: Any) -> None:
+    """Close an Anthropic client (its connection pool), so a call in flight on another
+    thread errors out. Never raises."""
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:
+        log.debug("Builder: closing the client failed", exc_info=True)
 
 
 def _control(c: str) -> bool:

@@ -807,6 +807,17 @@ def test_one_skill_builder_is_made_and_given_to_the_dashboard(monkeypatch, fakes
     assert builder._location() == {"city": "Leeds", "country": "GB"}
 
 
+def test_shutdown_stops_the_skill_builder_before_the_dashboard_stops(monkeypatch, fakes, calls):
+    from desk_buddy.skill_builder import SkillBuilder
+
+    monkeypatch.setattr(SkillBuilder, "stop", lambda self: calls.append("builder stopped"))
+    monkeypatch.setattr(entry, "load_settings", lambda: Settings(anthropic_api_key="k"))
+    entry.main()
+    # Before the dashboard (and so before asyncio.run waits for the worker threads).
+    assert calls.count("builder stopped") == 1
+    assert calls.index("builder stopped") < calls.index("dashboard stopped")
+
+
 def test_shutdown_kills_a_running_setup_before_the_dashboard_stops(
     monkeypatch, fakes, calls, tmp_path
 ):

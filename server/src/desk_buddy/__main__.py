@@ -267,6 +267,9 @@ async def _run(settings: Settings) -> None:
             # Runs before the dashboard stops: a `uv sync` (or a skill) in progress is
             # killed, so neither its request nor shutdown waits on it.
             stack.callback(skill_runner.stop)
+        # Likewise a builder call in flight: its client is closed, so the worker thread
+        # ends at once instead of holding up the executor's shutdown.
+        stack.callback(builder.stop)
 
         loop = asyncio.get_running_loop()
         watcher = KeyWatcher(

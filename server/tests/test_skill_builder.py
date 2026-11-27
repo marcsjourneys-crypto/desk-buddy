@@ -542,6 +542,103 @@ def test_busy(tmp_path):
         rig.builder._op.release()
 
 
+# --- stopping at shutdown ---
+
+
+class ClosableClient(FakeClient):
+    """A client whose close() is recorded, and unblocks a BlockingStream."""
+
+    def __init__(self, *streams):
+        super().__init__(*streams)
+        self.closed = threading.Event()
+
+    def close(self):
+        self.closed.set()
+
+
+class BlockingStream(FakeStream):
+    """Streams nothing until its client is closed, then fails as a closed pool would."""
+
+    def __init__(self, client, error):
+        super().__init__([])
+        self.client, self.failure = client, error
+        self.started = threading.Event()
+
+    def __iter__(self):
+        self.started.set()
+        assert self.client.closed.wait(10)
+        raise self.failure
+
+
+def connection_error():
+    return anthropic.APIConnectionError(request=httpx2.Request("POST", URL))
+
+
+@pytest.mark.parametrize(
+    "error", [connection_error, lambda: RuntimeError("pool closed")], ids=["api", "other"]
+)
+def test_stop_closes_the_call_in_flight_and_nothing_is_retried(tmp_path, error):
+    rig = Rig(tmp_path)
+    client = ClosableClient()
+    stream = BlockingStream(client, error())
+    client.streams = [stream, FakeStream([text("never asked for")])]
+    rig.client = client
+    outcomes = []
+    worker = threading.Thread(target=lambda: outcomes.append(rig.builder.send("weather")))
+    worker.start()
+    assert stream.started.wait(5)
+    rig.builder.stop()
+    worker.join(5)
+    assert not worker.is_alive()  # it ended at once: nothing holds up shutdown
+    assert client.closed.is_set()
+    assert outcomes[0].status == 503 and outcomes[0].body == {"error": sb.STOPPING}
+    assert len(client.calls) == 1  # no retry, no further round
+    assert rig.builder._client is None
+
+
+def test_after_stop_every_operation_is_refused(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    rig.builder.stop()
+    rig.builder.stop()  # twice is fine
+    calls = len(rig.client.calls)
+    for outcome in (
+        rig.builder.send("hi"),
+        rig.builder.try_it({}),
+        rig.builder.save_key("A", "b"),
+        rig.builder.install(),
+        rig.builder.change("weather"),
+        rig.builder.discard(),
+    ):
+        assert outcome.status == 503 and outcome.body == {"error": sb.STOPPING}
+    assert len(rig.client.calls) == calls and rig.runner.runs == []
+    assert (rig.drafts / "weather").is_dir()  # discard didn't run
+    assert rig.builder.state()["busy"] is False
+
+
+def test_stop_with_nothing_in_flight_closes_nothing(tmp_path):
+    rig = Rig(tmp_path)
+    rig.client = ClosableClient()
+    rig.builder.stop()
+    assert not rig.client.closed.is_set()
+
+
+def test_a_try_stops_between_runs(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(failed_result(), ok_result()))
+    rig.save()
+
+    def stop_on_fix(**kwargs):  # the model is asked for a fix: CARL shuts down meanwhile
+        rig.builder.stop()
+        return FakeStream([text("Fixed it."), tool_use(draft())], "tool_use")
+
+    rig.client.messages.stream = stop_on_fix
+    outcome = rig.builder.try_it({})
+    # The answer that came back as it stopped isn't acted on: no save, no second run.
+    assert outcome.status == 200 and outcome.body["error"] == sb.STOPPING
+    assert outcome.body["result"]["ok"] is False
+    assert len(rig.runner.runs) == 1
+
+
 # --- Try it ---
 
 
