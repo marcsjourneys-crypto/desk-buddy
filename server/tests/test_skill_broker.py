@@ -1118,3 +1118,10 @@ def test_a_key_header_is_dropped_on_a_redirect_to_another_card_site():
     fetcher = EchoFetcher({"/a": f"https://{OTHER}/b"})
     session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"Authorization": PH}})
     assert [h.get("Authorization") for _, h in fetcher.sent] == [KEY, None]
+
+
+def test_a_run_stopped_for_disk_is_too_much_disk():
+    proc = FakeProc([None], exit_code=9)
+    proc.stopped = sb.DISK_STOP
+    res = sb.run_built(source(), manifest(), {}, sandbox=FakeSandbox(proc), keys={})
+    assert res.summary == sb.TOO_MUCH_DISK and not res.ok

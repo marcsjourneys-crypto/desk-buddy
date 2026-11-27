@@ -262,6 +262,11 @@ def test_a_failing_status_check_is_unavailable(tmp_path, fake_run):
             "Built skills can't run on this PC right now.",
         ),
         (broker.NO_RESULT, NO_RESULT, f"The skill {NO_RESULT}."),
+        (
+            broker.TOO_MUCH_DISK,
+            "failed (too much disk)",
+            "The skill wrote too much and was stopped.",
+        ),
         (broker.failed_exit(3), "failed (exit 3)", "The skill failed (exit 3)."),
     ],
 )

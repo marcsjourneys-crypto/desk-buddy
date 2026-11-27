@@ -119,16 +119,20 @@ def token_is_appcontainer():
     finally:
         k32.CloseHandle(tok)
 def clipboard():
-    # OpenClipboard may work; reading what's on it must not (the job's UI limits).
+    # OpenClipboard may work; reading what's on it must not (the job's UI limits). The
+    # limit fails GetClipboardData with access denied (5) even when the clipboard is
+    # empty, so the error code is what's judged, not just the failure.
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     u32.OpenClipboard.argtypes = [wintypes.HWND]
     u32.GetClipboardData.restype = ctypes.c_void_p
     u32.GetClipboardData.argtypes = [wintypes.UINT]
+    ctypes.set_last_error(0)
     if not u32.OpenClipboard(None):
-        raise OSError(ctypes.get_last_error())
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
+        ctypes.set_last_error(0)
         if not u32.GetClipboardData(13):
-            raise OSError(ctypes.get_last_error())
+            raise ctypes.WinError(ctypes.get_last_error())
     finally:
         u32.CloseClipboard()
 def screen():
@@ -174,6 +178,7 @@ PROBE_TIMEOUT_S = 3.5
 PROBE_RETRY_TIMEOUT_S = 10.0
 SELF_TEST_MAX_AGE_S = 3600.0
 WSAEACCES = 10013  # what the AppContainer's firewall gives a blocked connect
+ERROR_ACCESS_DENIED = 5  # what the job's clipboard limit gives GetClipboardData
 PROBE_CHECKS = {
     "dns": "a name resolved",
     "public_ip": "it reached the internet",
@@ -334,6 +339,33 @@ def remove_tree(path: str | os.PathLike[str]) -> int:
     return _empty(path, keep_subfolders=False) + _try(os.rmdir, path)
 
 
+def folder_size(path: str | os.PathLike[str], *, stop_after: int | None = None) -> int:
+    """The bytes in a folder tree (links not followed, unreadable entries skipped); with
+    `stop_after`, it stops counting as soon as the total is past it."""
+    total = 0
+    pending = [os.fspath(path)]
+    while pending:
+        try:
+            entries = list(os.scandir(pending.pop()))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink() or entry.is_junction():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                else:
+                    # os.lstat, not entry.stat(): a directory entry's size lags behind a
+                    # file that is still open for writing.
+                    total += os.lstat(entry.path).st_size
+            except OSError:
+                continue
+            if stop_after is not None and total > stop_after:
+                return total
+    return total
+
+
 def empty_folder(path: str | os.PathLike[str], *, keep_subfolders: bool = True) -> int:
     """Empty a folder without following links. With keep_subfolders, its direct
     subfolders stay, emptied (Windows made them for the container). Returns how many
@@ -404,6 +436,9 @@ def judge_probe(report: Mapping[str, Any], folders: Iterable[str] = ()) -> Verdi
             holes.append(words)
         elif name == "public_ip" and item.get("code") != WSAEACCES:
             unclear.append("the network isn't blocked by the sandbox (maybe offline)")
+        elif name == "clipboard" and item.get("code") != ERROR_ACCESS_DENIED:
+            # e.g. an empty clipboard without the limit: nothing proves the wall
+            unclear.append("the clipboard couldn't be checked")
     return Verdict(tuple(holes), tuple(unclear))
 
 
@@ -514,6 +549,10 @@ if sys.platform == "win32":
 
     class JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
         _fields_ = [("UIRestrictionsClass", wintypes.DWORD)]
+
+    class JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ctypes.Structure):
+        # ControlFlags, then a union whose CpuRate member (1/100 of a percent) is used.
+        _fields_ = [("ControlFlags", wintypes.DWORD), ("CpuRate", wintypes.DWORD)]
 
     def _sig(dll: Any, name: str, restype: Any, *argtypes: Any) -> Any:
         fn = getattr(dll, name)
@@ -692,9 +731,21 @@ EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_SUSPENDED = 0x00000004
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 CREATE_NO_WINDOW = 0x08000000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 CREATION_FLAGS = (
-    CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+    CREATE_SUSPENDED
+    | EXTENDED_STARTUPINFO_PRESENT
+    | CREATE_UNICODE_ENVIRONMENT
+    | CREATE_NO_WINDOW
+    | BELOW_NORMAL_PRIORITY_CLASS  # CARL's voice loop comes first
 )
+JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION_CLASS = 15
+JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1
+JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4
+CPU_RATE_PERCENT = 50  # of the whole machine, a hard cap
+DISK_CAP_BYTES = 100 * 1024 * 1024  # in the container's own folder; more ends the run
+WATCH_INTERVAL_S = 0.5
+DISK_STOP = "too much disk"
 STARTF_USESTDHANDLES = 0x00000100
 HANDLE_FLAG_INHERIT = 0x1
 JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS = 4
@@ -867,8 +918,12 @@ class SandboxProcess:
         private_desktop: bool = True,
         environ: Mapping[str, str] | None = None,
         on_close: Callable[[], None] | None = None,
+        disk_dir: str | os.PathLike[str] | None = None,
+        disk_cap: int = DISK_CAP_BYTES,
     ) -> None:
         self._on_close = on_close
+        self._disk_dir = disk_dir
+        self._disk_cap = disk_cap
         self._lock = threading.Lock()
         self._closed = False
         self._job: int | None = None
@@ -877,7 +932,7 @@ class SandboxProcess:
         self._stdin: Any = None
         self._stdout: Any = None
         self._stderr: Any = None
-        self._watchdog: threading.Timer | None = None
+        self._watch_stop = threading.Event()
         self._stopped: str | None = None  # why the job was killed, once it was
         self._ended: str | None = None  # "eof" or "overflow", once seen
         self._lines: queue.Queue[tuple[str, str | None]] = queue.Queue(QUEUE_LINES)
@@ -949,10 +1004,33 @@ class SandboxProcess:
         self._err_thread = threading.Thread(target=self._pump_err, daemon=True, name="sandbox-err")
         self._out_thread.start()
         self._err_thread.start()
-        if timeout is not None:
-            self._watchdog = threading.Timer(max(0.0, timeout), self._kill_for, ("timed out",))
-            self._watchdog.daemon = True
-            self._watchdog.start()
+        if timeout is not None or disk_dir is not None:
+            deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+            threading.Thread(
+                target=self._watch, args=(deadline,), daemon=True, name="sandbox-watchdog"
+            ).start()
+
+    def _watch(self, deadline: float | None) -> None:
+        """The watchdog: kills the job at the deadline, or as soon as the container's
+        folder holds more than the disk cap (checked every WATCH_INTERVAL_S). Never
+        raises (it's a thread of its own: a failed kill is logged)."""
+        try:
+            while not self._closed:
+                wait = WATCH_INTERVAL_S
+                if deadline is not None:
+                    wait = min(wait, deadline - time.monotonic())
+                    if wait <= 0:
+                        self._kill_quietly("timed out")
+                        return
+                if self._watch_stop.wait(wait):
+                    return
+                if self._disk_dir is not None and (
+                    folder_size(self._disk_dir, stop_after=self._disk_cap) > self._disk_cap
+                ):
+                    self._kill_quietly(DISK_STOP)
+                    return
+        except Exception as exc:  # never out of the thread
+            log.warning("Sandbox: the watchdog failed (%s)", type(exc).__name__)
 
     @staticmethod
     def _launch(
@@ -1083,6 +1161,19 @@ class SandboxProcess:
                     job, JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS, ctypes.byref(ui), ctypes.sizeof(ui)
                 ),
                 "SetInformationJobObject (UI restrictions)",
+            )
+            cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                CPU_RATE_PERCENT * 100,
+            )
+            _check(
+                _SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION_CLASS,
+                    ctypes.byref(cpu),
+                    ctypes.sizeof(cpu),
+                ),
+                "SetInformationJobObject (CPU rate)",
             )
         except BaseException:
             _close(job)
@@ -1237,8 +1328,7 @@ class SandboxProcess:
             if self._closed:
                 return
             self._closed = True
-            if self._watchdog is not None:
-                self._watchdog.cancel()
+            self._watch_stop.set()
             if self._job:
                 _TerminateJobObject(self._job, KILL_EXIT_CODE)
             process = self._process
@@ -1485,6 +1575,7 @@ class Sandbox:
                 timeout=timeout,
                 private_desktop=self.private_desktop,
                 on_close=self._released,
+                disk_dir=self.container_dir(),
             )
         except BaseException:
             self._released()

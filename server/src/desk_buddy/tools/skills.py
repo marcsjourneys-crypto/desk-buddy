@@ -112,6 +112,7 @@ BAD_OUTPUT = "failed (bad output)"
 NOT_ALLOWED = "failed: not allowed"
 SANDBOX_UNAVAILABLE = "failed (sandbox unavailable)"
 NO_RESULT = "failed (no result)"
+TOO_MUCH_DISK = "failed (too much disk)"
 MAX_ENV_BYTES = 16 * 1024  # a built skill's .env; a bigger one is ignored
 ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)", re.ASCII)
 
@@ -685,6 +686,8 @@ class SkillRunner:
             result = SkillResult(
                 False, "Built skills can't run on this PC right now.", SANDBOX_UNAVAILABLE
             )
+        elif summary == broker.TOO_MUCH_DISK:
+            result = SkillResult(False, "The skill wrote too much and was stopped.", TOO_MUCH_DISK)
         elif summary == broker.NO_RESULT:
             result = SkillResult(False, f"The skill {NO_RESULT}.", NO_RESULT)
         elif summary.startswith("failed (exit "):

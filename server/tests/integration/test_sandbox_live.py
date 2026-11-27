@@ -18,7 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from desk_buddy.sandbox import KILL_EXIT_CODE, Sandbox, Status, container_folder
+from desk_buddy.sandbox import (
+    CPU_RATE_PERCENT,
+    DISK_STOP,
+    KILL_EXIT_CODE,
+    Sandbox,
+    Status,
+    container_folder,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -682,3 +689,61 @@ def test_the_watchdog_frees_a_blocked_write(box):
 def test_the_process_is_created_inside_the_job(box):
     with box.start(timeout=5) as proc:
         assert proc.in_job_at_creation  # PROC_THREAD_ATTRIBUTE_JOB_LIST worked here
+
+
+# --- the CPU cap and the disk cap ---
+
+
+def test_the_job_has_a_hard_cpu_cap_and_a_cpu_burner_still_ends(box):
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    burn = (
+        "import threading, time, sys\n"
+        "end = time.monotonic() + 2\n"
+        "def spin():\n"
+        "    while time.monotonic() < end: pass\n"
+        "ts = [threading.Thread(target=spin) for _ in range(8)]\n"
+        "[t.start() for t in ts]; [t.join() for t in ts]\n"
+        "print('spun'); sys.stdout.flush()\n"
+    )
+    with box.start(timeout=20) as proc:
+        info = (wintypes.DWORD * 2)()
+        assert k32.QueryInformationJobObject(proc._job, 15, info, ctypes.sizeof(info), None)
+        flags, rate = info[0], info[1]
+        assert flags & 0x1 and flags & 0x4  # enabled, hard cap
+        assert rate == CPU_RATE_PERCENT * 100
+        started = time.monotonic()
+        proc.write_line(json.dumps({"code": burn, "inputs": {}}))
+        assert proc.read_line(15) == "spun"
+        print(f"\ncpu burner took {time.monotonic() - started:.1f} s (cap {CPU_RATE_PERCENT} %)")
+
+
+def test_writing_past_the_disk_cap_ends_the_run(box):
+    fill = (
+        "import os, sys, time\n"
+        "path = os.path.join(os.environ['TEMP'], 'fill.bin')\n"
+        "with open(path, 'wb') as f:\n"
+        "    for i in range(400):\n"
+        "        f.write(b'x' * 1048576); f.flush(); time.sleep(0.005)\n"
+        "print('wrote it all'); sys.stdout.flush()\n"
+    )
+    started = time.monotonic()
+    with box.start(timeout=60) as proc:
+        proc.write_line(json.dumps({"code": fill, "inputs": {}}))
+        lines = []
+        while (line := proc.read_line(60)) is not None:
+            lines.append(line)
+        assert lines == []
+        assert proc.stopped == DISK_STOP
+    assert time.monotonic() - started < 30
+    folder = box.container_dir()
+    assert folder is None or not any(Path(folder).rglob("fill.bin"))  # emptied after

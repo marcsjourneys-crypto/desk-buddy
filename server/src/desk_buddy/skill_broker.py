@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
-from desk_buddy.sandbox import SandboxBusy, SandboxError, SandboxProtocolError
+from desk_buddy.sandbox import DISK_STOP, SandboxBusy, SandboxError, SandboxProtocolError
 from desk_buddy.skill_check import CONFIG_FILE
 from desk_buddy.skills_store import ENTRY, MAX_MANIFEST_BYTES, Manifest
 from desk_buddy.tools.skills import (
@@ -115,6 +115,7 @@ NO_RESULT = "no result"
 UNAVAILABLE = "sandbox unavailable"
 BUSY = "busy"
 INVALID = "not a valid skill"
+TOO_MUCH_DISK = "too much disk"
 
 
 def failed_exit(code: int | None) -> str:
@@ -225,8 +226,8 @@ if __name__ == "__carl__":
 @dataclass(frozen=True)
 class BuiltResult:
     """How a built skill's run ended. `summary` is OK or the failure (TIMED_OUT,
-    BAD_OUTPUT, NO_RESULT, UNAVAILABLE, BUSY, INVALID, or "failed (exit N)"). `text` is
-    the result as the skill gave it (cut to STDOUT_READ_LIMIT characters; not yet
+    BAD_OUTPUT, NO_RESULT, UNAVAILABLE, BUSY, INVALID, TOO_MUCH_DISK or "failed (exit
+    N)"). `text` is the result as the skill gave it (cut to STDOUT_READ_LIMIT characters; not yet
     wrapped as untrusted), `pages` a pages skill's checked pages. `stderr` (a tail) is
     for the server log and the builder only, never for Claude."""
 
@@ -1070,6 +1071,9 @@ def _converse(
         except SandboxError:
             pass  # it ended or was stopped; the end of output follows
     code = proc.wait(EXIT_WAIT_S)
+    if getattr(proc, "stopped", None) == DISK_STOP:
+        logger.warning("Skills: %s wrote too much to disk and was stopped", slug)
+        return ended(TOO_MUCH_DISK, code)
     if getattr(proc, "timed_out", False):
         logger.warning("Skills: %s timed out", slug)
         return ended(TIMED_OUT, code)

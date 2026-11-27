@@ -563,3 +563,82 @@ def test_cleanup_never_chmods_a_link(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "unlink", refuse)
     assert remove_tree(link) == 1
     assert not os.access(target, os.W_OK)  # still read-only: never chmod-ed through the link
+
+
+# --- review fixes: the clipboard verdict, CPU and disk limits, the watchdog ---
+
+
+@pytest.mark.parametrize("code", [None, 0, 1168, 6])
+def test_a_clipboard_failure_without_access_denied_is_unclear(code):
+    report = dict(ALL_BLOCKED, clipboard={"ok": False, "error": "OSError", "code": code})
+    verdict = judge_probe(report, FOLDERS)
+    assert verdict.holes == () and verdict.unclear == ("the clipboard couldn't be checked",)
+
+
+def test_the_clipboard_blocked_with_access_denied_passes():
+    report = dict(ALL_BLOCKED, clipboard={"ok": False, "error": "OSError", "code": 5})
+    assert judge_probe(report, FOLDERS) == Verdict()
+
+
+def test_the_probe_reports_the_clipboard_error_code():
+    assert "ctypes.WinError(ctypes.get_last_error())" in sandbox.PROBE_CODE
+
+
+def test_below_normal_priority_and_a_cpu_cap():
+    assert sandbox.CREATION_FLAGS & sandbox.BELOW_NORMAL_PRIORITY_CLASS
+    assert sandbox.CPU_RATE_PERCENT == 50
+
+
+def test_folder_size_counts_and_stops_early(tmp_path):
+    (tmp_path / "a").write_bytes(b"x" * 1000)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b").write_bytes(b"y" * 500)
+    assert sandbox.folder_size(tmp_path) == 1500
+    assert sandbox.folder_size(tmp_path, stop_after=100) > 100
+    assert sandbox.folder_size(tmp_path / "missing") == 0
+
+
+def bare_process(**attrs):
+    """A SandboxProcess without a real process, for the watchdog."""
+    proc = sandbox.SandboxProcess.__new__(sandbox.SandboxProcess)
+    proc._closed = False
+    proc._stopped = None
+    proc._watch_stop = __import__("threading").Event()
+    proc._disk_dir = None
+    proc._disk_cap = sandbox.DISK_CAP_BYTES
+    proc.__dict__.update(attrs)
+    return proc
+
+
+def test_the_watchdog_kills_at_the_deadline_quietly(caplog):
+    kills = []
+
+    proc = bare_process()
+
+    def failing_kill(why):
+        kills.append(why)
+        raise sandbox.SandboxError("TerminateJobObject failed", 5)
+
+    proc._kill_for = failing_kill
+    proc._watch(time.monotonic() + 0.05)  # returns; nothing escapes the thread
+    assert kills == ["timed out"]
+    assert "TerminateJobObject failed" in caplog.text
+
+
+def test_the_watchdog_kills_past_the_disk_cap(tmp_path):
+    kills = []
+    proc = bare_process(_disk_dir=tmp_path, _disk_cap=1000)
+    proc._kill_for = kills.append
+    (tmp_path / "big").write_bytes(b"z" * 2000)
+    started = time.monotonic()
+    proc._watch(time.monotonic() + 10)
+    assert kills == [sandbox.DISK_STOP] and time.monotonic() - started < 2
+
+
+def test_the_watchdog_stops_when_the_run_closes(tmp_path):
+    kills = []
+    proc = bare_process(_disk_dir=tmp_path)
+    proc._kill_for = kills.append
+    proc._watch_stop.set()
+    proc._watch(time.monotonic() + 10)
+    assert kills == []

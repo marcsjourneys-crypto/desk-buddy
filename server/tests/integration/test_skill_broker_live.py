@@ -150,3 +150,14 @@ def test_no_result_crash_and_timeout(box):
     assert crashed.summary == "failed (exit 1)" and "ValueError" in crashed.stderr
     slow = run(box, "import time\ntime.sleep(30)", timeout=2)
     assert slow.summary == sb.TIMED_OUT
+
+
+def test_too_much_disk_is_its_own_failure(box):
+    code = (
+        "import os\n"
+        "with open(os.path.join(os.environ['TEMP'], 'x.bin'), 'wb') as f:\n"
+        "    for _ in range(400):\n"
+        "        f.write(b'x' * 1048576); f.flush()\n"
+        "        __import__('time').sleep(0.005)\n"
+    )
+    assert run(box, code, timeout=60).summary == sb.TOO_MUCH_DISK
