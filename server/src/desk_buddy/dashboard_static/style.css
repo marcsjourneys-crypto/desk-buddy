@@ -323,11 +323,15 @@ button[hidden] { display: none; }
   overflow-y: auto;
 }
 .builder-chat .msg.note { color: var(--muted); }
-.builder-chat .msg.note.error { color: var(--red); }
-.builder-chat .msg.note.info { color: var(--green); }
 .builder-chat .msg.pending .text { opacity: 0.7; }
-.builder-working { color: var(--brass); font-size: 13px; margin: 0 0 8px; overflow-wrap: anywhere; }
-.builder-working[hidden], .builder-card[hidden], #builder-reason[hidden], #builder-chat-empty[hidden] { display: none; }
+.builder-status { font-size: 13px; margin: 0 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.builder-status:empty { margin: 0; }
+.builder-status.working { color: var(--brass); }
+.builder-status.error { color: var(--red); }
+.builder-status.info { color: var(--green); }
+.builder-card[hidden], #builder-reason[hidden], #builder-chat-empty[hidden] { display: none; }
+/* The key box: masked like a password, but not one, so password managers leave it alone. */
+.key-input { -webkit-text-security: disc; }
 .spacer { flex: 1; }
 #builder-discard.confirm { background: var(--red); color: #2a1210; border-color: var(--red); }
 .builder-card {

@@ -222,7 +222,7 @@ def test_the_build_a_skill_panel_is_first_on_the_apps_tab():
     for part in (
         'id="builder-reason"',
         'id="builder-chat"',
-        'id="builder-working"',
+        'id="builder-status"',
         'id="builder-usage"',
         'id="builder-card"',
     ):
@@ -235,20 +235,40 @@ def test_the_build_a_skill_panel_is_first_on_the_apps_tab():
     assert ">Send<" in BUILDER and ">Start over<" in BUILDER
     assert (
         "Your messages and the pages the builder reads go to Anthropic. "
-        "A skill usually costs a few cents to build."
+        "A skill usually costs 5 to 25 cents to build."
     ) in BUILDER
 
 
+def test_only_the_status_line_is_a_live_region_not_the_chat():
+    chat = re.search(r'<ol[^>]*id="builder-chat"[^>]*>', BUILDER).group(0)
+    assert "aria-live" not in chat
+    status = re.search(r'<p[^>]*id="builder-status"[^>]*>', BUILDER).group(0)
+    assert 'aria-live="polite"' in status and 'role="status"' in status
+    assert "hidden" not in status  # always in the page, so changes are announced
+    render = _fn("renderStatus")
+    assert "Working…" in render and "builder.local.text" in render
+
+
 def test_the_builder_is_disabled_when_unavailable_and_says_why():
-    locked = _fn("builderLocked")
-    for part in ("builder.inFlight", "!view.available", "view.busy"):
-        assert part in locked
+    busy = _fn("builderBusy")
+    for part in ("builder.inFlight", "!view", "view.busy"):
+        assert part in busy
+    assert "builderBusy() || !builder.view.available" in _fn("builderLocked")
     render = _fn("renderBuilder")
     assert "view.reason" in render
     assert '$("builder-text").disabled = locked' in render
     assert '$("builder-send").disabled = locked' in render
     assert "turns_left" in render and "costText(" in render
     assert "¢ so far" in _fn("costText")
+
+
+def test_start_over_and_saving_a_key_only_wait_for_a_request_not_availability():
+    # The server allows both while the builder is unavailable (say, computer control off).
+    assert "discard.disabled = builderBusy()" in _fn("renderBuilder")
+    assert '"/api/builder/discard", {}, (r) => (r && r.message) || null, builderBusy)' in JS
+    assert "keyRow(key, builderBusy())" in _fn("renderCard")
+    assert '"/api/builder/key", { name: key.name, value }, saved, builderBusy)' in _fn("keyRow")
+    assert "locked = builderLocked" in JS and "if (locked()) return null" in _fn("builderRequest")
 
 
 def test_the_chat_is_rendered_as_text_with_roles_and_enter_sends():
@@ -259,7 +279,6 @@ def test_the_chat_is_rendered_as_text_with_roles_and_enter_sends():
     assert 'api("POST", path, body)' in _fn("builderRequest")
     assert '"/api/builder/message", { text }' in JS
     assert 'event.key === "Enter" && !event.shiftKey' in JS
-    assert "Working…" in _fn("renderWorking")
 
 
 def test_every_builder_request_goes_through_api_and_sends_the_token():
@@ -276,8 +295,11 @@ def test_builder_events_show_progress_and_refresh_on_done_never_in_the_live_list
     assert "builderEvent(event)" in case and "say(" not in case and "action(" not in case
     handler = _fn("builderEvent")
     assert "event.done" in handler and "loadBuilder()" in handler and "loadSkills()" in handler
-    assert "builder.progress = event.text" in handler and "renderWorking()" in handler
+    assert "builder.progress = event.text" in handler and "renderStatus()" in handler
     assert "addItem" not in handler
+    # Progress from another tab's request locks this page's buttons until its "done".
+    assert "!builder.inFlight" in handler and "builder.view.busy = true" in handler
+    assert "renderBuilder()" in handler
 
 
 def test_start_over_asks_twice_on_the_page_never_with_a_dialog():
@@ -298,9 +320,21 @@ def test_the_card_shows_what_the_skill_reaches_and_cant_do():
     assert '"a"' not in JS and "href" not in JS
 
 
-def test_a_key_box_is_write_only():
+def test_a_key_box_is_write_only_and_password_managers_leave_it_alone():
     key = _fn("keyRow")
-    assert 'type: "password"' in key and 'autocomplete: "off"' in key
+    # Masked by CSS, not a password box (managers would offer to save or fill it).
+    assert 'type: "text"' in key and 'type: "password"' not in JS
+    assert 'class: "key-input"' in key and ".key-input { -webkit-text-security: disc; }" in CSS
+    for part in ('autocomplete: "off"', 'autocapitalize: "off"', "spellcheck: false"):
+        assert part in key
+    for attribute in (
+        '["data-lpignore", "true"]',
+        '["data-1p-ignore", ""]',
+        '["data-bwignore", ""]',
+        '["data-form-type", "other"]',
+    ):
+        assert attribute in key
+    assert "input.setAttribute(name, value)" in key
     assert "maxLength: 200" in key
     assert 'input.value = ""' in key
     assert '"key saved"' in key and '"no key yet"' in key
@@ -315,6 +349,9 @@ def test_try_it_and_install_only_after_a_try():
     assert '"Try it"' in inputs and '"/api/builder/try", { inputs }' in inputs
     assert '"select"' in inputs and "examples[choice.name]" in inputs and "choice.default" in inputs
     assert "examples.text" in inputs and "maxLength: spec.max_length" in inputs
+    # Each label is tied to its input.
+    assert "const id = `builder-try-${i}`" in inputs and "htmlFor: id" in inputs
+    assert 'id: "builder-try-text"' in inputs and 'htmlFor: "builder-try-text"' in inputs
     assert "disabled: locked || !card.tried" in inputs
     assert '"Press Try it first"' in inputs
     assert '"/api/builder/install"' in inputs

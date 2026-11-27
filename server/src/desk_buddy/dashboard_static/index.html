@@ -102,9 +102,9 @@
       <h2>Build a skill</h2>
       <p class="hint">Tell CARL in your own words what you'd like it to look up, and it writes a small skill for you: one that can only read the websites it names. Try it here, then Install it.</p>
       <p id="builder-reason" class="hint skills-note" hidden></p>
-      <ol id="builder-chat" class="builder-chat" aria-label="The skill builder's chat" aria-live="polite"></ol>
+      <ol id="builder-chat" class="builder-chat" aria-label="The skill builder's chat"></ol>
       <p id="builder-chat-empty" class="empty">For example: “Tell me the weather in my town in one sentence.”</p>
-      <p id="builder-working" class="builder-working" hidden></p>
+      <p id="builder-status" class="builder-status" role="status" aria-live="polite"></p>
       <textarea id="builder-text" rows="3" maxlength="2000" spellcheck="true" aria-label="Your message to the skill builder" placeholder="What should the skill do? (Enter sends, Shift+Enter starts a new line)" disabled></textarea>
       <div class="row">
         <span id="builder-usage" class="count"></span>
@@ -112,7 +112,7 @@
         <button type="button" id="builder-discard" class="secondary" disabled>Start over</button>
         <button type="button" id="builder-send" disabled>Send</button>
       </div>
-      <p class="hint privacy">Your messages and the pages the builder reads go to Anthropic. A skill usually costs a few cents to build.</p>
+      <p class="hint privacy">Your messages and the pages the builder reads go to Anthropic. A skill usually costs 5 to 25 cents to build.</p>
       <div id="builder-card" class="builder-card" hidden></div>
     </div>
     <div class="panel">

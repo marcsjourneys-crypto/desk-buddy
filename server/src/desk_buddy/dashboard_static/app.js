@@ -1152,9 +1152,15 @@
   };
 
   // Every builder button waits while any builder request runs (here or in another tab).
-  function builderLocked() {
+  function builderBusy() {
     const view = builder.view;
-    return builder.inFlight || !view || !view.available || Boolean(view.busy);
+    return builder.inFlight || !view || Boolean(view.busy);
+  }
+
+  // Talking to the model, trying and installing also need the builder to be available.
+  // Start over and saving a key don't (the server allows them either way).
+  function builderLocked() {
+    return builderBusy() || !builder.view.available;
   }
 
   async function loadBuilder() {
@@ -1176,7 +1182,13 @@
       if (skills.view !== null && skills.busy === null) loadSkills();
     } else if (typeof event.text === "string") {
       builder.progress = event.text;
-      renderWorking();
+      if (!builder.inFlight && builder.view !== null && !builder.view.busy) {
+        // Another tab started something: lock the buttons until its "done" refreshes.
+        builder.view.busy = true;
+        renderBuilder();
+      } else {
+        renderStatus();
+      }
     }
   }
 
@@ -1191,9 +1203,10 @@
   }
 
   // One POST; `info` turns a success into this page's note: a string, { text, error } or
-  // null for none. Returns the answer, or null after a failure (shown as a note).
-  async function builderRequest(path, body, info) {
-    if (builderLocked()) return null;
+  // null for none. `locked` says whether it may start. Returns the answer, or null after a
+  // failure (shown as a note).
+  async function builderRequest(path, body, info, locked = builderLocked) {
+    if (locked()) return null;
     builder.inFlight = true;
     builder.progress = "";
     builder.local = null;
@@ -1234,11 +1247,21 @@
     return `about ${Math.round(cents)}¢ so far`;
   }
 
-  function renderWorking() {
-    const working = $("builder-working");
+  // The one live region: "Working…" with the latest progress line while busy, else this
+  // page's last note (an error, or Install's answer). The chat itself isn't announced.
+  function renderStatus() {
+    const status = $("builder-status");
     const busy = builder.inFlight || Boolean(builder.view && builder.view.busy);
-    working.hidden = !busy;
-    working.textContent = busy ? `Working…${builder.progress ? ` ${builder.progress}` : ""}` : "";
+    if (busy) {
+      status.textContent = `Working…${builder.progress ? ` ${builder.progress}` : ""}`;
+      status.className = "builder-status working";
+    } else if (builder.local) {
+      status.textContent = builder.local.text;
+      status.className = `builder-status ${builder.local.error ? "error" : "info"}`;
+    } else {
+      status.textContent = "";
+      status.className = "builder-status"; // empty, but kept in the page: a live region
+    }
   }
 
   function renderBuilder() {
@@ -1260,20 +1283,16 @@
       line.classList.add("pending");
       lines.push(line);
     }
-    if (builder.local) {
-      const kind = builder.local.error ? "error" : "info";
-      lines.push(el("li", { class: `msg note ${kind}` }, el("span", { class: "text", text: builder.local.text })));
-    }
     chat.replaceChildren(...lines);
     chat.scrollTop = chat.scrollHeight;
     $("builder-chat-empty").hidden = lines.length > 0;
-    renderWorking();
+    renderStatus();
 
     const turnsLeft = view ? view.turns_left : 0;
     $("builder-text").disabled = locked || turnsLeft <= 0;
     $("builder-send").disabled = locked || turnsLeft <= 0;
     const discard = $("builder-discard");
-    discard.disabled = locked || !view || !(view.draft || view.chat.length);
+    discard.disabled = builderBusy() || !(view.draft || view.chat.length);
     if (discard.disabled) resetDiscard();
 
     const usage = [];
@@ -1318,23 +1337,35 @@
       el("p", { class: "card-fact cant", text: CANT }),
     );
     if (card.text_note) parts.push(el("p", { class: "card-fact", text: card.text_note }));
-    for (const key of card.keys) parts.push(keyRow(key, locked));
+    for (const key of card.keys) parts.push(keyRow(key, builderBusy()));
     parts.push(tryInputs(card, locked));
     if (card.last_try) parts.push(lastTry(card.last_try));
     box.replaceChildren(...parts);
   }
 
   // A write-only key box: the value is sent once and never comes back; the page only
-  // knows "key saved" or "no key yet".
+  // knows "key saved" or "no key yet". A text box masked by CSS rather than a password
+  // box, and marked for password managers to leave alone: they'd offer to save it, or
+  // fill in the user's own password.
   function keyRow(key, locked) {
     const input = el("input", {
-      type: "password",
+      type: "text",
+      class: "key-input",
       autocomplete: "off",
+      autocapitalize: "off",
       maxLength: 200,
       spellcheck: false,
       placeholder: "paste the key",
       "aria-label": `Key ${key.name}`,
     });
+    for (const [name, value] of [
+      ["data-lpignore", "true"],
+      ["data-1p-ignore", ""],
+      ["data-bwignore", ""],
+      ["data-form-type", "other"],
+    ]) {
+      input.setAttribute(name, value);
+    }
     const save = el("button", { type: "button", text: "Save", disabled: locked });
     const status = el("span", {
       class: key.saved ? "key-status saved" : "key-status",
@@ -1348,7 +1379,8 @@
         renderBuilder();
         return;
       }
-      builderRequest("/api/builder/key", { name: key.name, value }, () => `Saved the key ${key.name}.`);
+      const saved = () => `Saved the key ${key.name}.`;
+      builderRequest("/api/builder/key", { name: key.name, value }, saved, builderBusy);
     };
     save.addEventListener("click", send);
     input.addEventListener("keydown", (event) => {
@@ -1371,37 +1403,39 @@
     const values = builder.tryValues.values;
     const examples = card.example_inputs || {};
     const fields = el("div", { class: "builder-inputs" });
-    for (const choice of card.inputs.choices) {
+    card.inputs.choices.forEach((choice, i) => {
       const options = choice.options;
       const pick = [values[choice.name], examples[choice.name], choice.default, options[0]].find((v) =>
         options.includes(v),
       );
       values[choice.name] = pick;
-      const select = el("select", { "aria-label": choice.name, disabled: locked });
+      const id = `builder-try-${i}`;
+      const select = el("select", { id, disabled: locked });
       for (const option of options) {
         select.append(el("option", { value: option, text: option, selected: option === pick }));
       }
       select.addEventListener("change", () => {
         values[choice.name] = select.value;
       });
-      fields.append(el("label", { class: "label", text: choice.name, title: choice.description }), select);
-    }
+      const label = el("label", { class: "label", htmlFor: id, text: choice.name, title: choice.description });
+      fields.append(label, select);
+    });
     const spec = card.inputs.text;
     if (spec) {
       if (typeof values.text !== "string") values.text = typeof examples.text === "string" ? examples.text : "";
       const text = el("input", {
         type: "text",
+        id: "builder-try-text",
         value: values.text,
         maxLength: spec.max_length,
         spellcheck: true,
         placeholder: spec.description,
-        "aria-label": spec.description || "text",
         disabled: locked,
       });
       text.addEventListener("input", () => {
         values.text = text.value;
       });
-      fields.append(el("label", { class: "label", text: "text", title: spec.description }), text);
+      fields.append(el("label", { class: "label", htmlFor: "builder-try-text", text: "text" }), text);
     }
     const tryButton = el("button", { type: "button", text: "Try it", disabled: locked });
     tryButton.addEventListener("click", () => {
@@ -1493,7 +1527,7 @@
       return;
     }
     resetDiscard();
-    builderRequest("/api/builder/discard", {}, (r) => (r && r.message) || null);
+    builderRequest("/api/builder/discard", {}, (r) => (r && r.message) || null, builderBusy);
   });
   discardButton.addEventListener("blur", resetDiscard);
 
