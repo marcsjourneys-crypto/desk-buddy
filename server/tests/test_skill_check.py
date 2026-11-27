@@ -119,11 +119,15 @@ def test_morning_brief_example_is_refused_only_for_its_imports():
     built version (below) fetches through carl."""
     found = check_code((EXAMPLES / "morning-brief" / "main.py").read_text(encoding="utf-8"))
     assert len(found) == 3, found
-    assert found[0].endswith(
-        "importing ipaddress won't work; a built skill uses carl and a few standard modules"
-    )
+    assert found[0].endswith(f"importing ipaddress {NOT_LISTED}")
     assert found[1].endswith(f"importing urllib.request {USE_FETCH}")
-    assert "importing concurrent.futures won't work" in found[2]
+    assert found[2].endswith(f"importing concurrent.futures {NOT_LISTED}")
+
+
+NOT_LISTED = (
+    "isn't on the list for built skills; use carl and the standard modules listed in the "
+    "builder's rules"
+)
 
 
 BUILT_BRIEF = '''
@@ -245,10 +249,10 @@ def test_a_realistic_built_skill_passes():
         ("import urllib.error\n", "urllib.error"),
         ("from urllib import request\n", "urllib.request"),
         ("from urllib.request import urlopen\n", "urllib.request"),
-        ("import http\n", "http"),
         ("import http.client\n", "http.client"),
         ("import http.server\n", "http.server"),
-        ("from http import client\n", "http"),
+        ("from http import client\n", "http.client"),
+        ("from http import cookiejar\n", "http.cookiejar"),
         ("import ssl\n", "ssl"),
         ("import socket\n", "socket"),
         ("import requests\n", "requests"),
@@ -319,7 +323,44 @@ def test_zoneinfo_points_at_now(source, module):
 def test_other_modules_are_refused(source, word):
     found = problems(source)
     assert len(found) == 1
-    assert found[0].startswith(f"line 1: {word} won't work")
+    assert found[0].startswith(f"line 1: {word} ")
+    assert "won't work" in found[0] or found[0].endswith(NOT_LISTED)
+
+
+def test_an_unlisted_module_points_at_the_builders_rules():
+    assert problems("import ipaddress\n") == [f"line 1: importing ipaddress {NOT_LISTED}"]
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "heapq",
+        "bisect",
+        "copy",
+        "uuid",
+        "struct",
+        "binascii",
+        "secrets",
+        "difflib",
+        "pprint",
+        "contextlib",
+        "abc",
+        "numbers",
+    ],
+)
+def test_harmless_modules_are_allowed(module):
+    assert problems(f"import {module}\n") == []
+
+
+@pytest.mark.parametrize(
+    "source", ["import http\n", "from http import HTTPStatus\n", "import http as h\n"]
+)
+def test_bare_http_is_allowed(source):
+    assert problems(source) == []
+
+
+def test_other_http_submodules_are_not_listed():
+    assert problems("import http.cookies\n") == [f"line 1: importing http.cookies {NOT_LISTED}"]
 
 
 @pytest.mark.parametrize("source", ["from . import helper\n", "from .helper import x\n"])
@@ -347,6 +388,20 @@ def test_breakpoint_is_refused():
     assert problems("def f():\n    breakpoint()\n") == [
         "line 2: breakpoint won't work in the sandbox; remove it"
     ]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "input = 3\nprint(input)\n",
+        "def f(input):\n    return input\n",
+        "x = {'input': 1}['input']\n",
+        "breakpoint = None\n",
+        "f = input\n",
+    ],
+)
+def test_input_and_breakpoint_as_names_are_fine(source):
+    assert problems(source) == []
 
 
 def test_print_is_tolerated():

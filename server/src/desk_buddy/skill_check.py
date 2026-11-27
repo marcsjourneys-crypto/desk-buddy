@@ -6,8 +6,8 @@ from the `carl` helper module, which CARL's fetch broker (`skill_broker.py`) ser
 its own side. The sandbox and the broker are the lock; this check only steers the model
 away from code that can't work there, early and in words it can act on: a short list of
 standard modules plus `carl`, no network or process modules (they fail in the sandbox),
-no `zoneinfo` (the sandbox has no time-zone database), and no `input` or `breakpoint`
-(the inputs come from `carl`). Every problem names its line.
+no `zoneinfo` (the sandbox has no time-zone database), and no call to `input` or
+`breakpoint` (the inputs come from `carl`). Every problem names its line.
 
 `check_files` checks the folder itself: a built skill is only `skill.json`, `main.py`,
 an optional `config.json` and an optional `.env`, all regular files, with no folders and
@@ -66,8 +66,22 @@ ALLOWED_MODULES = frozenset(
         "hashlib",
         "gzip",
         "zlib",
+        "heapq",
+        "bisect",
+        "copy",
+        "uuid",
+        "struct",
+        "binascii",
+        "secrets",
+        "difflib",
+        "pprint",
+        "contextlib",
+        "abc",
+        "numbers",
     }
 )
+# Bare `http` is fine (http.HTTPStatus); its network submodules are below.
+HTTP_PACKAGE = "http"
 # CARL's helper module: exactly this name.
 CARL_MODULE = "carl"
 
@@ -76,7 +90,9 @@ NETWORK_MODULES = frozenset(
     {
         "urllib.request",
         "urllib.error",
-        "http",
+        "http.client",
+        "http.server",
+        "http.cookiejar",
         "ssl",
         "socket",
         "socketserver",
@@ -134,6 +150,12 @@ def check_code(source: str) -> list[str]:
             module = node.module or ""
             module_problem = _module_problem(module)
             if module_problem is None:
+                # The package is fine, but a name may be a refused submodule
+                # (from http import client).
+                for alias in node.names:
+                    full = f"{module}.{alias.name}"
+                    if _refused(full):
+                        add(node, _module_problem(full) or full)
                 continue
             # A submodule may be allowed (from xml.etree import ElementTree).
             full_problems = [_module_problem(f"{module}.{alias.name}") for alias in node.names]
@@ -143,8 +165,12 @@ def check_code(source: str) -> list[str]:
                         add(node, problem)
             elif any(full_problems):
                 add(node, module_problem)
-        elif isinstance(node, ast.Name) and node.id in REFUSED_BUILTINS:
-            add(node, REFUSED_BUILTINS[node.id])
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in REFUSED_BUILTINS
+        ):  # only a call: `input` as a variable name is fine
+            add(node, REFUSED_BUILTINS[node.func.id])
     return _tidy(problems)
 
 
@@ -154,7 +180,7 @@ def _within(name: str, modules: frozenset[str]) -> bool:
 
 def _module_problem(name: str) -> str | None:
     """Why importing a module won't work in a built skill, or None if it's fine."""
-    if name == CARL_MODULE or _within(name, ALLOWED_MODULES):
+    if name in (CARL_MODULE, HTTP_PACKAGE) or _within(name, ALLOWED_MODULES):
         return None
     if name == "urllib" or _within(name, NETWORK_MODULES):
         return f"importing {name} won't work in the sandbox; {USE_FETCH}"
@@ -165,7 +191,17 @@ def _module_problem(name: str) -> str | None:
         )
     if _within(name, TIME_ZONE_MODULES):
         return f"{name} {NO_TIME_ZONES}"
-    return f"importing {name} won't work; a built skill uses carl and a few standard modules"
+    return (
+        f"importing {name} isn't on the list for built skills; use carl and the standard "
+        "modules listed in the builder's rules"
+    )
+
+
+def _refused(name: str) -> bool:
+    """A module refused outright (network, processes, time zones), not just unlisted."""
+    return any(
+        _within(name, modules) for modules in (NETWORK_MODULES, PROCESS_MODULES, TIME_ZONE_MODULES)
+    )
 
 
 def _tidy(problems: list[tuple[int, int, str]]) -> list[str]:
