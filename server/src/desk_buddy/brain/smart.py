@@ -5,7 +5,7 @@ import re
 import time
 from collections.abc import Callable
 
-STAY_SECONDS = 120.0  # after a smart answer, the next question within this stays smart
+STAY_SECONDS = 120.0  # questions this soon after the one that brought the smart model in
 
 # Word sequences that ask for the smart model, anywhere in what the user said.
 SMART_PHRASES: tuple[tuple[str, ...], ...] = (
@@ -50,9 +50,16 @@ class SmartRouter:
             return FOLLOW_ON
         return None
 
-    def answered(self, smart: bool) -> None:
-        """After a reply (also one cut off): a smart one restarts the stay, a Haiku one ends it."""
-        self._until = self._clock() + STAY_SECONDS if smart else None
+    def answered(self, route: str | None) -> None:
+        """After a reply (also one cut off), given the route of the model that answered
+        (None for Haiku). Only the question that brought the smart model in (ASKED or
+        HANDED_OVER) starts the stay; a FOLLOW_ON answer leaves it to run out, so a steady
+        chat drops back to Haiku STAY_SECONDS after the hard question. A Haiku answer
+        (also UNAVAILABLE) ends it."""
+        if route in (ASKED, HANDED_OVER):
+            self._until = self._clock() + STAY_SECONDS
+        elif route != FOLLOW_ON:
+            self._until = None
 
     def forget(self) -> None:
         self._until = None

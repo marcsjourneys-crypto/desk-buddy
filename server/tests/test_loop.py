@@ -1806,6 +1806,23 @@ def test_the_next_question_within_the_stay_is_a_follow_on_and_later_ones_are_not
     assert chat.routes == [ASKED, FOLLOW_ON, None]
 
 
+def test_follow_on_answers_dont_extend_the_stay():
+    orch, chat, transcriber, clock = smart_rig()
+
+    async def scenario():
+        transcriber.text = "think hard: what's 17 times 23?"
+        await talk(orch)
+        clock.now += 70
+        transcriber.text = "and divided by 7?"
+        await talk(orch)
+        clock.now += 70  # 140 s after the asked answer, 70 s after the follow-on
+        transcriber.text = "what time is it?"
+        await talk(orch)
+
+    asyncio.run(scenario())
+    assert chat.routes == [ASKED, FOLLOW_ON, None]
+
+
 def test_a_haiku_answer_ends_the_stay():
     orch, chat, transcriber, clock = smart_rig()
 

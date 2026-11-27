@@ -5,8 +5,10 @@ import pytest
 from desk_buddy.brain.smart import (
     ASKED,
     FOLLOW_ON,
+    HANDED_OVER,
     SMART_PHRASES,
     STAY_SECONDS,
+    UNAVAILABLE,
     SmartRouter,
     wants_smart,
 )
@@ -48,41 +50,68 @@ def test_no_route_at_first():
 def test_a_smart_answer_starts_the_stay():
     clock = FakeClock()
     router = SmartRouter(clock=clock)
-    router.answered(True)
+    router.answered(ASKED)
     clock.now += 119
     assert router.route("and divided by 7?") == FOLLOW_ON
     clock.now += 2  # 121 s after the answer
     assert router.route("and divided by 7?") is None
 
 
-def test_each_smart_answer_restarts_the_stay():
+def test_a_handover_starts_the_stay():
     clock = FakeClock()
     router = SmartRouter(clock=clock)
-    router.answered(True)
+    router.answered(HANDED_OVER)
+    clock.now += 119
+    assert router.route("more?") == FOLLOW_ON
+
+
+def test_a_follow_on_answer_doesnt_extend_the_stay():
+    clock = FakeClock()
+    router = SmartRouter(clock=clock)
+    router.answered(ASKED)
     clock.now += 100
-    router.answered(True)
+    router.answered(FOLLOW_ON)
+    clock.now += 19
+    assert router.route("more?") == FOLLOW_ON
+    clock.now += 2  # 121 s after the asked answer, 21 s after the follow-on
+    assert router.route("more?") is None
+    assert STAY_SECONDS == 120
+
+
+def test_asking_again_restarts_the_stay():
+    clock = FakeClock()
+    router = SmartRouter(clock=clock)
+    router.answered(ASKED)
+    clock.now += 100
+    router.answered(ASKED)
     clock.now += 100
     assert router.route("more?") == FOLLOW_ON
-    assert STAY_SECONDS == 120
+
+
+def test_an_unavailable_answer_ends_the_stay():
+    router = SmartRouter(clock=FakeClock())
+    router.answered(ASKED)
+    router.answered(UNAVAILABLE)
+    assert router.route("more?") is None
 
 
 def test_a_haiku_answer_ends_the_stay():
     clock = FakeClock()
     router = SmartRouter(clock=clock)
-    router.answered(True)
-    router.answered(False)
+    router.answered(ASKED)
+    router.answered(None)
     assert router.route("more?") is None
 
 
 def test_forget_ends_the_stay():
     router = SmartRouter(clock=FakeClock())
-    router.answered(True)
+    router.answered(ASKED)
     router.forget()
     assert router.route("more?") is None
 
 
 def test_a_phrase_is_asked_even_during_a_stay():
     router = SmartRouter(clock=FakeClock())
-    router.answered(True)
+    router.answered(ASKED)
     assert router.route("think harder about that") == ASKED
     assert SmartRouter(clock=FakeClock()).route("think hard about X") == ASKED

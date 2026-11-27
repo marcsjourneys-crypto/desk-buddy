@@ -18,7 +18,7 @@ from desk_buddy.audio import duration_seconds
 from desk_buddy.brain.emotion import DEFAULT_EMOTION, EmotionParser
 from desk_buddy.brain.memory import Conversation, is_forget_command
 from desk_buddy.brain.personality import Line, Personality
-from desk_buddy.brain.smart import UNAVAILABLE, SmartRouter
+from desk_buddy.brain.smart import SmartRouter
 from desk_buddy.events import NULL_BUS
 from desk_buddy.llm import Chat, LLMError, LLMRefusal, SentenceSplitter
 from desk_buddy.stt import Transcriber
@@ -714,14 +714,15 @@ class Orchestrator:
                     self._set_state(State.IDLE)
 
     def _note_answer(self, turn: _Turn, answered_by: tuple[str, str] | None) -> None:
-        """Tell the router who answered, so a smart answer starts (or restarts) the stay
-        and a Haiku one ends it. A reply that was heard counts even if it was cut off (or
+        """Tell the router who answered and how, so the question that brought the smart
+        model in starts (or restarts) the stay, a follow-on leaves it, and a Haiku one ends
+        it. A reply that was heard counts even if it was cut off (or
         ended at the server's yes question); a failed turn, or one cut off before CARL
         said anything, leaves the stay as it was."""
         if self._smart is None or turn.failed:
             return
         if turn.complete or turn.spoken or turn.asked:
-            self._smart.answered(answered_by is not None and answered_by[1] != UNAVAILABLE)
+            self._smart.answered(answered_by[1] if answered_by is not None else None)
 
     def _remember(self, turn: _Turn) -> None:
         """Keep what the user actually heard, plus every tool call that ran (the action
