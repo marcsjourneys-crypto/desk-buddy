@@ -767,6 +767,46 @@ def test_the_brain_and_the_dashboard_share_one_skills_store_and_runner(
     assert brain.skills.approvals_file == tmp_path / "desk-buddy" / "skills.json"
 
 
+def test_one_skill_builder_is_made_and_given_to_the_dashboard(monkeypatch, fakes, calls, tmp_path):
+    from desk_buddy.apps_store import AppsStore
+    from desk_buddy.personality_store import PersonalityStore
+    from desk_buddy.skill_builder import SkillBuilder
+
+    uv = tmp_path / "bin" / "uv.exe"
+    uv.parent.mkdir()
+    uv.write_bytes(b"")
+    monkeypatch.setenv("PATH", str(uv.parent))
+    made = {}
+    real = entry.create_dashboard
+
+    def spy_dashboard(**kwargs):
+        made.update(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(entry, "create_dashboard", spy_dashboard)
+    monkeypatch.setattr(entry, "load_settings", lambda: Settings(anthropic_api_key="k"))
+    entry.main()
+    builder = made["builder"]
+    assert isinstance(builder, SkillBuilder)
+    # The same skills store, runner and setup lock as the Apps tab's approvals.
+    assert builder._store is made["skills"]
+    assert builder._runner is made["skill_runner"] is not None
+    assert builder._setup_lock is made["setup_lock"] is not None
+    assert builder.drafts_dir == tmp_path / "desk-buddy" / "skill-drafts"  # never the real one
+    assert builder.on_progress is not None  # the dashboard wired it to the event bus
+    # The settings are the dashboard's latest; names and location come from the stores.
+    live = made["live"]
+    assert builder._settings() is live.latest
+    assert set(builder._other_names()) == set()
+    assert builder._location() == {}
+    apps: AppsStore = made["apps"]
+    apps.update_bookmarks([{"name": "the news", "url": "https://news.example/"}])
+    assert "the news" in set(builder._other_names())
+    personality: PersonalityStore = made["personality"]
+    personality.update({"about": {"city": "Leeds", "country": "GB"}})
+    assert builder._location() == {"city": "Leeds", "country": "GB"}
+
+
 def test_shutdown_kills_a_running_setup_before_the_dashboard_stops(
     monkeypatch, fakes, calls, tmp_path
 ):

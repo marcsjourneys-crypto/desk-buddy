@@ -35,6 +35,7 @@ from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.ptt import KeyWatcher, parse_key
 from desk_buddy.server import ServerStartError, create_app, start_server
 from desk_buddy.settings_store import LiveSettings, SettingsStore
+from desk_buddy.skill_builder import SkillBuilder
 from desk_buddy.skills_store import MAX_APPROVED, SkillsStore, taken_names
 from desk_buddy.stt import WhisperTranscriber
 from desk_buddy.tools import build_tools
@@ -224,6 +225,17 @@ async def _run(settings: Settings) -> None:
             log.info("Robot link: off (no ROBOT_TOKEN)")
 
         voice = "sapi" if settings.tts_engine == "sapi" else f"piper {settings.tts_voice}"
+        # One skill setup at a time: the Apps tab's approvals and the builder's Install.
+        setup_lock = threading.Lock()
+        builder = SkillBuilder(
+            lambda: live.latest,  # dashboard changes count at once (the smart model, say)
+            skills,
+            skill_runner,
+            app_dir=app_data_dir(),
+            other_names=lambda: taken_names(*apps.snapshot()[1:]),
+            location=lambda: personality.current().about.location,
+            setup_lock=setup_lock,
+        )
         dashboard_app = create_dashboard(
             port=settings.dashboard_port,
             token=secrets.token_urlsafe(32),  # put into the page: changes must carry it
@@ -244,6 +256,8 @@ async def _run(settings: Settings) -> None:
             apps=apps,
             skills=skills,
             skill_runner=skill_runner,
+            setup_lock=setup_lock,
+            builder=builder,
             control=dashboard_control(on_key, events),
         )
         dashboard = await start_dashboard(dashboard_app, settings.dashboard_port)

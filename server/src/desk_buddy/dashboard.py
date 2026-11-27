@@ -9,8 +9,9 @@ browser could still try to reach it, so:
   DNS rebinding from reading anything;
 - every change (PUT/POST/DELETE) must carry our Origin and the X-CARL-Token header, a random
   per-process token put into the page we serve (CSRF);
-- listing Windows' apps (it starts PowerShell) and listing the skills (it reads the
-  skill folders) need the X-CARL-Token header too;
+- listing Windows' apps (it starts PowerShell), listing the skills (it reads the skill
+  folders) and the skill builder's view (it reads the draft) need the X-CARL-Token header
+  too;
 - the event WebSocket must carry our Origin;
 - anything else gets a 403.
 
@@ -42,6 +43,7 @@ from desk_buddy.events import EventBus
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.server import RunningServer, ServerStartError, start_server
 from desk_buddy.settings_store import LiveSettings, SettingsStore
+from desk_buddy.skill_builder import MAX_KEY_VALUE, MAX_MESSAGE, SkillBuilder
 from desk_buddy.skills_store import SkillsStore, taken_names
 from desk_buddy.tools.skills import SkillRunner, run_sync
 
@@ -103,13 +105,18 @@ def create_dashboard(
     skills: SkillsStore | None = None,
     skill_runner: SkillRunner | None = None,
     skill_sync: skills_setup.Sync = run_sync,
+    setup_lock: threading.Lock | None = None,
+    builder: SkillBuilder | None = None,
     control: Callable[[str], None] | None = None,
     talk_max_hold: float = TALK_MAX_HOLD,
     call_later: Callable[[float, Callable[[], None]], Any] | None = None,
 ) -> FastAPI:
     """The dashboard app. Without `apps`, there is no Apps API; without `skills`, no
     Skills API. `skill_runner` is None when uv wasn't found (skills can't be approved);
-    `skill_sync` runs `uv sync` (a fake in tests). `control` takes the Live tab's buttons
+    `skill_sync` runs `uv sync` (a fake in tests). `setup_lock` allows one skill setup at
+    a time (shared with the skill builder's Install; a new one by default). Without
+    `builder`, the skill builder's API answers 503; its progress lines go out as `builder`
+    events. `control` takes the Live tab's buttons
     as events ("stop", "forget", and the talk button's "down" and "up"), on the event
     loop; without it the controls answer 503. A talk held longer than `talk_max_hold`
     seconds is released by the server, and so is one held when an event socket closes
@@ -317,10 +324,12 @@ def create_dashboard(
 
     # --- skills ---
 
+    # One setup at a time, held by the worker thread for the whole approval (its `uv sync`
+    # included, or the skill builder's Install); turning a skill off waits for none and is
+    # refused meanwhile.
+    setting_up = setup_lock or threading.Lock()
+
     if skills is not None:
-        # One setup at a time, held by the worker thread for the whole approval (its
-        # `uv sync` included); turning a skill off waits for none and is refused meanwhile.
-        setting_up = threading.Lock()
 
         def skills_view() -> dict[str, Any]:
             return skills_setup.skills_view(
@@ -383,6 +392,114 @@ def create_dashboard(
             except OSError as exc:
                 return _store_failed(exc)
             return JSONResponse(outcome.body, status_code=outcome.status)
+
+    # --- the skill builder ---
+
+    if builder is not None:
+        # From the builder's worker thread: publish never blocks or raises. The lines are
+        # the builder's own ("Reading www.example.org…"), never a key.
+        builder.on_progress = lambda line: bus.publish("builder", text=line)
+
+    def no_builder() -> JSONResponse:
+        return JSONResponse({"error": "The skill builder isn't available."}, status_code=503)
+
+    async def builder_body(request: Request) -> dict[str, Any] | Response:
+        """The request's JSON object; a 503 without a builder, whatever was sent."""
+        body = await _json_object(request)
+        return no_builder() if builder is None else body
+
+    async def build(op: str, fn: Callable[[SkillBuilder], skills_setup.Outcome]) -> Response:
+        """Run one builder operation on a worker thread (API calls and sandbox runs take
+        a while; the voice loop never waits), then tell the page it's done. A failure is
+        logged by its type only: nothing a request carried (a key) reaches the log."""
+        if builder is None:
+            return no_builder()
+        try:
+            outcome = await asyncio.to_thread(fn, builder)
+        except Exception as exc:
+            log.warning("Dashboard: the skill builder's %s failed (%s)", op, type(exc).__name__)
+            outcome = skills_setup.Outcome(500, {"error": "That didn't work."})
+        bus.publish("builder", done=True, op=op, status=outcome.status)
+        return JSONResponse(outcome.body, status_code=outcome.status)
+
+    @app.get("/api/builder")
+    async def get_builder(request: Request) -> Response:
+        # It reads the draft's files, so it needs the page's token like a change.
+        sent = request.headers.get("x-carl-token", "").encode()
+        origin = request.headers.get("origin")
+        if not hmac.compare_digest(sent, token.encode()) or (
+            origin is not None and origin not in origins
+        ):
+            return _refused("Only the dashboard page can open the skill builder.")
+        if builder is None:
+            return no_builder()
+        try:
+            view = await asyncio.to_thread(builder.state)
+        except Exception as exc:
+            log.warning("Dashboard: couldn't read the skill builder (%s)", type(exc).__name__)
+            return JSONResponse(
+                {"error": f"Couldn't read the draft ({type(exc).__name__})."}, status_code=503
+            )
+        return JSONResponse(view)
+
+    @app.post("/api/builder/message")
+    async def builder_message(request: Request) -> Response:
+        body = await builder_body(request)
+        if isinstance(body, Response):
+            return body
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return _bad("Write a message first.")
+        if len(text) > MAX_MESSAGE:
+            return _bad(f"A message can be at most {MAX_MESSAGE} characters.")
+        return await build("message", lambda b: b.send(text))
+
+    @app.post("/api/builder/try")
+    async def builder_try(request: Request) -> Response:
+        body = await builder_body(request)
+        if isinstance(body, Response):
+            return body
+        inputs = body.get("inputs")
+        if not isinstance(inputs, dict):
+            return _bad('Send {"inputs": {...}}.')
+        return await build("try", lambda b: b.try_it(inputs))
+
+    @app.post("/api/builder/key")
+    async def builder_key(request: Request) -> Response:
+        # Never logged, never echoed: the answer is only "saved" or why not.
+        body = await builder_body(request)
+        if isinstance(body, Response):
+            return body
+        name, value = body.get("name"), body.get("value")
+        if not isinstance(name, str) or not name or len(name) > 64:
+            return _bad("Say which key.")
+        if not isinstance(value, str) or not value.strip():
+            return _bad("Paste the key first.")
+        if len(value.strip()) > MAX_KEY_VALUE:
+            return _bad(f"A key can be at most {MAX_KEY_VALUE} characters.")
+        return await build("key", lambda b: b.save_key(name, value))
+
+    @app.post("/api/builder/install")
+    async def builder_install(request: Request) -> Response:
+        await _read_capped(request)  # no body is needed; read it, so it closes cleanly
+        # Approving goes through the skills store, so CARL's tools are rebuilt at the
+        # next question, as after a tick on the Apps tab.
+        return await build("install", lambda b: b.install())
+
+    @app.post("/api/builder/change")
+    async def builder_change(request: Request) -> Response:
+        body = await builder_body(request)
+        if isinstance(body, Response):
+            return body
+        slug = body.get("slug")
+        if not isinstance(slug, str) or not slug:
+            return _bad("Say which skill.")
+        return await build("change", lambda b: b.change(slug))
+
+    @app.post("/api/builder/discard")
+    async def builder_discard(request: Request) -> Response:
+        await _read_capped(request)
+        return await build("discard", lambda b: b.discard())
 
     # --- the controls: Stop, Forget and Talk (not computer-control actions) ---
 
@@ -501,6 +618,10 @@ def _app_names(item: Any) -> list[Any]:
 
 def _bookmark_names(item: Any) -> list[Any]:
     return [item.get("name")]
+
+
+def _bad(message: str) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=400)
 
 
 def _refused(message: str) -> JSONResponse:
