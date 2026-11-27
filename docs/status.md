@@ -5,17 +5,23 @@ Where the project stands, so work can resume after a break. Update this when a m
 ## Waiting for your check
 
 1. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
-2. **Smart model** (`docs/plans/2026-11-26-smarter-model.md`, User check): "think hard: 17 × 23 − √144" (`sonnet-5-5 · asked`, 379), a follow-on, Haiku after 2 minutes, a possible handover, `SMART_MODEL=off`.
+2. **Smart model** (`docs/plans/2026-11-26-smarter-model.md`, User check): steps 1–4 passed on 2026-11-27. Left: after a restart, untick **Use a smarter model for hard questions** (Settings → Thinking): "think hard, what's 12 squared?" has no label; tick it again. And the new stay: "think hard: …", then a few quick follow-ons; a question more than 2 minutes after the "think hard" one has no label, even though the follow-ons came sooner.
 3. **Morning brief**: tick it off (it already works in real use).
 4. **A TV evening** counting false wakes on the Live tab.
 5. **The servo sweep**, once the 5 V supply is wired.
+
+## 2026-11-27 — Smart model switch and stay
+
+- **Changed after the user's check:** an on/off switch (`SMART_THINKING`) heads the Thinking group, so turning the smart model off no longer means typing `off`; and the 2-minute stay counts from the "think hard" (or handover) question, so follow-ons no longer keep Sonnet on for good.
+- **Tests:** 2103 server tests pass (28 integration tests deselected).
+- **Not pushed yet.** Push only when the user asks.
 
 ## 2026-11-26 — Dashboard controls (user check pending)
 
 - **Built:** Talk (hold), Stop and Forget on the Live tab. Talk works like Right Ctrl (robot or PC mic) and only ever releases its own press; the server caps a hold at 60 s and releases when the page disconnects. Stop drops everything and cancels a waiting yes; Forget also clears the conversation and says the fresh-start line.
 - **Review fixes:** the cap and page releases tied to their press (a later key or wake question can't be cut off), a `keepalive` release on tab close plus a server release when the page's socket closes, no release for a refused press, a reload on a 403, Stop cancels a waiting yes (a change from the plan: pressing Stop during "Shall I…?" means no).
 - **Tests:** 2093 server tests pass (28 integration tests deselected).
-- **Not pushed yet:** the dashboard controls. Push only when the user asks.
+- **Pushed** 2026-11-26 (`71df65e`).
 
 ## 2026-11-26 — Smart model for hard questions (user check pending)
 

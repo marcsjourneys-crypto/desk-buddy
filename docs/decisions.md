@@ -352,3 +352,7 @@ Plan: `docs/plans/2026-11-26-dashboard-controls.md`.
 - **Stop cancels an action waiting for a yes (changed in review):** the plan left it pending, but pressing Stop during "Shall I…?" means no. Forget expires it, as the spoken forget does.
 - **Several dashboard tabs share one hold:** a release from one ends another's press. Accepted; the dashboard is this PC only.
 
+## 2026-11-27 — The smart model's switch and stay
+
+- **An on/off switch, `SMART_THINKING` (on by default), heads the "Thinking" group (the user's choice, for people who aren't technical).** Before, turning the smart model off meant typing `off` in the model field, and clearing the field brought back the default instead. The model field keeps its value while the switch is off; `off` in it still works. · Alternative: a page-only checkbox writing `off` or blank into `SMART_MODEL` (loses a custom model id).
+- **The 2-minute stay now counts from the question that brought the smart model in** (`asked` or `handed over`), not from every smart answer (the user's choice, after their check). A steady chat of follow-ons kept Sonnet on indefinitely, including for "what time is it?" at about 20× the cost. Asking again restarts it.

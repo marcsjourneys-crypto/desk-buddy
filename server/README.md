@@ -65,9 +65,9 @@ CARL answers on Haiku (fast and cheap). For a hard question it uses a stronger m
 
 - **Ask for it:** say "think hard", "think harder", "think carefully", "think deeply", "think it through" or "big brain" anywhere in the question ("Hey CARL, think hard: …").
 - **Or let Haiku decide:** for maths, code, puzzles or careful reasoning, Haiku may hand the question over itself.
-- **It stays on** for the next question if it comes within 2 minutes (follow-ups included), then CARL goes back to Haiku. "Forget that" ends it too.
+- **It stays on** for 2 minutes after the hard question, so follow-ups get it too, then CARL goes back to Haiku (follow-ups don't extend it; saying "think hard" again does). "Forget that" ends it too.
 - **It's silent:** the reply may take a few seconds longer (the pondering line covers a long wait). The Live tab labels each such reply, e.g. `sonnet-5-5 · asked`, `handed over` or `follow-on`; `unavailable` means the stronger model failed and Haiku answered.
-- **Setting:** `SMART_MODEL` (the dashboard's "Thinking" group, or `.env`): a Claude model id, or `off` for Haiku only. A model your API key can't use is switched off until restart, with a hint in the log.
+- **Settings** (the dashboard's "Thinking" group, or `.env`): **Use a smarter model for hard questions** (`SMART_THINKING`, on by default; untick it for Haiku only) and **Smart model** (`SMART_MODEL`: blank for Sonnet 5.5, or another Claude model id). A model your API key can't use is switched off until restart, with a hint in the log.
 - **Cost:** about 2–5 cents per smart question (Sonnet is about 20× Haiku per token). Most questions stay on Haiku.
 
 ## Writing a skill
