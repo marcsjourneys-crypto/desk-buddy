@@ -163,7 +163,10 @@ def test_a_failed_press_is_never_released_and_a_stale_token_reloads_the_page():
     assert "error.status = response.status" in JS
     failed = JS.split("function controlFailed", 1)[1].split(END, 1)[0]
     assert "error.status === 403" in failed and "location.reload()" in failed
-    assert JS.count("location.reload()") == 1  # only there, after a user's action
+    # Only there and in the builder's failure path, both after a user's action.
+    builder = JS.split("function builderFailed", 1)[1].split(END, 1)[0]
+    assert "error.status === 403" in builder and "location.reload()" in builder
+    assert JS.count("location.reload()") == 2
 
 
 def test_leaving_the_page_sends_the_release_at_once_not_through_the_queue():
@@ -200,3 +203,139 @@ def test_control_events_are_rendered_as_text():
     assert "Stopped from the dashboard" in case
     assert "Forgot everything (dashboard)" in case
     assert "say(" in case  # say() renders with textContent via el()
+
+
+# --- Build a skill ---
+
+APPS_TAB = HTML[HTML.index('id="tab-apps"') :]
+BUILDER = APPS_TAB[APPS_TAB.index('id="builder"') : APPS_TAB.index("<h2>Apps</h2>")]
+
+
+def _fn(name: str) -> str:
+    return JS.split(f"function {name}(", 1)[1].split(END, 1)[0]
+
+
+def test_the_build_a_skill_panel_is_first_on_the_apps_tab():
+    assert APPS_TAB.index('id="builder"') < APPS_TAB.index("<h2>Apps</h2>")
+    assert APPS_TAB.index('id="builder"') < APPS_TAB.index('id="skills"')
+    assert "<h2>Build a skill</h2>" in BUILDER
+    for part in (
+        'id="builder-reason"',
+        'id="builder-chat"',
+        'id="builder-working"',
+        'id="builder-usage"',
+        'id="builder-card"',
+    ):
+        assert part in BUILDER
+    textarea = re.search(r'<textarea[^>]*id="builder-text"[^>]*>', BUILDER)
+    assert textarea and 'maxlength="2000"' in textarea.group(0)
+    for name in ("send", "discard"):
+        button = re.search(rf'<button[^>]*id="builder-{name}"[^>]*>([^<]*)<', BUILDER)
+        assert button and 'type="button"' in button.group(0) and "disabled" in button.group(0)
+    assert ">Send<" in BUILDER and ">Start over<" in BUILDER
+    assert (
+        "Your messages and the pages the builder reads go to Anthropic. "
+        "A skill usually costs a few cents to build."
+    ) in BUILDER
+
+
+def test_the_builder_is_disabled_when_unavailable_and_says_why():
+    locked = _fn("builderLocked")
+    for part in ("builder.inFlight", "!view.available", "view.busy"):
+        assert part in locked
+    render = _fn("renderBuilder")
+    assert "view.reason" in render
+    assert '$("builder-text").disabled = locked' in render
+    assert '$("builder-send").disabled = locked' in render
+    assert "turns_left" in render and "costText(" in render
+    assert "¢ so far" in _fn("costText")
+
+
+def test_the_chat_is_rendered_as_text_with_roles_and_enter_sends():
+    line = _fn("chatLine")
+    for role in ('"user"', '"assistant"'):
+        assert role in line
+    assert "msg ${who}" in line and "text: entry.text" in line
+    assert 'api("POST", path, body)' in _fn("builderRequest")
+    assert '"/api/builder/message", { text }' in JS
+    assert 'event.key === "Enter" && !event.shiftKey' in JS
+    assert "Working…" in _fn("renderWorking")
+
+
+def test_every_builder_request_goes_through_api_and_sends_the_token():
+    for path in ("message", "try", "key", "install", "change", "discard"):
+        assert f'"/api/builder/{path}"' in JS
+    assert 'api("GET", "/api/builder")' in JS
+    # Nothing calls fetch() directly but api(), which always sets the token header.
+    assert JS.count("fetch(") == 1 and "await fetch(path, options)" in JS
+    assert 'headers: { "X-CARL-Token": TOKEN }' in JS
+
+
+def test_builder_events_show_progress_and_refresh_on_done_never_in_the_live_lists():
+    case = JS.split('case "builder":', 1)[1].split("break;", 1)[0]
+    assert "builderEvent(event)" in case and "say(" not in case and "action(" not in case
+    handler = _fn("builderEvent")
+    assert "event.done" in handler and "loadBuilder()" in handler and "loadSkills()" in handler
+    assert "builder.progress = event.text" in handler and "renderWorking()" in handler
+    assert "addItem" not in handler
+
+
+def test_start_over_asks_twice_on_the_page_never_with_a_dialog():
+    for dialog in ("confirm(", "alert(", "prompt("):
+        assert dialog not in JS
+    start = JS[JS.index('discardButton.addEventListener("click"') :].split("});", 1)[0]
+    assert "discardTimer === null" in start and "/api/builder/discard" in start
+
+
+def test_the_card_shows_what_the_skill_reaches_and_cant_do():
+    card = _fn("renderCard")
+    for part in ('"You say:"', '"What it does:"', '"Reaches:"', "card.sites.join", "CANT"):
+        assert part in card
+    assert "Can't: send anything, see your files or run programs." in JS
+    assert "card.text_note" in card
+    assert '"Problems:"' in card and "card.problems" in card
+    # Sites are plain text: the page never makes a link.
+    assert '"a"' not in JS and "href" not in JS
+
+
+def test_a_key_box_is_write_only():
+    key = _fn("keyRow")
+    assert 'type: "password"' in key and 'autocomplete: "off"' in key
+    assert "maxLength: 200" in key
+    assert 'input.value = ""' in key
+    assert '"key saved"' in key and '"no key yet"' in key
+    assert "key.where" in key and "goes to ${key.site}" in key
+    assert '"/api/builder/key", { name: key.name, value }' in key
+    # The value never goes back into the page: no input's value is set from the key.
+    assert "value: key" not in key and "key.value" not in key
+
+
+def test_try_it_and_install_only_after_a_try():
+    inputs = _fn("tryInputs")
+    assert '"Try it"' in inputs and '"/api/builder/try", { inputs }' in inputs
+    assert '"select"' in inputs and "examples[choice.name]" in inputs and "choice.default" in inputs
+    assert "examples.text" in inputs and "maxLength: spec.max_length" in inputs
+    assert "disabled: locked || !card.tried" in inputs
+    assert '"Press Try it first"' in inputs
+    assert '"/api/builder/install"' in inputs
+    result = _fn("lastTry")
+    assert "last.text" in result and "last.pages" in result and "last.summary" in result
+
+
+def test_built_skills_get_a_tag_their_sites_and_a_change_button():
+    row = _fn("skillRow")
+    assert 'text: "built"' in row and "skill.built" in row
+    assert "skill.sites.join" in row
+    assert 'text: "Change"' in row and "changeSkill(skill)" in row
+    assert "builderLocked()" in row
+    change = _fn("changeSkill")
+    assert '"/api/builder/change", { slug: skill.slug }' in change
+    assert "scrollIntoView" in change
+    assert ".badge.built" in CSS
+
+
+def test_the_builder_styles_are_in_the_stylesheet_and_fit_a_phone():
+    for rule in (".builder-chat", ".builder-card", ".builder-inputs", "#builder-discard.confirm"):
+        assert rule in CSS
+    phone = CSS[CSS.rindex("@media (max-width: 800px)") :]
+    assert ".builder-inputs { grid-template-columns: 1fr; }" in phone

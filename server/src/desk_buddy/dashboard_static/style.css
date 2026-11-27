@@ -247,7 +247,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 .source.env { color: var(--teal); }
 .source.invalid { color: var(--red); }
 
-input[type="text"], input[type="number"], select, textarea {
+input[type="text"], input[type="number"], input[type="password"], select, textarea {
   width: 100%;
   background: var(--bg);
   color: var(--text);
@@ -298,12 +298,13 @@ button[hidden] { display: none; }
 .skill-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .skill-head .label { font-weight: 600; overflow-wrap: anywhere; }
 .skill-head .slug { font-size: 12px; color: var(--muted); }
-.skill-head button { margin-left: auto; }
+.skill-actions { margin-left: auto; display: flex; gap: 6px; }
 .badge { font-size: 12px; padding: 0 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); }
 .badge.approved { color: var(--green); }
 .badge.changed { color: var(--brass); }
 .badge.invalid { color: var(--red); }
 .badge.asks { color: var(--teal); border: 1px solid var(--teal); }
+.badge.built { color: var(--brass); border: 1px solid var(--brass); }
 .skill-details { margin-left: 26px; }
 .skill-description { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
 .skill-meta { font-size: 13px; color: var(--muted); margin: 2px 0; overflow-wrap: anywhere; }
@@ -312,3 +313,56 @@ button[hidden] { display: none; }
 .skill > .msg:empty { display: none; }
 .skill-output { margin: 6px 0 0 26px; max-height: 240px; }
 .skill-output[hidden] { display: none; }
+
+/* ------------------------------------------------------------------ build a skill */
+.builder-chat {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.builder-chat .msg.note { color: var(--muted); }
+.builder-chat .msg.note.error { color: var(--red); }
+.builder-chat .msg.note.info { color: var(--green); }
+.builder-chat .msg.pending .text { opacity: 0.7; }
+.builder-working { color: var(--brass); font-size: 13px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.builder-working[hidden], .builder-card[hidden], #builder-reason[hidden], #builder-chat-empty[hidden] { display: none; }
+.spacer { flex: 1; }
+#builder-discard.confirm { background: var(--red); color: #2a1210; border-color: var(--red); }
+.builder-card {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.builder-card h3 { margin-top: 0; }
+.builder-card .card-name { font-size: 15px; color: var(--brass); }
+.card-fact { margin: 4px 0; overflow-wrap: anywhere; }
+.card-label { font-weight: 600; color: var(--muted); margin: 8px 0 2px; }
+.card-fact .card-label { margin: 0; }
+.card-fact.cant { color: var(--teal); }
+.builder-key { margin: 10px 0; padding-top: 8px; border-top: 1px solid var(--line); }
+.builder-key .row input { flex: 1; max-width: 360px; }
+.key-status { font-size: 12px; color: var(--muted); }
+.key-status.saved { color: var(--green); }
+.builder-try { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.builder-inputs {
+  display: grid;
+  grid-template-columns: 160px minmax(160px, 1fr);
+  gap: 6px 10px;
+  align-items: center;
+}
+.builder-inputs .label { overflow-wrap: anywhere; }
+.try-hint { flex: 1; font-size: 13px; color: var(--muted); }
+.builder-result { margin-top: 10px; }
+.builder-result .preview { max-height: 240px; }
+.builder-result.failed { color: var(--red); }
+.builder-pages { margin: 4px 0; padding-left: 18px; overflow-wrap: anywhere; }
+
+@media (max-width: 800px) {
+  .builder-inputs { grid-template-columns: 1fr; }
+  .builder .row, .builder-key .row, .builder-try .row { flex-wrap: wrap; }
+  .builder-key .row input { max-width: none; flex-basis: 100%; }
+}

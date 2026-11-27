@@ -259,6 +259,10 @@
       case "robot":
         loadStatus();
         break;
+      case "builder":
+        // The skill builder's progress and its "done": for the Apps tab, never the Live lists.
+        builderEvent(event);
+        break;
       default:
         break;
     }
@@ -741,6 +745,7 @@
       setBanner("apps", `Couldn't load the apps: ${error.message}`);
     }
     if (skills.busy === null) loadSkills();
+    if (!builder.inFlight) loadBuilder();
   }
 
   function setChosen(view) {
@@ -1051,6 +1056,19 @@
       disabled: skills.busy !== null,
     });
     off.addEventListener("click", () => disableSkill(skill));
+    // A built skill (made by the skill builder) can be changed there: its files go back
+    // into the builder's draft, and the new version needs Install again.
+    let change = null;
+    if (skill.built) {
+      change = el("button", {
+        type: "button",
+        class: "secondary",
+        text: "Change",
+        disabled: builderLocked() || skills.busy !== null,
+        title: "Change it in Build a skill",
+      });
+      change.addEventListener("click", () => changeSkill(skill));
+    }
     const head = el(
       "div",
       { class: "skill-head" },
@@ -1058,10 +1076,14 @@
       el("span", { class: "label", text: skill.name || skill.slug }),
       el("code", { class: "slug", text: skill.slug }),
       el("span", { class: `badge ${skill.status}`, text: SKILL_STATUS[skill.status] || skill.status }),
+      skill.built ? el("span", { class: "badge built", text: "built" }) : null,
       skill.needs_yes ? el("span", { class: "badge asks", text: "asks first" }) : null,
-      off,
+      el("span", { class: "skill-actions" }, off, change),
     );
     const details = el("div", { class: "skill-details" });
+    if (skill.built && Array.isArray(skill.sites) && skill.sites.length) {
+      details.append(el("p", { class: "skill-meta", text: `Reaches: ${skill.sites.join(", ")}` }));
+    }
     if (skill.description) details.append(el("p", { class: "skill-description", text: skill.description }));
     if (skill.spoken_names.length) {
       details.append(el("p", { class: "skill-meta", text: `Spoken names: ${skill.spoken_names.join(", ")}` }));
@@ -1111,6 +1133,369 @@
     $("skills-msg").className = "msg";
     loadSkills();
   });
+
+  // ---------------------------------------------------------------- build a skill
+
+  // A chat with the smart model that writes a look-up-only skill, then a card the server
+  // builds from the checked manifest. Everything in it (the chat, the card's text, a
+  // try's output, page titles) is untrusted text: shown with textContent only, sites as
+  // plain text, never links. A key typed here is sent once and never shown again.
+  const CANT = "Can't: send anything, see your files or run programs.";
+  const builder = {
+    view: null, // the last GET /api/builder
+    loadError: "",
+    inFlight: false, // a request from this page is running
+    pending: "", // the message being sent, shown until the chat comes back
+    progress: "", // the latest progress line from the event socket
+    local: null, // { text, error }: this page's own note (an error, Install's answer)
+    tryValues: { slug: null, values: {} }, // the Try inputs, kept across re-renders
+  };
+
+  // Every builder button waits while any builder request runs (here or in another tab).
+  function builderLocked() {
+    const view = builder.view;
+    return builder.inFlight || !view || !view.available || Boolean(view.busy);
+  }
+
+  async function loadBuilder() {
+    try {
+      builder.view = await api("GET", "/api/builder");
+      builder.loadError = "";
+    } catch (error) {
+      builder.view = null;
+      builder.loadError = error.message;
+    }
+    renderBuilder();
+  }
+
+  function builderEvent(event) {
+    if (event.done) {
+      builder.progress = "";
+      // Only once the Apps tab has loaded them (the socket also replays old events).
+      if (builder.view !== null && !builder.inFlight) loadBuilder();
+      if (skills.view !== null && skills.busy === null) loadSkills();
+    } else if (typeof event.text === "string") {
+      builder.progress = event.text;
+      renderWorking();
+    }
+  }
+
+  // A 403 means the page is stale (CARL restarted with a new token): reload it to get the
+  // new one. Only after the user pressed a button, so it can't loop.
+  function builderFailed(error) {
+    if (error.status === 403) {
+      location.reload();
+      return;
+    }
+    builder.local = { text: error.message, error: true };
+  }
+
+  // One POST; `info` turns a success into this page's note: a string, { text, error } or
+  // null for none. Returns the answer, or null after a failure (shown as a note).
+  async function builderRequest(path, body, info) {
+    if (builderLocked()) return null;
+    builder.inFlight = true;
+    builder.progress = "";
+    builder.local = null;
+    renderBuilder();
+    let result = null;
+    try {
+      result = await api("POST", path, body);
+      const note = info ? info(result) : null;
+      if (typeof note === "string" && note) builder.local = { text: note, error: false };
+      else if (note && note.text) builder.local = note;
+    } catch (error) {
+      builderFailed(error);
+    } finally {
+      builder.inFlight = false;
+      builder.pending = "";
+      builder.progress = "";
+    }
+    await loadBuilder();
+    if (skills.view !== null && skills.busy === null) loadSkills();
+    return result;
+  }
+
+  function chatLine(entry) {
+    const who = entry.role === "user" ? "you" : entry.role === "assistant" ? "carl" : "note";
+    return el(
+      "li",
+      { class: `msg ${who}` },
+      el("span", { class: "who", text: who === "you" ? "You" : who === "carl" ? "CARL" : "" }),
+      el("span", { class: "text", text: entry.text }),
+    );
+  }
+
+  function costText(usd) {
+    const cents = Number(usd) * 100;
+    if (!Number.isFinite(cents) || cents <= 0) return "nothing spent yet";
+    if (cents < 1) return "under 1¢ so far";
+    if (cents >= 100) return `about $${(cents / 100).toFixed(2)} so far`;
+    return `about ${Math.round(cents)}¢ so far`;
+  }
+
+  function renderWorking() {
+    const working = $("builder-working");
+    const busy = builder.inFlight || Boolean(builder.view && builder.view.busy);
+    working.hidden = !busy;
+    working.textContent = busy ? `Working…${builder.progress ? ` ${builder.progress}` : ""}` : "";
+  }
+
+  function renderBuilder() {
+    const view = builder.view;
+    const available = Boolean(view && view.available);
+    const locked = builderLocked();
+    const reason = $("builder-reason");
+    reason.textContent = !view
+      ? builder.loadError
+      : available
+        ? ""
+        : view.reason || "The skill builder isn't available.";
+    reason.hidden = !reason.textContent;
+
+    const chat = $("builder-chat");
+    const lines = (view ? view.chat : []).map(chatLine);
+    if (builder.pending) {
+      const line = chatLine({ role: "user", text: builder.pending });
+      line.classList.add("pending");
+      lines.push(line);
+    }
+    if (builder.local) {
+      const kind = builder.local.error ? "error" : "info";
+      lines.push(el("li", { class: `msg note ${kind}` }, el("span", { class: "text", text: builder.local.text })));
+    }
+    chat.replaceChildren(...lines);
+    chat.scrollTop = chat.scrollHeight;
+    $("builder-chat-empty").hidden = lines.length > 0;
+    renderWorking();
+
+    const turnsLeft = view ? view.turns_left : 0;
+    $("builder-text").disabled = locked || turnsLeft <= 0;
+    $("builder-send").disabled = locked || turnsLeft <= 0;
+    const discard = $("builder-discard");
+    discard.disabled = locked || !view || !(view.draft || view.chat.length);
+    if (discard.disabled) resetDiscard();
+
+    const usage = [];
+    if (view) {
+      if (view.changing) usage.push(`changing ${view.changing}`);
+      else if (view.draft) usage.push(`draft ${view.draft}`);
+      usage.push(turnsLeft > 0 ? `${turnsLeft} messages left` : "no messages left: Start over");
+      usage.push(costText(view.usage && view.usage.cost_usd));
+    }
+    $("builder-usage").textContent = usage.join(" · ");
+
+    renderCard(view ? view.card : null, locked);
+    if (skills.view !== null) renderSkills(skills.view); // the Change buttons follow the lock
+  }
+
+  function fact(label, text) {
+    return el("p", { class: "card-fact" }, el("span", { class: "card-label", text: label }), ` ${text}`);
+  }
+
+  function renderCard(card, locked) {
+    const box = $("builder-card");
+    if (!card) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    const parts = [el("h3", { class: "card-name", text: card.name || card.slug })];
+    if (!card.valid) {
+      parts.push(
+        el("p", { class: "card-label", text: "Problems:" }),
+        el("ul", { class: "skill-errors" }, ...(card.problems || []).map((p) => el("li", { text: p }))),
+        el("p", { class: "hint", text: "Tell the builder what's wrong, or press Start over." }),
+      );
+      box.replaceChildren(...parts);
+      return;
+    }
+    parts.push(
+      fact("You say:", card.spoken_names.join(", ")),
+      fact("What it does:", card.description),
+      fact("Reaches:", card.sites.join(", ")),
+      el("p", { class: "card-fact cant", text: CANT }),
+    );
+    if (card.text_note) parts.push(el("p", { class: "card-fact", text: card.text_note }));
+    for (const key of card.keys) parts.push(keyRow(key, locked));
+    parts.push(tryInputs(card, locked));
+    if (card.last_try) parts.push(lastTry(card.last_try));
+    box.replaceChildren(...parts);
+  }
+
+  // A write-only key box: the value is sent once and never comes back; the page only
+  // knows "key saved" or "no key yet".
+  function keyRow(key, locked) {
+    const input = el("input", {
+      type: "password",
+      autocomplete: "off",
+      maxLength: 200,
+      spellcheck: false,
+      placeholder: "paste the key",
+      "aria-label": `Key ${key.name}`,
+    });
+    const save = el("button", { type: "button", text: "Save", disabled: locked });
+    const status = el("span", {
+      class: key.saved ? "key-status saved" : "key-status",
+      text: key.saved ? "key saved" : "no key yet",
+    });
+    const send = () => {
+      const value = input.value;
+      input.value = ""; // cleared at once: the key never stays on the page
+      if (!value.trim()) {
+        builder.local = { text: "Paste the key first.", error: true };
+        renderBuilder();
+        return;
+      }
+      builderRequest("/api/builder/key", { name: key.name, value }, () => `Saved the key ${key.name}.`);
+    };
+    save.addEventListener("click", send);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!save.disabled) send();
+      }
+    });
+    return el(
+      "div",
+      { class: "builder-key" },
+      el("p", { class: "card-fact" }, el("span", { class: "card-label", text: key.name }), ` goes to ${key.site}`),
+      el("p", { class: "skill-meta", text: key.where }),
+      el("div", { class: "row" }, input, save, status),
+    );
+  }
+
+  function tryInputs(card, locked) {
+    if (builder.tryValues.slug !== card.slug) builder.tryValues = { slug: card.slug, values: {} };
+    const values = builder.tryValues.values;
+    const examples = card.example_inputs || {};
+    const fields = el("div", { class: "builder-inputs" });
+    for (const choice of card.inputs.choices) {
+      const options = choice.options;
+      const pick = [values[choice.name], examples[choice.name], choice.default, options[0]].find((v) =>
+        options.includes(v),
+      );
+      values[choice.name] = pick;
+      const select = el("select", { "aria-label": choice.name, disabled: locked });
+      for (const option of options) {
+        select.append(el("option", { value: option, text: option, selected: option === pick }));
+      }
+      select.addEventListener("change", () => {
+        values[choice.name] = select.value;
+      });
+      fields.append(el("label", { class: "label", text: choice.name, title: choice.description }), select);
+    }
+    const spec = card.inputs.text;
+    if (spec) {
+      if (typeof values.text !== "string") values.text = typeof examples.text === "string" ? examples.text : "";
+      const text = el("input", {
+        type: "text",
+        value: values.text,
+        maxLength: spec.max_length,
+        spellcheck: true,
+        placeholder: spec.description,
+        "aria-label": spec.description || "text",
+        disabled: locked,
+      });
+      text.addEventListener("input", () => {
+        values.text = text.value;
+      });
+      fields.append(el("label", { class: "label", text: "text", title: spec.description }), text);
+    }
+    const tryButton = el("button", { type: "button", text: "Try it", disabled: locked });
+    tryButton.addEventListener("click", () => {
+      const inputs = {};
+      for (const choice of card.inputs.choices) inputs[choice.name] = values[choice.name];
+      if (spec) inputs.text = values.text || "";
+      // A run that failed comes back as the result (shown on the card); `error` is why
+      // it couldn't run at all.
+      builderRequest("/api/builder/try", { inputs }, (r) => (r && r.error ? { text: r.error, error: true } : null));
+    });
+    // Install is the approval: only after a Try that worked, with nothing changed since.
+    const install = el("button", {
+      type: "button",
+      text: builder.view && builder.view.changing ? "Install the new version" : "Install",
+      disabled: locked || !card.tried,
+    });
+    install.addEventListener("click", () => {
+      builderRequest("/api/builder/install", {}, (r) => (r && r.message) || "Installed.");
+    });
+    const hint = el("span", { class: "try-hint", text: card.tried ? "" : "Press Try it first" });
+    return el(
+      "div",
+      { class: "builder-try" },
+      el("h3", { text: "Try it" }),
+      fields,
+      el("div", { class: "row" }, tryButton, install, hint),
+    );
+  }
+
+  function lastTry(last) {
+    if (!last.ok) {
+      const why = el("p", { class: "card-fact", text: `It didn't work: ${last.summary}` });
+      return el("div", { class: "builder-result failed" }, why);
+    }
+    const result = el(
+      "div",
+      { class: "builder-result" },
+      el("p", { class: "card-label", text: "Result:" }),
+      el("pre", { class: "preview", text: last.text }),
+    );
+    if (Array.isArray(last.pages) && last.pages.length) {
+      result.append(
+        el("p", { class: "card-label", text: "Pages:" }),
+        el("ul", { class: "builder-pages" }, ...last.pages.map((title) => el("li", { text: title }))),
+      );
+    }
+    return result;
+  }
+
+  function sendBuilder() {
+    const box = $("builder-text");
+    const text = box.value.trim();
+    if (!text || builderLocked()) return;
+    builder.pending = text;
+    box.value = "";
+    builderRequest("/api/builder/message", { text }, null).then((r) => {
+      if (r === null && !$("builder-text").value) $("builder-text").value = text; // keep it to retry
+    });
+  }
+
+  async function changeSkill(skill) {
+    $("builder").scrollIntoView({ behavior: "smooth", block: "start" });
+    const result = await builderRequest("/api/builder/change", { slug: skill.slug }, (r) => r && r.message);
+    if (result) $("builder-text").focus();
+  }
+
+  $("builder-send").addEventListener("click", sendBuilder);
+  $("builder-text").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendBuilder();
+    }
+  });
+
+  // Start over throws the draft away: a second press within 5 s confirms it (no dialog).
+  const discardButton = $("builder-discard");
+  let discardTimer = null;
+  function resetDiscard() {
+    if (discardTimer !== null) clearTimeout(discardTimer);
+    discardTimer = null;
+    discardButton.textContent = "Start over";
+    discardButton.classList.remove("confirm");
+  }
+  discardButton.addEventListener("click", () => {
+    if (discardTimer === null) {
+      discardButton.textContent = "Sure? Throw the draft away";
+      discardButton.classList.add("confirm");
+      discardTimer = setTimeout(resetDiscard, 5000);
+      return;
+    }
+    resetDiscard();
+    builderRequest("/api/builder/discard", {}, (r) => (r && r.message) || null);
+  });
+  discardButton.addEventListener("blur", resetDiscard);
 
   // ---------------------------------------------------------------- start
 
