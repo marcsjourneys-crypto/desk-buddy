@@ -70,6 +70,34 @@ CARL answers on Haiku (fast and cheap). For a hard question it uses a stronger m
 - **Settings** (the dashboard's "Thinking" group, or `.env`): **Use a smarter model for hard questions** (`SMART_THINKING`, on by default; untick it for Haiku only) and **Smart model** (`SMART_MODEL`: blank for Sonnet 5.5, or another Claude model id). A model your API key can't use is switched off until restart, with a hint in the log.
 - **Cost:** about 2–5 cents per smart question (Sonnet is about 20× Haiku per token). Most questions stay on Haiku.
 
+## Building a skill without code
+
+You don't need to write Python to give CARL a new skill: describe it, and CARL's smart model writes it for you.
+
+**What you need:** Windows, **computer control** on (Settings), a **skills folder** (`SKILLS_DIR`, Settings, "Skills" group), and the **smart model** on (Settings, "Thinking"). If something is missing, the "Build a skill" panel on the Apps tab says what.
+
+**Step by step:**
+
+1. Open the dashboard's **Apps** tab and find **Build a skill**.
+2. Say what you want in your own words, e.g. "Tell me the weather in my town in one sentence", and press **Send** (or Enter). The builder may ask one or two short questions first. It can look things up on the web while it works; the panel shows what it's reading.
+3. A **card** appears: the skill's name, the words you'll use to ask CARL for it, what it does, the websites it reaches ("Reaches"), and what it can't do ("Can't: send anything, see your files or run programs").
+4. If it needs a **key** (some services want a free sign-up), the card says where to get one. Paste the key into the box and press **Save**. The page then only shows "key saved": the key is stored with the skill on this PC and is never shown again, sent to the builder or written to the log.
+5. Press **Try it** (change the example inputs first if you like). If it fails, the builder fixes it and tries again by itself, a few times at most. You see the result.
+6. Not quite right? Tell the builder ("say it in Celsius"), then Try it again.
+7. When the result looks right, press **Install**. The skill appears in the skills list, ticked, with a "built" tag. Ask CARL for it by one of its names ("Hey CARL, weather").
+
+**Changing it later:** press **Change** next to a built skill in the skills list. Its files go back into the builder, you chat as before, Try it, and **Install the new version**. Until then the old version keeps working.
+
+**Start over** throws the draft away. One draft at a time; if CARL restarts, the draft's files stay and the chat starts again from them.
+
+**What a built skill can do:** look things up and nothing else. It fetches pages from the websites on its card (and only those), works something out, and gives CARL a short answer, or a list of pages you can open by number after a spoken "yes".
+
+**What it can't do:** send, post, buy, book or delete anything, open apps or pages by itself, see your files, the clipboard or the screen, or run other programs. That's enforced by Windows, not by trusting the code: the skill runs in a sealed-off sandbox with no network of its own, and CARL fetches each page for it only if it's on the card. If you ask for something that sends ("text my partner when I leave"), the builder explains that it can only look things up. A key only ever goes to the one website it's for, over a secure (https) connection.
+
+**Costs:** your messages and the pages the builder reads go to Anthropic. A skill usually costs a few cents to build (up to about 25 cents for a long chat); the panel shows a running estimate and how many messages are left (30 per draft). Using the skill afterwards costs nothing extra beyond the normal question.
+
+**Limits:** at most 10 page fetches a run, 2 keys and 5 websites a skill. A built skill can't use packages. For anything more, write a skill yourself (below).
+
 ## Writing a skill
 
 A skill is a folder inside `SKILLS_DIR`. CARL runs its `main.py`, hands it the inputs as JSON on stdin, and says what it prints in its own words. Three working examples are in `examples/skills/` at the repo root: `hello-time` (a choice, no packages), `send-note-email` (free text and a spoken "yes"; it only prints what it would send) and `morning-brief` (a choice, network calls with the standard library, and [pages](#returning-pages)).
