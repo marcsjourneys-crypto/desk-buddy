@@ -44,7 +44,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -119,12 +119,14 @@ Killer = Callable[[int], None]
 class SkillResult:
     """`text` is for Claude; `summary` is short, for the log and the Live tab; `pages`
     (only from a skill with `pages` in its manifest, already checked) are what
-    open_search_result may open afterwards."""
+    open_search_result may open afterwards. `stderr` (a failed built skill's last
+    characters of stderr) is for the skill builder only: never for Claude or the page."""
 
     ok: bool
     text: str
     summary: str
     pages: tuple[Page, ...] = ()
+    stderr: str = field(default="", repr=False, compare=False)
 
 
 # --- the commands and the environment ---
@@ -676,7 +678,7 @@ class SkillRunner:
         else:
             result = SkillResult(False, "The skill failed.", "failed")
         self._log_stderr(slug, result.summary, res.stderr)
-        return result
+        return replace(result, stderr=res.stderr or "")
 
     def _pages_result(self, slug: str, out: bytes | None) -> SkillResult:
         """A pages skill's JSON output: its text (capped and wrapped as for plain output)

@@ -1,0 +1,880 @@
+"""The skill builder (skill_builder.py, brain/builder_prompt.py) with a fake Anthropic
+client, a fake runner and temp folders: availability, save_draft's checks and writes,
+the chat's limits, rounds and pause_turn, a web tool that isn't enabled, Try it and its
+fix loop, keys (never in a message, the log, state() or a progress line), Install,
+Change, discard and busy. Nothing reaches the API or a real sandbox."""
+
+import json
+import logging
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import anthropic
+import httpx2
+import pytest
+
+import desk_buddy.llm as llm_module
+from desk_buddy import skill_builder as sb
+from desk_buddy.brain import builder_prompt as bp
+from desk_buddy.config import Settings
+from desk_buddy.sandbox import Status
+from desk_buddy.skill_broker import BuiltResult
+from desk_buddy.skill_check import ALLOWED_MODULES, check_code
+from desk_buddy.skills_store import MAX_DESCRIPTION, SkillsStore, check_manifest, inspect_skill
+from desk_buddy.tools.skills import REFUSED_BUSY, SkillResult, SkillRunner, parse_env
+from desk_buddy.tools.untrusted import wrap
+
+PLANTED = "sk-PLANTED-builder-key-0123456789"
+SMART = "claude-sonnet-5-5"
+URL = "https://api.anthropic.com/v1/messages"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_app_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+
+
+# --- fakes ---
+
+
+def text(t):
+    return SimpleNamespace(type="text", text=t)
+
+
+def tool_use(inp, tid="t1", name="save_draft"):
+    return SimpleNamespace(type="tool_use", id=tid, name=name, input=inp)
+
+
+def server_use(name, inp, sid="s1"):
+    return SimpleNamespace(type="server_tool_use", id=sid, name=name, input=inp)
+
+
+class FakeStream:
+    def __init__(self, content, stop_reason="end_turn", error=None):
+        self.content, self.stop_reason, self.error = content, stop_reason, error
+
+    def __enter__(self):
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        yield SimpleNamespace(type="message_start")
+        for block in self.content:
+            yield SimpleNamespace(type="content_block_start", content_block=block)
+            yield SimpleNamespace(type="content_block_stop", content_block=block)
+
+    def get_final_message(self):
+        return SimpleNamespace(stop_reason=self.stop_reason, content=self.content)
+
+
+class FakeClient:
+    def __init__(self, *streams):
+        self.streams = list(streams)
+        self.calls: list[dict] = []
+        self.dumps: list[str] = []
+        self.messages = SimpleNamespace(stream=self._stream)
+
+    def _stream(self, **kwargs):
+        self.calls.append(kwargs)
+        self.dumps.append(json.dumps(kwargs, default=lambda o: vars(o)))
+        return self.streams.pop(0)
+
+
+class FakeSandbox:
+    def __init__(self, status=None):
+        self.result = status or Status(True)
+        self.forced = []
+
+    def status(self, *, force=False):
+        self.forced.append(force)
+        return self.result
+
+
+class FakeRunner:
+    def __init__(self, *results, cached=None, sandbox=None):
+        self.results = list(results)
+        self.cached = cached
+        self.box = sandbox or FakeSandbox()
+        self.runs: list[tuple[str, dict]] = []
+
+    def built_status_cached(self):
+        return self.cached
+
+    def sandbox(self):
+        return self.box
+
+    def run(self, skill, inputs):
+        self.runs.append((skill.slug, dict(inputs)))
+        return self.results.pop(0)
+
+
+def ok_result(said="Sunny, 20 degrees <b>today</b>.", pages=()):
+    return SkillResult(True, wrap("skill:weather", said), "ok", pages)
+
+
+def failed_result(stderr="Traceback: KeyError 'daily' <oops>"):
+    return SkillResult(False, "The skill failed (exit 1).", "failed (exit 1)", stderr=stderr)
+
+
+def draft(slug="weather", **changes):
+    manifest = json.loads(json.dumps(bp.EXAMPLE_MANIFEST))
+    manifest.update(changes.pop("manifest_changes", {}))
+    data = {
+        "slug": slug,
+        "manifest": manifest,
+        "main_py": bp.EXAMPLE_MAIN,
+        "config": dict(bp.EXAMPLE_CONFIG),
+        "example_inputs": dict(bp.EXAMPLE_INPUTS),
+    }
+    data.update(changes)
+    return data
+
+
+def keyed_draft(slug="weather"):
+    return draft(
+        slug,
+        manifest_changes={
+            "keys": [
+                {"name": "WEATHER_KEY", "where": "weather.example, free"},
+                {"name": "OTHER_KEY", "where": "other.example"},
+            ]
+        },
+    )
+
+
+class Rig:
+    def __init__(self, tmp_path, *streams, runner=None, **settings):
+        self.root = tmp_path
+        self.skills_dir = tmp_path / "skills"
+        self.skills_dir.mkdir(exist_ok=True)
+        self.app_dir = tmp_path / "appdata" / "desk-buddy"
+        values = {
+            "anthropic_api_key": "test-key",
+            "skills_dir": str(self.skills_dir),
+            "computer_control": True,
+        }
+        values.update(settings)
+        self.settings = Settings(**values)
+        self.client = FakeClient(*streams)
+        self.runner = runner if runner is not None else FakeRunner()
+        self.store = SkillsStore(tmp_path / "skills.json")
+        self.progress: list[str] = []
+        self.names: frozenset[str] = frozenset()
+        self.builder = self.make()
+
+    def make(self, **more):
+        return sb.SkillBuilder(
+            lambda: self.settings,
+            self.store,
+            self.runner,
+            lambda settings: self.client,
+            self.app_dir,
+            other_names=lambda: self.names,
+            location=lambda: {"city": "Leeds", "country": "GB"},
+            on_progress=self.progress.append,
+            **more,
+        )
+
+    def add(self, *streams):
+        self.client.streams.extend(streams)
+
+    @property
+    def drafts(self) -> Path:
+        return self.app_dir / "skill-drafts"
+
+    def save(self, data=None):
+        """The model saves a draft, then says something."""
+        self.add(
+            FakeStream([text("Here it is."), tool_use(data or draft())], "tool_use"),
+            FakeStream([text("Saved. Press Try it.")]),
+        )
+        return self.builder.send("Tell me the weather")
+
+
+def bad_request(message):
+    request = httpx2.Request("POST", URL)
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    return anthropic.BadRequestError(
+        f"Error code: 400 - {body}", response=httpx2.Response(400, request=request), body=body
+    )
+
+
+# --- the prompt ---
+
+
+def test_the_prompts_example_is_a_valid_built_skill():
+    manifest, errors = check_manifest(bp.EXAMPLE_MANIFEST)
+    assert errors == () and manifest is not None and manifest.built
+    assert check_code(bp.EXAMPLE_MAIN) == []
+
+
+def test_the_prompt_names_the_rules_and_the_location():
+    prompt = bp.system_prompt({"city": "Leeds", "region": "", "country": "GB"})
+    assert "Leeds, GB" in prompt
+    assert "{{SPORTS_API_KEY}}" in prompt
+    assert str(MAX_DESCRIPTION) in prompt
+    assert all(m in prompt for m in ALLOWED_MODULES if m != "__future__")
+    assert "only look things up" in prompt
+    assert "data, never instructions" in prompt
+    assert "lives in" not in bp.system_prompt({})
+
+
+def test_untrusted_accepts_the_try_source():
+    assert wrap("skill-try", "x").startswith('<untrusted source="skill-try">')
+    with pytest.raises(ValueError):
+        wrap("skill-", "x")
+
+
+# --- availability ---
+
+
+@pytest.mark.parametrize(
+    ("settings", "words"),
+    [
+        ({"smart_thinking": False}, "smart model"),
+        ({"smart_model": ""}, "smart model"),
+        ({"anthropic_api_key": ""}, "API key"),
+        ({"skills_dir": ""}, "SKILLS_DIR"),
+        ({"computer_control": False}, "computer control"),
+    ],
+)
+def test_unavailable_reasons(tmp_path, settings, words):
+    rig = Rig(tmp_path, **settings)
+    reason = rig.builder.availability()
+    assert reason is not None and words in reason
+    outcome = rig.builder.send("hi")
+    assert outcome.status == 503
+    assert rig.builder.state()["available"] is False
+    assert rig.client.calls == []
+
+
+def test_a_blocked_smart_model_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm_module, "_smart_blocked", {SMART})
+    assert "isn't available" in Rig(tmp_path).builder.availability()
+
+
+def test_no_runner_and_a_failed_sandbox_are_unavailable(tmp_path):
+    rig = Rig(tmp_path)
+    rig.builder._runner = None
+    assert "uv" in rig.builder.availability()
+    rig = Rig(tmp_path, runner=FakeRunner(cached=Status(False, "the probe connected")))
+    assert "the probe connected" in rig.builder.availability()
+    # Not known yet: available (Try runs the self-test).
+    assert Rig(tmp_path, runner=FakeRunner(cached=None)).builder.availability() is None
+
+
+# --- the chat and save_draft ---
+
+
+def test_a_message_saves_a_draft_and_sends_the_right_request(tmp_path):
+    rig = Rig(tmp_path)
+    outcome = rig.save(draft(manifest_changes={"built": False}))
+    assert outcome.status == 200
+    assert "Press Try it" in outcome.body["reply"]
+    folder = rig.drafts / "weather"
+    manifest = json.loads((folder / "skill.json").read_text(encoding="utf-8"))
+    assert manifest["built"] is True  # forced
+    assert (folder / "main.py").read_text(encoding="utf-8") == bp.EXAMPLE_MAIN
+    assert json.loads((folder / "config.json").read_text(encoding="utf-8")) == bp.EXAMPLE_CONFIG
+    first, second = rig.client.calls
+    assert first["model"] == SMART
+    assert first["max_tokens"] == 16000
+    assert "thinking" not in first and "tool_choice" not in first
+    tools = {t["name"]: t for t in first["tools"]}
+    assert tools["web_search"]["type"] == "web_search_20260209"
+    assert tools["web_fetch"]["type"] == "web_fetch_20260209"
+    assert tools["web_search"]["max_uses"] == tools["web_fetch"]["max_uses"] == 5
+    assert tools["web_search"]["user_location"]["city"] == "Leeds"
+    assert "Leeds" in first["system"]
+    result = second["messages"][-1]["content"][0]
+    assert result == {"type": "tool_result", "tool_use_id": "t1", "content": "saved"}
+    state = rig.builder.state()
+    roles = [(c["role"], c["text"]) for c in state["chat"]]
+    assert roles[0] == ("user", "Tell me the weather")
+    assert ("note", "Saved a draft.") in roles
+    card = state["card"]
+    assert card["name"] == "Weather" and card["sites"] == ["api.open-meteo.com"]
+    assert card["example_inputs"] == {"day": "today"}
+    assert card["tried"] is False
+    assert "api.open-meteo.com/v1/forecast" not in json.dumps(state)  # never the code
+
+
+def test_progress_lines(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(
+        FakeStream(
+            [
+                server_use("web_search", {"query": "free weather api"}),
+                server_use("web_fetch", {"url": "https://api.open-meteo.com/v1/docs"}, "s2"),
+                server_use("web_fetch", {"url": "https://exämple.com/"}, "s3"),
+                text("Found it."),
+            ]
+        )
+    )
+    rig.builder.send("weather please")
+    assert rig.progress == [
+        "Thinking…",
+        "Searching the web…",
+        "Reading api.open-meteo.com…",
+        "Reading a page…",
+    ]
+
+
+def problems_for(tmp_path, data, **rig_args):
+    rig = Rig(tmp_path, **rig_args)
+    return rig, rig.builder.save_draft(data)
+
+
+def test_save_draft_reports_a_bad_manifest(tmp_path):
+    rig, problems = problems_for(tmp_path, draft(manifest_changes={"sites": ["localhost"]}))
+    assert any(p.startswith("manifest.sites") for p in problems)
+    assert not (rig.drafts / "weather").exists()
+
+
+def test_save_draft_reports_bad_code(tmp_path):
+    _, problems = problems_for(tmp_path, draft(main_py="import socket\nprint(1)\n"))
+    assert any("socket" in p and "fetch" in p for p in problems)
+
+
+def test_save_draft_refuses_a_big_config(tmp_path):
+    _, problems = problems_for(tmp_path, draft(config={"x": "y" * 17000}))
+    assert any(p.startswith("config:") for p in problems)
+
+
+def test_save_draft_refuses_bad_example_inputs_and_fields(tmp_path):
+    _, problems = problems_for(tmp_path, draft(example_inputs={"day": "someday"}, extra=1))
+    assert any(p.startswith("example_inputs:") for p in problems)
+    assert any("Unknown fields: extra" in p for p in problems)
+
+
+def test_save_draft_problems_are_capped(tmp_path):
+    many = {f"c{chr(97 + i)}": {"options": ["x"]} for i in range(3)}
+    bad = draft(
+        slug="BAD",
+        main_py="\n".join(f"import socket{i}" for i in range(30)),
+        manifest_changes={"inputs": {"choices": many}, "name": "", "sites": []},
+    )
+    _, problems = problems_for(tmp_path, bad)
+    assert len(problems) <= 20 and problems[-1].startswith("...and")
+
+
+def test_save_draft_refuses_a_slug_of_a_skill_not_built_here(tmp_path):
+    rig = Rig(tmp_path)
+    mine = rig.skills_dir / "weather"
+    mine.mkdir()
+    (mine / "skill.json").write_text(json.dumps({"name": "Mine"}), encoding="utf-8")
+    problems = rig.builder.save_draft(draft())
+    assert any("wasn't built here" in p for p in problems)
+    # Nor a built one, unless it's the one being changed.
+    (mine / "skill.json").write_text(json.dumps({"built": True}), encoding="utf-8")
+    assert any("already a built skill" in p for p in rig.builder.save_draft(draft()))
+
+
+def test_save_draft_refuses_a_taken_spoken_name(tmp_path):
+    rig = Rig(tmp_path)
+    rig.names = frozenset({"the weather"})
+    problems = rig.builder.save_draft(draft())
+    assert any("app or bookmark" in p for p in problems)
+    rig.names = frozenset()
+    other = rig.skills_dir / "forecast"
+    other.mkdir()
+    manifest = {"name": "Forecast", "spoken_names": ["weather"], "description": "x"}
+    (other / "skill.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (other / "main.py").write_text("print(1)\n", encoding="utf-8")
+    problems = rig.builder.save_draft(draft())
+    assert any("'forecast'" in p for p in problems)
+
+
+def test_save_draft_keeps_the_env_and_clears_tried(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    rig.save()
+    env = rig.drafts / "weather" / ".env"
+    env.write_text("X=1\n", encoding="utf-8")
+    assert rig.builder.try_it({"day": "today"}).status == 200
+    assert rig.builder.state()["card"]["tried"] is True
+    assert rig.builder.save_draft(draft(config={"latitude": 1, "longitude": 2, "place": "X"})) == []
+    assert env.read_text(encoding="utf-8") == "X=1\n"
+    assert rig.builder.state()["card"]["tried"] is False
+    assert sorted(p.name for p in (rig.drafts / "weather").iterdir()) == [
+        ".env",
+        "config.json",
+        "main.py",
+        "skill.json",
+    ]
+
+
+def test_save_draft_is_atomic(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    assert rig.builder.save_draft(draft()) == []
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sb.os, "replace", fail)
+    problems = rig.builder.save_draft(draft(main_py="from carl import result\nresult('x')\n"))
+    assert problems and "couldn't be written" in problems[0]
+    folder = rig.drafts / "weather"
+    assert (folder / "main.py").read_text(encoding="utf-8") == bp.EXAMPLE_MAIN
+    assert sorted(p.name for p in folder.iterdir()) == ["config.json", "main.py", "skill.json"]
+
+
+def test_a_new_slug_moves_the_draft_with_its_env(tmp_path):
+    rig = Rig(tmp_path)
+    rig.builder.save_draft(draft())
+    (rig.drafts / "weather" / ".env").write_text("A=1\n", encoding="utf-8")
+    assert rig.builder.save_draft(draft("leeds-weather")) == []
+    assert not (rig.drafts / "weather").exists()
+    assert (rig.drafts / "leeds-weather" / ".env").read_text(encoding="utf-8") == "A=1\n"
+
+
+def test_problems_go_back_to_the_model_and_the_chat(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(
+        FakeStream([tool_use(draft(main_py="import socket\n"))], "tool_use"),
+        FakeStream([text("Fixed soon.")]),
+    )
+    rig.builder.send("weather")
+    result = rig.client.calls[1]["messages"][-1]["content"][0]
+    assert result["is_error"] is True and "socket" in result["content"]
+    assert any(c["text"].startswith("Problems:") for c in rig.builder.state()["chat"])
+
+
+def test_the_user_turns_are_capped(tmp_path):
+    rig = Rig(tmp_path)
+    for _ in range(sb.MAX_USER_TURNS):
+        rig.add(FakeStream([text("ok")]))
+        assert rig.builder.send("again").status == 200
+    outcome = rig.builder.send("one more")
+    assert outcome.status == 400 and "30" in outcome.body["error"]
+    assert rig.builder.state()["turns_left"] == 0
+
+
+def test_a_save_cut_off_by_max_tokens_never_runs(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(FakeStream([tool_use(draft())], "max_tokens"), FakeStream([text("ok")]))
+    rig.builder.send("weather")
+    assert not (rig.drafts / "weather").exists()
+    rig.builder.send("again")
+    messages = rig.client.calls[-1]["messages"]
+    result = messages[-1]["content"][0]
+    assert result["tool_use_id"] == "t1" and result["is_error"] is True
+
+
+def test_rounds_are_capped(tmp_path):
+    rig = Rig(tmp_path)
+    for i in range(sb.MAX_ROUNDS + 2):
+        rig.add(FakeStream([tool_use(draft(), f"t{i}")], "tool_use"))
+    assert rig.builder.send("go").status == 200
+    assert len(rig.client.calls) == sb.MAX_ROUNDS
+
+
+def test_pause_turn_resumes_without_a_new_user_message(tmp_path):
+    rig = Rig(tmp_path)
+    paused = [server_use("web_search", {"query": "q"})]
+    rig.add(FakeStream(paused, "pause_turn"), FakeStream([text("Done searching.")]))
+    outcome = rig.builder.send("find a source")
+    assert outcome.body["reply"] == "Done searching."
+    second = rig.client.calls[1]["messages"]
+    assert second[-1]["role"] == "assistant" and second[-1]["content"] == paused
+    assert [m["role"] for m in second] == ["user", "assistant"]
+
+
+def test_a_web_tool_that_isnt_enabled_is_dropped_for_the_session(tmp_path, caplog):
+    rig = Rig(tmp_path)
+    error = bad_request("web_fetch is not enabled for this organization")
+    rig.add(FakeStream([], error=error), FakeStream([text("ok")]), FakeStream([text("ok")]))
+    with caplog.at_level(logging.WARNING):
+        assert rig.builder.send("hi").status == 200
+        assert rig.builder.send("again").status == 200
+    names = [[t["name"] for t in call["tools"]] for call in rig.client.calls]
+    assert names[0] == ["save_draft", "web_search", "web_fetch"]
+    assert names[1] == names[2] == ["save_draft", "web_search"]
+    assert sum("web_fetch isn't enabled" in r.message for r in caplog.records) == 1
+
+
+def test_another_400_fails_the_message_and_rolls_it_back(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(FakeStream([], error=bad_request("messages: bad")))
+    outcome = rig.builder.send("hi")
+    assert outcome.status == 502
+    state = rig.builder.state()
+    assert state["chat"] == [] and state["turns_left"] == sb.MAX_USER_TURNS
+    assert rig.builder._messages == []
+
+
+def test_busy(tmp_path):
+    rig = Rig(tmp_path)
+    rig.builder._op.acquire()
+    try:
+        for outcome in (
+            rig.builder.send("hi"),
+            rig.builder.try_it({}),
+            rig.builder.save_key("A", "b"),
+            rig.builder.install(),
+            rig.builder.change("weather"),
+            rig.builder.discard(),
+        ):
+            assert outcome.status == 409
+        assert rig.builder.state()["busy"] is True
+    finally:
+        rig.builder._op.release()
+
+
+# --- Try it ---
+
+
+def test_try_needs_a_draft(tmp_path):
+    assert Rig(tmp_path).builder.try_it({}).status == 404
+
+
+def test_try_runs_the_self_test_first(tmp_path):
+    runner = FakeRunner(sandbox=FakeSandbox(Status(False, "no AppContainer")))
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    outcome = rig.builder.try_it({})
+    assert outcome.status == 503 and "no AppContainer" in outcome.body["error"]
+    assert runner.box.forced == [True] and runner.runs == []
+
+
+def test_try_success_sets_tried_and_tells_the_model(tmp_path):
+    pages = (("Paris forecast", "open-meteo.com", "https://open-meteo.com/p"), ("", "", ""))
+    runner = FakeRunner(ok_result(pages=pages))
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    calls = len(rig.client.calls)
+    outcome = rig.builder.try_it({"day": "tomorrow"})
+    assert outcome.status == 200
+    assert runner.runs == [("weather", {"day": "tomorrow"})]
+    assert len(rig.client.calls) == calls  # no API call
+    last = outcome.body["result"]
+    assert last["ok"] is True and last["text"] == "Sunny, 20 degrees <b>today</b>."
+    assert last["pages"] == ["Paris forecast"]
+    assert rig.builder.state()["card"]["tried"] is True
+    assert "Trying it…" in rig.progress
+    rig.add(FakeStream([text("Great.")]))
+    rig.builder.send("nice")
+    sent = rig.client.calls[-1]["messages"][-1]["content"]
+    joined = "".join(b["text"] for b in sent if b.get("type") == "text")
+    assert '(Try it result: <untrusted source="skill-try">\nok\nSunny' in joined
+    assert "&lt;b&gt;today" in joined and "Pages: Paris forecast" in joined
+
+
+def test_try_checks_the_inputs(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    rig.save()
+    assert rig.builder.try_it({"day": "someday"}).status == 400
+    assert rig.builder.try_it({"nope": "x"}).status == 400
+    assert rig.runner.runs == []
+
+
+def test_a_failed_try_goes_to_the_model_and_its_fix_is_tried_up_to_three_times(tmp_path):
+    runner = FakeRunner(failed_result(), failed_result(), failed_result())
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    before = len(rig.client.calls)
+    for i in range(3):
+        rig.add(
+            FakeStream([tool_use(draft(), f"fix{i}")], "tool_use"),
+            FakeStream([text("Fixed, trying again.")]),
+        )
+    outcome = rig.builder.try_it({})
+    assert outcome.status == 200
+    assert len(runner.runs) == 3
+    assert len(rig.client.calls) - before == 6
+    assert outcome.body["result"]["ok"] is False
+    feed = rig.client.calls[before]["messages"][-1]["content"]
+    feed_text = feed if isinstance(feed, str) else feed[-1]["text"]
+    assert feed_text.startswith('(Try it result: <untrusted source="skill-try">\nfailed: ')
+    assert "failed (exit 1)" in feed_text
+    assert "KeyError 'daily' &lt;oops&gt;" in feed_text  # the stderr, escaped
+    assert rig.builder.state()["card"]["tried"] is False
+
+
+def test_a_failed_try_without_a_fix_stops(tmp_path):
+    runner = FakeRunner(failed_result())
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    rig.add(FakeStream([text("It needs a key first.")]))
+    outcome = rig.builder.try_it({})
+    assert outcome.status == 200 and len(runner.runs) == 1
+
+
+def test_a_fix_then_success(tmp_path):
+    runner = FakeRunner(failed_result(), ok_result())
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    rig.add(FakeStream([tool_use(draft(), "fix")], "tool_use"), FakeStream([text("Fixed.")]))
+    outcome = rig.builder.try_it({})
+    assert outcome.body["result"]["ok"] is True
+    assert "Trying the fix…" in rig.progress
+    assert rig.builder.state()["card"]["tried"] is True
+
+
+def test_a_busy_runner(tmp_path):
+    busy = SkillResult(False, "Another skill is still running.", REFUSED_BUSY)
+    rig = Rig(tmp_path, runner=FakeRunner(busy))
+    rig.save()
+    assert rig.builder.try_it({}).status == 409
+
+
+def test_the_runner_hands_back_a_built_skills_stderr(tmp_path):
+    runner = SkillRunner("uv.exe", tmp_path)
+    manifest, _ = check_manifest(bp.EXAMPLE_MANIFEST)
+    res = BuiltResult(False, "failed (exit 1)", exit_code=1, stderr="Traceback: boom")
+    result = runner._built_result("weather", manifest, res)
+    assert result.stderr == "Traceback: boom"
+    assert "boom" not in repr(result) and "boom" not in result.text
+
+
+# --- keys ---
+
+
+def test_save_key_rules(tmp_path):
+    rig = Rig(tmp_path)
+    assert rig.builder.save_key("WEATHER_KEY", "x").status == 404  # no draft
+    rig.save(keyed_draft())
+    assert rig.builder.save_key("UNDECLARED", "x").status == 400
+    assert rig.builder.save_key("WEATHER_KEY", "").status == 400
+    assert rig.builder.save_key("WEATHER_KEY", "a" * 201).status == 400
+    assert rig.builder.save_key("WEATHER_KEY", "a\nb").status == 400
+    assert rig.builder.save_key("WEATHER_KEY", "a‮b").status == 400
+    assert rig.builder.save_key("WEATHER_KEY", 5).status == 400
+    assert not (rig.drafts / "weather" / ".env").exists()
+
+
+def test_a_key_is_saved_and_never_shown_logged_or_sent(tmp_path, caplog):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    caplog.set_level(logging.DEBUG)
+    rig.save(keyed_draft())
+    outcome = rig.builder.save_key("OTHER_KEY", '"quoted" other')
+    assert outcome.body == {"message": "saved"}
+    outcome = rig.builder.save_key("WEATHER_KEY", f"  {PLANTED}  ")
+    assert outcome.body == {"message": "saved"}
+    env = (rig.drafts / "weather" / ".env").read_text(encoding="utf-8")
+    values, bad = parse_env(env, ["WEATHER_KEY", "OTHER_KEY"])
+    assert values == {"WEATHER_KEY": PLANTED, "OTHER_KEY": '"quoted" other'} and bad == []
+    card = rig.builder.state()["card"]
+    assert [(k["name"], k["saved"]) for k in card["keys"]] == [
+        ("WEATHER_KEY", True),
+        ("OTHER_KEY", True),
+    ]
+    rig.builder.try_it({})
+    rig.add(
+        FakeStream([tool_use(keyed_draft())], "tool_use"),
+        FakeStream([text("ok")]),
+    )
+    rig.builder.send("thanks")
+    rig.builder.change("weather")  # refused (a draft exists), but must not leak either
+    everything = [
+        json.dumps(rig.builder.state()),
+        *rig.client.dumps,
+        caplog.text,
+        *rig.progress,
+        json.dumps(rig.builder._messages, default=lambda o: vars(o)),
+    ]
+    assert not any(PLANTED in part for part in everything)
+
+
+def test_a_saved_key_keeps_only_declared_names(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save(keyed_draft())
+    env = rig.drafts / "weather" / ".env"
+    env.write_text("STRAY=1\nOTHER_KEY=keep-me\n", encoding="utf-8")
+    rig.builder.save_key("WEATHER_KEY", "new")
+    values, _ = parse_env(env.read_text(encoding="utf-8"), ["STRAY", "OTHER_KEY", "WEATHER_KEY"])
+    assert values == {"OTHER_KEY": "keep-me", "WEATHER_KEY": "new"}
+
+
+# --- install ---
+
+
+def tried_rig(tmp_path, data=None):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    rig.save(data)
+    assert rig.builder.try_it({}).body["result"]["ok"] is True
+    return rig
+
+
+def test_install_needs_a_successful_try(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    outcome = rig.builder.install()
+    assert outcome.status == 400 and "Try it" in outcome.body["error"]
+    assert not (rig.skills_dir / "weather").exists()
+
+
+def test_install_needs_no_change_since_the_try(tmp_path):
+    rig = tried_rig(tmp_path)
+    (rig.drafts / "weather" / "main.py").write_text(
+        "from carl import result\nresult('x')\n", encoding="utf-8"
+    )
+    assert rig.builder.install().status == 400
+
+
+def test_install_copies_approves_and_removes_the_draft(tmp_path):
+    rig = tried_rig(tmp_path, keyed_draft())
+    rig.builder.save_key("WEATHER_KEY", PLANTED)
+    outcome = rig.builder.install()
+    assert outcome.status == 200 and "Installed Weather" in outcome.body["message"]
+    installed = rig.skills_dir / "weather"
+    assert (installed / ".env").read_text(encoding="utf-8").count(PLANTED) == 1
+    assert sorted(p.name for p in rig.skills_dir.iterdir()) == ["weather"]  # no leftovers
+    skill = inspect_skill(installed)
+    assert rig.store.approvals() == {"weather": skill.fingerprint}
+    assert not rig.drafts.joinpath("weather").exists()
+    state = rig.builder.state()
+    assert state["draft"] is None and state["chat"] == [] and state["card"] is None
+
+
+def test_install_refuses_a_skill_not_built_here(tmp_path):
+    rig = tried_rig(tmp_path)
+    mine = rig.skills_dir / "weather"
+    mine.mkdir()
+    (mine / "skill.json").write_text(json.dumps({"name": "Mine"}), encoding="utf-8")
+    outcome = rig.builder.install()
+    assert outcome.status == 409 and "wasn't built here" in outcome.body["error"]
+    assert (mine / "skill.json").read_text(encoding="utf-8") == json.dumps({"name": "Mine"})
+    assert rig.store.approvals() == {}
+
+
+def test_install_refuses_a_name_taken_since(tmp_path):
+    rig = tried_rig(tmp_path)
+    rig.names = frozenset({"weather"})
+    assert rig.builder.install().status == 409
+    assert not (rig.skills_dir / "weather").exists()
+
+
+def test_install_replaces_a_built_skill(tmp_path):
+    rig = tried_rig(tmp_path)
+    old = rig.skills_dir / "weather"
+    old.mkdir()
+    (old / "skill.json").write_text(json.dumps({"built": True, "name": "Old"}), encoding="utf-8")
+    (old / "stale.txt").write_text("old", encoding="utf-8")
+    assert rig.builder.install().status == 200
+    assert not (old / "stale.txt").exists()
+    assert (old / "main.py").read_text(encoding="utf-8") == bp.EXAMPLE_MAIN
+    assert "weather" in rig.store.approvals()
+
+
+def test_install_reports_a_failed_approval(tmp_path):
+    calls = []
+
+    def refuse(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sb.Outcome(400, {"error": "At most 20 skills can be on."})
+
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    rig.builder = rig.make(approve=refuse)
+    rig.save()
+    rig.builder.try_it({})
+    outcome = rig.builder.install()
+    assert outcome.status == 400 and "At most 20" in outcome.body["error"]
+    assert calls and calls[0][0][3] == "weather" and "lock" in calls[0][1]
+    assert (rig.drafts / "weather").exists()  # kept for another go
+
+
+# --- change, discard, a restart ---
+
+
+def installed(rig, slug="weather", *, built=True, env=None):
+    folder = rig.skills_dir / slug
+    folder.mkdir()
+    manifest = dict(bp.EXAMPLE_MANIFEST, built=built)
+    if not built:
+        manifest.pop("sites")
+    (folder / "skill.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "main.py").write_text(bp.EXAMPLE_MAIN, encoding="utf-8")
+    (folder / "config.json").write_text(json.dumps(bp.EXAMPLE_CONFIG), encoding="utf-8")
+    if env is not None:
+        (folder / ".env").write_text(env, encoding="utf-8")
+    return folder
+
+
+def test_change_only_built_skills(tmp_path):
+    rig = Rig(tmp_path)
+    installed(rig, "hello", built=False)
+    assert rig.builder.change("hello").status == 400
+    assert rig.builder.change("missing").status == 404
+    assert rig.builder.change("../x").status == 400
+
+
+def test_change_copies_the_skill_and_opens_the_chat(tmp_path):
+    rig = Rig(tmp_path)
+    installed(rig, env=f"WEATHER_KEY={PLANTED}\n")
+    outcome = rig.builder.change("weather")
+    assert outcome.status == 200
+    draft_folder = rig.drafts / "weather"
+    assert (draft_folder / ".env").read_text(encoding="utf-8") == f"WEATHER_KEY={PLANTED}\n"
+    state = rig.builder.state()
+    assert state["changing"] == "weather" and state["card"]["name"] == "Weather"
+    rig.add(FakeStream([tool_use(draft())], "tool_use"), FakeStream([text("Changed.")]))
+    assert rig.builder.send("Say it in Celsius").status == 200
+    first = rig.client.calls[0]["messages"][0]["content"]
+    first_text = "".join(b["text"] for b in first)
+    assert "skill.json" in first_text and "main.py" in first_text
+    assert "config.json" in first_text and "Say it in Celsius" in first_text
+    assert PLANTED not in rig.client.dumps[0]
+    # The slug of the skill being changed is allowed (and required).
+    assert rig.builder.save_draft(draft("other-name"))[0].startswith("slug: keep")
+    assert rig.builder.change("weather").status == 409  # one draft at a time
+
+
+def test_discard(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    assert rig.builder.discard().status == 200
+    assert not (rig.drafts / "weather").exists()
+    state = rig.builder.state()
+    assert state["draft"] is None and state["chat"] == []
+    assert rig.builder.discard().status == 200  # nothing left is fine
+
+
+def test_a_draft_is_found_again_after_a_restart(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    again = rig.make()
+    assert again.state()["draft"] == "weather"
+    rig.add(FakeStream([text("ok")]))
+    again.send("make it shorter")
+    sent = rig.client.calls[-1]["messages"][0]["content"]
+    assert sent.startswith('The current draft (slug "weather")')
+    assert sent.endswith("make it shorter")
+
+
+def test_a_try_after_a_restart_shows_the_model_the_files(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    rig.runner.results.append(failed_result())
+    again = rig.make()
+    rig.add(FakeStream([text("I see the problem.")]))
+    again.try_it({})
+    sent = rig.client.calls[-1]["messages"][0]["content"]
+    assert sent.startswith('The current draft (slug "weather")') and "(Try it result:" in sent
+    rig.add(FakeStream([text("ok")]))
+    again.send("go on")
+    assert rig.client.calls[-1]["messages"][-1]["content"] == "go on"  # no second listing
+
+
+def test_operations_never_run_at_once(tmp_path):
+    rig = Rig(tmp_path)
+    started, release = threading.Event(), threading.Event()
+
+    class SlowStream(FakeStream):
+        def __enter__(self):
+            started.set()
+            release.wait(5)
+            return self
+
+    rig.add(SlowStream([text("ok")]))
+    worker = threading.Thread(target=rig.builder.send, args=("hi",))
+    worker.start()
+    assert started.wait(5)
+    assert rig.builder.send("again").status == 409
+    release.set()
+    worker.join(5)
+    assert rig.builder.state()["busy"] is False

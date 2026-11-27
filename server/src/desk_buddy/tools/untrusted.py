@@ -10,9 +10,9 @@ from __future__ import annotations
 import html
 import re
 
-# A plain lowercase name, optionally with a ":"-qualifier such as a skill's slug
-# ("skill:hello-time").
-_SOURCE_PATTERN = r"[a-z_]+(?::[a-z0-9-]+)?"
+# A plain lowercase name (words joined by "_" or "-", like "skill-try"), optionally with
+# a ":"-qualifier such as a skill's slug ("skill:hello-time").
+_SOURCE_PATTERN = r"[a-z_]+(?:-[a-z_]+)*(?::[a-z0-9-]+)?"
 _SOURCE = re.compile(_SOURCE_PATTERN)
 # An optional plain prefix ("Started playing on Spotify: "), then one untrusted block.
 _WRAPPED = re.compile(

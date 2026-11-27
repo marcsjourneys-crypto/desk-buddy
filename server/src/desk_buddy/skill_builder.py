@@ -1,0 +1,1190 @@
+"""The skill builder: a chat on the dashboard in which the smart model writes a built skill.
+
+- One draft at a time, in `<app data>\\skill-drafts\\<slug>`: skill.json, main.py,
+  config.json and, once the user saves a key, .env. The chat lives in memory (gone after a
+  restart; the draft's files stay and the chat starts again from them).
+- The model gets one client tool, `save_draft`, plus Anthropic's web search and web fetch
+  (server tools). Every save is checked here (check_manifest with "built" forced true,
+  check_code, the config's size, the slug and the spoken names against SKILLS_DIR, apps
+  and bookmarks) and written atomically, keeping the draft's .env.
+- "Try it" runs the draft through the SkillRunner's built path (the sandbox and the fetch
+  broker). A failure goes back to the model as untrusted data with the last characters
+  of the sandboxed stderr; if it saves a fix, it's tried again (at most MAX_TRY_RUNS runs
+  a click). A success sets "tried"; every save clears it.
+- Install needs "tried" with the files unchanged since, copies the draft (with .env) into
+  SKILLS_DIR (replacing only a built skill of the same slug) and approves it through
+  skills_setup.approve.
+- Keys: the user types them into the card; they go only into the draft's .env. Never into
+  a message to the model, the log, a progress line or state(): the card says only
+  whether a key is saved.
+
+Every public method blocks (API calls, sandbox runs, file copies): the dashboard calls
+them on a worker thread. One operation at a time; a second one gets "busy".
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import anthropic
+
+from desk_buddy.brain.builder_prompt import SAVE_DRAFT, system_prompt
+from desk_buddy.brain.memory import merge_consecutive
+from desk_buddy.config import Settings
+from desk_buddy.llm import smart_blocked
+from desk_buddy.personality_store import LINE_BREAKERS
+from desk_buddy.skill_broker import MAX_CONFIG_BYTES
+from desk_buddy.skill_check import CONFIG_FILE, check_code, check_files
+from desk_buddy.skills_setup import NO_FOLDER, NO_UV, Outcome
+from desk_buddy.skills_setup import approve as approve_skill
+from desk_buddy.skills_store import (
+    ENTRY,
+    MANIFEST,
+    MAX_MANIFEST_BYTES,
+    SECRETS_FILE,
+    TEXT_KEY,
+    Manifest,
+    Skill,
+    SkillsStore,
+    check_manifest,
+    check_slug,
+    find_clashes,
+    inspect_skill,
+    is_link,
+)
+from desk_buddy.tools.skills import REFUSED_BUSY, parse_env, read_keys
+from desk_buddy.tools.untrusted import wrap
+
+log = logging.getLogger(__name__)
+
+DRAFTS_DIR = "skill-drafts"
+MAX_USER_TURNS = 30  # messages to the model per draft (the user's, and failed Try runs)
+MAX_ROUNDS = 6  # API calls per message (save_draft rounds and paused turns)
+MAX_TOKENS = 16000
+WEB_MAX_USES = 5  # per request, each of web search and web fetch
+MAX_TRY_RUNS = 3  # runs per Try it click (the first, and two after fixes)
+MAX_MESSAGE = 2000  # characters of a user message
+MAX_KEY_VALUE = 200
+TRY_STDERR = 1000  # last characters of a failed run's stderr the model gets
+TRY_TEXT = 1000  # characters of a run's result shown and sent to the model
+MAX_PROBLEMS = 20  # lines of problems save_draft returns
+MAX_CHAT_PROBLEM = 300  # characters of the problems shown in the chat
+MAX_EXAMPLE_INPUTS_BYTES = 4096
+
+WEB_SEARCH = "web_search"
+WEB_FETCH = "web_fetch"
+# The versions with dynamic filtering, for the smart model (Sonnet 5.5 and the like).
+WEB_TOOLS = {WEB_SEARCH: "web_search_20260209", WEB_FETCH: "web_fetch_20260209"}
+WEB_OFF_HINT = (
+    "Builder: %s isn't enabled for this API key (turn it on in the Anthropic Console); "
+    "building without it until restart"
+)
+_NOT_ENABLED = ("not enabled", "not available", "disabled")
+
+DRAFT_FILES = (MANIFEST, ENTRY, CONFIG_FILE, SECRETS_FILE)
+SAVED = "saved"
+BUSY = Outcome(409, {"error": "The builder is busy; try again when it's done."})
+NO_DRAFT = Outcome(404, {"error": "There's no draft yet: describe a skill first."})
+
+SAVE_DRAFT_TOOL: dict[str, Any] = {
+    "name": SAVE_DRAFT,
+    "description": (
+        "Save the built skill's files as the current draft, replacing the previous "
+        "version. The server checks them and answers 'saved' or the problems to fix."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "slug": {
+                "type": "string",
+                "description": "The folder name: 1-40 lowercase letters, digits and -.",
+            },
+            "manifest": {"type": "object", "description": "skill.json"},
+            "main_py": {"type": "string", "description": "main.py"},
+            "config": {"type": "object", "description": "config.json ({} if none)"},
+            "example_inputs": {
+                "type": "object",
+                "description": "A value for each choice (and text, if any) for Try it.",
+            },
+        },
+        "required": ["slug", "manifest", "main_py", "config", "example_inputs"],
+    },
+    # Large inputs (the code) stream as they're written; every input is checked here.
+    "eager_input_streaming": True,
+}
+
+ClientFactory = Callable[[Settings], Any]
+Progress = Callable[[str], None]
+HOST_TEXT = re.compile(r"[A-Za-z0-9.-]{1,253}")
+_WRAPPED_RESULT = re.compile(r'<untrusted source="[^"]*">\n(.*)\n</untrusted>', re.DOTALL)
+
+
+def default_client(settings: Settings) -> Any:
+    return anthropic.Anthropic(api_key=settings.anthropic_api_key)
+
+
+@dataclass
+class _Turn:
+    """What one conversation run did: the model's text and whether it saved a draft."""
+
+    text: list[str]
+    saved: bool = False
+
+
+class BuilderError(Exception):
+    """The model couldn't be reached or answered with an error; the message is for the
+    page (never any key)."""
+
+    def __init__(self, message: str, status: int = 502) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class SkillBuilder:
+    """One draft and its chat (see the module docstring). Thread-safe; blocking."""
+
+    def __init__(
+        self,
+        settings_provider: Callable[[], Settings],
+        store: SkillsStore,
+        runner: Any,
+        client_factory: ClientFactory = default_client,
+        app_dir: Path | None = None,
+        *,
+        other_names: Callable[[], Iterable[str]] = frozenset,
+        location: Callable[[], Mapping[str, str]] = dict,
+        on_progress: Progress | None = None,
+        setup_lock: threading.Lock | None = None,
+        approve: Callable[..., Outcome] = approve_skill,
+    ) -> None:
+        """`runner` is CARL's SkillRunner (None when uv wasn't found). `other_names`: the
+        spoken names apps and bookmarks use. `location`: the About-you location.
+        `setup_lock`: the dashboard's lock for setting skills up (shared with approve)."""
+        if app_dir is None:
+            from desk_buddy.config import app_data_dir
+
+            app_dir = app_data_dir()
+        self._settings = settings_provider
+        self._store = store
+        self._runner = runner
+        self._client_factory = client_factory
+        self.drafts_dir = Path(app_dir) / DRAFTS_DIR
+        self._other_names = other_names
+        self._location = location
+        self.on_progress = on_progress
+        self._setup_lock = setup_lock or threading.Lock()
+        self._approve = approve
+        self._op = threading.Lock()  # one operation at a time
+        self._mu = threading.RLock()  # the fields below
+        self._slug: str | None = None
+        self._changing: str | None = None  # the installed skill a Change started from
+        self._messages: list[dict[str, Any]] = []
+        self._chat: list[dict[str, str]] = []
+        self._turns = 0
+        self._tried_fp: str | None = None  # the draft's fingerprint at its last good Try
+        self._last_try: dict[str, Any] | None = None
+        self._example_inputs: dict[str, Any] = {}
+        self._web_off: set[str] = set()  # web tools the API refused for this key
+        # Whether the model has been shown the draft's files or watched it being written
+        # in this chat (not so for a draft reopened after a restart).
+        self._context = False
+        self._find_draft()
+
+    # --- availability and state ---
+
+    def availability(self) -> str | None:
+        """None when the builder can be used, else why not, in plain words. Uses only
+        what's known about the sandbox (Try runs the self-test again)."""
+        s = self._settings()
+        model = s.active_smart_model
+        if not model:
+            return "Turn on the smart model (Settings, Thinking): it writes the skills."
+        if smart_blocked(model):
+            return f"The smart model ({model}) isn't available to this API key."
+        if not s.anthropic_api_key:
+            return "There's no Anthropic API key in server/.env."
+        if not s.skills_dir:
+            return NO_FOLDER
+        if not s.computer_control:
+            return "Turn on computer control (Settings) first: skills only run with it."
+        if self._runner is None:
+            return NO_UV
+        status = self._runner.built_status_cached()
+        if status is not None and not status.ok:
+            return f"Built skills can't run on this PC: {status.reason}."
+        return None
+
+    @property
+    def busy(self) -> bool:
+        return self._op.locked()
+
+    def state(self) -> dict[str, Any]:
+        """For the page: availability, busy, the chat (plain text), the card. Never a key's
+        value, never the code."""
+        reason = self.availability()
+        with self._mu:
+            chat = [dict(entry) for entry in self._chat]
+            slug, turns = self._slug, self._turns
+        return {
+            "available": reason is None,
+            "reason": reason,
+            "busy": self.busy,
+            "chat": chat,
+            "turns_left": max(MAX_USER_TURNS - turns, 0),
+            "draft": slug,
+            "changing": self._changing,
+            "card": self._card() if slug else None,
+        }
+
+    def _card(self) -> dict[str, Any] | None:
+        folder = self._folder()
+        if folder is None or not folder.is_dir():
+            return None
+        skill = inspect_skill(folder)
+        m = skill.manifest
+        if m is None:
+            problems = [f"{e.field}: {e.reason}" for e in skill.errors]
+            return {"slug": skill.slug, "valid": False, "problems": problems}
+        saved = read_keys(folder, m, slug=skill.slug) if m.keys else {}
+        with self._mu:
+            tried = self._tried_fp is not None and self._tried_fp == skill.fingerprint
+            last_try = dict(self._last_try) if self._last_try else None
+            examples = self._inputs_for(m, self._example_inputs)
+        return {
+            "slug": skill.slug,
+            "valid": skill.valid,
+            "problems": [f"{e.field}: {e.reason}" for e in skill.errors],
+            "name": m.name,
+            "spoken_names": list(m.spoken_names),
+            "description": m.description,
+            "sites": list(m.sites),
+            "pages": m.pages,
+            "keys": [
+                {"name": k.name, "where": k.where, "saved": bool(saved.get(k.name))} for k in m.keys
+            ],
+            "inputs": {
+                "choices": [
+                    {
+                        "name": c.name,
+                        "options": list(c.options),
+                        "description": c.description,
+                        "default": c.default,
+                    }
+                    for c in m.choices
+                ],
+                "text": (
+                    {
+                        "description": m.text.description,
+                        "max_length": m.text.max_length,
+                        "required": m.text.required,
+                    }
+                    if m.text
+                    else None
+                ),
+            },
+            "example_inputs": examples,
+            "tried": tried,
+            "last_try": last_try,
+        }
+
+    # --- the chat ---
+
+    def send(self, text: Any) -> Outcome:
+        """A message from the user: the model answers (and may save a draft)."""
+        if not isinstance(text, str) or not text.strip():
+            return Outcome(400, {"error": "Write a message first."})
+        text = text.replace("\r\n", "\n").strip()
+        if len(text) > MAX_MESSAGE:
+            return Outcome(400, {"error": f"A message can be at most {MAX_MESSAGE} characters."})
+        if any(_control(c) and c not in "\n\t" for c in text):
+            return Outcome(400, {"error": "The message has characters that can't be sent."})
+        return self._operation(lambda: self._send(text))
+
+    def _send(self, text: str) -> Outcome:
+        with self._mu:
+            if self._turns >= MAX_USER_TURNS:
+                return Outcome(
+                    400,
+                    {
+                        "error": f"This draft has had {MAX_USER_TURNS} messages. Install it, "
+                        "or discard it and start again."
+                    },
+                )
+        snapshot = self._snapshot()
+        self._add_user(self._opening() + text, chat=text)
+        try:
+            turn = self._converse()
+        except BuilderError as exc:
+            self._restore(snapshot)
+            return Outcome(exc.status, {"error": str(exc)})
+        return Outcome(200, {"reply": "\n".join(turn.text)})
+
+    def _opening(self) -> str:
+        """Before the first message of a chat about a draft already on disk (reopened
+        after a restart): its current files, so the model knows what it's changing. A
+        draft written in this chat needs none."""
+        with self._mu:
+            known, self._context = self._context, True
+            if known or self._slug is None:
+                return ""
+        folder = self._folder()
+        return self._files_message(folder) + "\n\n" if folder is not None else ""
+
+    def _files_message(self, folder: Path) -> str:
+        parts = [f'The current draft (slug "{folder.name}"); keep this slug.']
+        for name in (MANIFEST, ENTRY, CONFIG_FILE):  # never .env
+            path = folder / name
+            try:
+                content = path.read_bytes()[: 64 * 1024].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            lang = "python" if name == ENTRY else "json"
+            parts.append(f"{name}:\n```{lang}\n{content.rstrip()}\n```")
+        return "\n\n".join(parts)
+
+    def _converse(self) -> _Turn:
+        """Call the model until it stops (at most MAX_ROUNDS calls), running save_draft.
+        Counts one turn. Raises BuilderError."""
+        with self._mu:
+            self._turns += 1
+        settings = self._settings()
+        model = settings.active_smart_model
+        if not model:
+            raise BuilderError("The smart model is off.", 503)
+        client = self._client_factory(settings)
+        turn = _Turn(text=[])
+        self._progress("Thinking…")
+        for _round in range(MAX_ROUNDS):
+            message = self._call(client, model)
+            content = list(message.content)
+            self._add_assistant(content)
+            said = _text_of(content)
+            if said:
+                turn.text.append(said)
+                self._chat_add("assistant", said)
+            reason = message.stop_reason
+            if reason == "pause_turn":
+                continue  # the server resumes from the content as it is
+            uses = [b for b in content if _field(b, "type") == "tool_use"]
+            if reason in ("refusal", "max_tokens"):
+                # A call cut off here never runs (its input may be partial), but it still
+                # gets a result, so the conversation stays valid.
+                if uses:
+                    self._add_user_blocks(
+                        [
+                            _result(_field(b, "id"), "Cut off; nothing was saved.", error=True)
+                            for b in uses
+                        ]
+                    )
+                if reason == "refusal":
+                    self._chat_add("note", "The builder declined that.")
+                else:
+                    self._chat_add("note", "The reply was cut off. Try asking for less at once.")
+                return turn
+            if reason != "tool_use" or not uses:
+                return turn
+            results = []
+            for block in uses:
+                result, ok = self._tool(block)
+                turn.saved = turn.saved or ok
+                results.append(result)
+            self._add_user_blocks(results)
+        log.info("Builder: stopped after %d rounds", MAX_ROUNDS)
+        return turn
+
+    def _call(self, client: Any, model: str) -> Any:
+        """One API call (streamed, then the final message). A 400 saying a web tool isn't
+        enabled drops that tool for the session and repeats the call without it."""
+        while True:
+            params = self._params(model)
+            try:
+                with client.messages.stream(**params) as stream:
+                    for event in stream:
+                        if event.type == "content_block_stop":
+                            self._progress_for(getattr(event, "content_block", None))
+                        elif event.type == "content_block_start":
+                            block = getattr(event, "content_block", None)
+                            if _field(block, "type") == "tool_use":
+                                self._progress("Writing the skill…")
+                    return stream.get_final_message()
+            except anthropic.BadRequestError as exc:
+                off = _web_tools_off(exc) - self._web_off
+                if off:
+                    for name in sorted(off):
+                        log.warning(WEB_OFF_HINT, name)
+                    self._web_off |= off
+                    continue
+                raise BuilderError(_api_problem(exc)) from None
+            except anthropic.APIError as exc:
+                raise BuilderError(_api_problem(exc)) from None
+            except ValueError:
+                # A tool input that couldn't be parsed at all (eager streaming).
+                raise BuilderError("The builder's answer couldn't be read; try again.") from None
+
+    def _params(self, model: str) -> dict[str, Any]:
+        # No "thinking" key: the smart model thinks adaptively by default ("disabled" is a
+        # 400 on Sonnet 5.5), and no tool_choice (forced tool use is a 400 with thinking).
+        tools: list[dict[str, Any]] = [dict(SAVE_DRAFT_TOOL)]
+        for name, kind in WEB_TOOLS.items():
+            if name in self._web_off:
+                continue
+            tool: dict[str, Any] = {"type": kind, "name": name, "max_uses": WEB_MAX_USES}
+            if name == WEB_SEARCH:
+                where = self._where()
+                if where:
+                    tool["user_location"] = {"type": "approximate", **where}
+            tools.append(tool)
+        with self._mu:
+            messages = list(self._messages)
+        return {
+            "model": model,
+            "max_tokens": MAX_TOKENS,
+            "system": system_prompt(self._where()),
+            "messages": messages,
+            "tools": tools,
+            "cache_control": {"type": "ephemeral"},
+        }
+
+    def _where(self) -> dict[str, str]:
+        try:
+            raw = dict(self._location())
+        except Exception:
+            log.warning("Builder: couldn't read the location", exc_info=True)
+            return {}
+        return {
+            k: v
+            for k, v in raw.items()
+            if k in ("city", "region", "country") and isinstance(v, str) and v
+        }
+
+    def _progress_for(self, block: Any) -> None:
+        if _field(block, "type") != "server_tool_use":
+            return
+        name = _field(block, "name")
+        if name == WEB_SEARCH:
+            self._progress("Searching the web…")
+        elif name == WEB_FETCH:
+            raw = _field(block, "input")
+            url = raw.get("url") if isinstance(raw, Mapping) else None
+            host = _host(url) if isinstance(url, str) else ""
+            self._progress(f"Reading {host}…" if host else "Reading a page…")
+
+    def _progress(self, line: str) -> None:
+        if self.on_progress is None:
+            return
+        try:
+            self.on_progress(line)
+        except Exception:
+            log.debug("Builder: a progress report failed", exc_info=True)
+
+    # --- save_draft ---
+
+    def _tool(self, block: Any) -> tuple[dict[str, Any], bool]:
+        """The tool_result for one tool call, and whether a draft was saved."""
+        tool_id = _field(block, "id")
+        name = _field(block, "name")
+        if name != SAVE_DRAFT:
+            return _result(tool_id, f"There's no tool called {name!r}.", error=True), False
+        problems = self.save_draft(_field(block, "input"))
+        if not problems:
+            self._chat_add("note", "Saved a draft.")
+            return _result(tool_id, SAVED), True
+        shown = "; ".join(problems)
+        if len(shown) > MAX_CHAT_PROBLEM:
+            shown = shown[:MAX_CHAT_PROBLEM] + "…"
+        self._chat_add("note", f"Problems: {shown}")
+        return _result(
+            tool_id, "Problems:\n" + "\n".join(f"- {p}" for p in problems), error=True
+        ), False
+
+    def save_draft(self, raw: Any) -> list[str]:
+        """Check and write a draft (the save_draft tool's input). [] when it was saved,
+        else the problems (at most MAX_PROBLEMS lines). Clears "tried"."""
+        problems, files, slug, examples = self._check_draft(raw)
+        if problems:
+            if len(problems) > MAX_PROBLEMS:
+                extra = len(problems) - MAX_PROBLEMS + 1
+                problems = [*problems[: MAX_PROBLEMS - 1], f"...and {extra} more problems"]
+            log.info("Builder: a draft had %d problem(s)", len(problems))
+            return problems
+        assert slug is not None
+        try:
+            folder = self._move_draft(slug)
+            for name, data in files.items():
+                _write_atomic(folder / name, data)
+        except OSError as exc:
+            log.warning("Builder: the draft couldn't be saved (%s)", type(exc).__name__)
+            return [f"The draft couldn't be written ({type(exc).__name__}); try again."]
+        with self._mu:
+            self._slug = slug
+            self._tried_fp = None
+            self._last_try = None
+            self._example_inputs = examples
+        log.info("Builder: draft %s saved", slug)
+        return []
+
+    def _check_draft(
+        self, raw: Any
+    ) -> tuple[list[str], dict[str, bytes], str | None, dict[str, Any]]:
+        if not isinstance(raw, Mapping):
+            return ["The input must be an object."], {}, None, {}
+        problems: list[str] = []
+        unknown = set(raw) - {"slug", "manifest", "main_py", "config", "example_inputs"}
+        if unknown:
+            problems.append(f"Unknown fields: {', '.join(sorted(map(str, unknown)))}.")
+        slug = raw.get("slug")
+        try:
+            check_slug(slug)
+        except ValueError as exc:
+            problems.append(f"slug: {exc}")
+            slug = None
+        with self._mu:
+            changing = self._changing
+        if slug is not None and changing is not None and slug != changing:
+            problems.append(f'slug: keep "{changing}": you are changing that skill.')
+        if slug is not None:
+            problems.extend(self._slug_clash(slug))
+
+        manifest: Manifest | None = None
+        manifest_bytes = b""
+        raw_manifest = raw.get("manifest")
+        if not isinstance(raw_manifest, Mapping):
+            problems.append("manifest: it must be an object (skill.json).")
+        else:
+            forced = {**raw_manifest, "built": True}
+            manifest, errors = check_manifest(forced)
+            problems.extend(f"manifest.{e.field}: {e.reason}" for e in errors)
+            manifest_bytes = _json_bytes(forced)
+            if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+                problems.append(f"manifest: it can be at most {MAX_MANIFEST_BYTES} bytes.")
+        if manifest is not None and slug is not None:
+            problems.extend(self._name_clashes(slug, manifest))
+
+        code = raw.get("main_py")
+        if not isinstance(code, str) or not code.strip():
+            problems.append("main_py: it must be the code, as text.")
+        else:
+            problems.extend(f"main.py {p}" for p in check_code(code))
+
+        config = raw.get("config", {})
+        config_bytes = b""
+        if not isinstance(config, Mapping):
+            problems.append("config: it must be a JSON object ({} if none).")
+        else:
+            config_bytes = _json_bytes(config)
+            if len(config_bytes) > MAX_CONFIG_BYTES:
+                problems.append(f"config: it can be at most {MAX_CONFIG_BYTES} bytes.")
+
+        examples: dict[str, Any] = {}
+        raw_examples = raw.get("example_inputs", {})
+        if not isinstance(raw_examples, Mapping):
+            problems.append("example_inputs: it must be an object.")
+        elif len(_json_bytes(raw_examples)) > MAX_EXAMPLE_INPUTS_BYTES:
+            problems.append(f"example_inputs: at most {MAX_EXAMPLE_INPUTS_BYTES} bytes.")
+        elif manifest is not None:
+            try:
+                examples = check_inputs(manifest, raw_examples)
+            except ValueError as exc:
+                problems.append(f"example_inputs: {exc}")
+
+        if problems:
+            return problems, {}, None, {}
+        assert isinstance(code, str)
+        files = {
+            MANIFEST: manifest_bytes,
+            ENTRY: code.encode("utf-8"),
+            CONFIG_FILE: config_bytes,
+        }
+        return [], files, slug, examples
+
+    def _slug_clash(self, slug: str) -> list[str]:
+        skills_dir = self._settings().skills_dir
+        if not skills_dir:
+            return []
+        target = Path(skills_dir) / slug
+        if not os.path.lexists(target):
+            return []
+        if not _is_built_folder(target):
+            return [
+                f'slug: there is already a skill called "{slug}" that wasn\'t built here; '
+                "pick another slug."
+            ]
+        with self._mu:
+            changing = self._changing
+        if changing != slug:
+            return [f'slug: there is already a built skill called "{slug}"; pick another slug.']
+        return []
+
+    def _name_clashes(self, slug: str, manifest: Manifest) -> list[str]:
+        """Spoken names (and tool names) the draft would share with a skill in SKILLS_DIR
+        (other than the one it replaces), an app or a bookmark: the store's own rules."""
+        skills_dir = self._settings().skills_dir
+        others: tuple[Skill, ...] = ()
+        if skills_dir:
+            others = tuple(
+                s
+                for s in self._store.scan(skills_dir, self._other_names()).skills
+                if s.slug != slug
+            )
+        draft = Skill(slug, self.drafts_dir / slug, manifest, "0" * 64)
+        clashes = find_clashes([*others, draft], self._other_names())
+        return [f"manifest.{e.field}: {e.reason}" for e in clashes.get(slug, [])]
+
+    def _move_draft(self, slug: str) -> Path:
+        """The draft's folder for `slug`, renamed from the old slug (with its .env) when
+        the model picked a new one."""
+        self.drafts_dir.mkdir(parents=True, exist_ok=True)
+        folder = self.drafts_dir / slug
+        with self._mu:
+            old = self._slug
+        if old is not None and old != slug:
+            previous = self.drafts_dir / old
+            if previous.is_dir():
+                if folder.exists():
+                    shutil.rmtree(folder)
+                os.replace(previous, folder)
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    # --- Try it ---
+
+    def try_it(self, inputs: Any = None) -> Outcome:
+        """Run the draft in the sandbox with `inputs` (the card's). A failure goes to the
+        model, and a fix it saves is tried again (at most MAX_TRY_RUNS runs)."""
+        return self._operation(lambda: self._try(inputs))
+
+    def _try(self, inputs: Any) -> Outcome:
+        folder = self._folder()
+        if folder is None or not folder.is_dir():
+            return NO_DRAFT
+        try:
+            status = self._runner.sandbox().status(force=True)
+        except Exception as exc:
+            log.warning("Builder: the sandbox check failed (%s)", type(exc).__name__)
+            return Outcome(503, {"error": "The sandbox check failed, so nothing was run."})
+        if not status.ok:
+            return Outcome(503, {"error": f"Built skills can't run on this PC: {status.reason}."})
+        wanted = inputs if isinstance(inputs, Mapping) else {}
+        error: str | None = None
+        last: dict[str, Any] | None = None  # this click's last run (a fix may follow it)
+        for run in range(1, MAX_TRY_RUNS + 1):
+            folder = self._folder()
+            if folder is None:
+                return NO_DRAFT
+            skill = inspect_skill(folder)
+            if skill.manifest is None or not skill.valid:
+                reasons = "; ".join(f"{e.field}: {e.reason}" for e in skill.errors)
+                return Outcome(400, {"error": f"The draft isn't valid: {reasons}"})
+            try:
+                checked = check_inputs(skill.manifest, wanted)
+            except ValueError as exc:
+                if run == 1:
+                    return Outcome(400, {"error": str(exc)})
+                with self._mu:  # a fix changed the inputs: use its examples
+                    checked = self._inputs_for(skill.manifest, self._example_inputs)
+            self._progress("Trying it…")
+            result = self._runner.run(skill, run_inputs(checked))
+            if result.summary == REFUSED_BUSY:
+                return Outcome(409, {"error": "A skill is running right now; try again soon."})
+            if result.ok:
+                self._tried(skill, result)
+                return Outcome(200, {"result": self._last_try})
+            last = self._failed(result)
+            with self._mu:
+                if self._turns >= MAX_USER_TURNS:
+                    break
+            if run == MAX_TRY_RUNS:
+                note = "That was the last try for this click; press Try it again after a fix."
+            else:
+                note = "Fix it and save the draft; the server will try it again."
+            message = "(Try it result: " + wrap("skill-try", _failure_text(result)) + f")\n{note}"
+            self._add_user(self._opening() + message, chat=None)
+            try:
+                turn = self._converse()
+            except BuilderError as exc:
+                error = str(exc)
+                break
+            if not turn.saved or run == MAX_TRY_RUNS:
+                break
+            self._progress("Trying the fix…")
+        body: dict[str, Any] = {"result": last}
+        if error:
+            body["error"] = error
+        return Outcome(200, body)
+
+    def _tried(self, skill: Skill, result: Any) -> None:
+        text = _unwrap(result.text)[:TRY_TEXT]
+        titles = [title for title, _site, url in result.pages if url]
+        with self._mu:
+            self._tried_fp = skill.fingerprint
+            self._last_try = {"ok": True, "text": text, "pages": titles, "summary": "ok"}
+        self._chat_add("note", "Tried it: it worked.")
+        page_note = ("\nPages: " + "; ".join(titles)) if titles else ""
+        # So the model knows it worked; no API call (it rides along with the next message).
+        self._add_user(
+            "(Try it result: "
+            + wrap("skill-try", f"ok\n{text}{page_note}", limit=TRY_TEXT + 2000)
+            + ")",
+            chat=None,
+        )
+        log.info("Builder: draft %s tried: ok", skill.slug)
+
+    def _failed(self, result: Any) -> dict[str, Any]:
+        last = {
+            "ok": False,
+            "text": f"It didn't work: {result.summary}.",
+            "pages": [],
+            "summary": result.summary,
+        }
+        with self._mu:
+            self._tried_fp = None
+            self._last_try = dict(last)
+        self._chat_add("note", f"Tried it: {result.summary}.")
+        log.info("Builder: draft tried: %s", result.summary)
+        return last
+
+    # --- keys ---
+
+    def save_key(self, name: Any, value: Any) -> Outcome:
+        """Write one of the draft's declared keys to its .env. Never logged or echoed."""
+        return self._operation(lambda: self._save_key(name, value), available=False)
+
+    def _save_key(self, name: Any, value: Any) -> Outcome:
+        folder = self._folder()
+        if folder is None or not folder.is_dir():
+            return NO_DRAFT
+        skill = inspect_skill(folder)
+        if skill.manifest is None:
+            return Outcome(400, {"error": "Fix the draft first: its card isn't valid."})
+        declared = [k.name for k in skill.manifest.keys]
+        if not isinstance(name, str) or name not in declared:
+            return Outcome(400, {"error": "This skill has no key by that name."})
+        if not isinstance(value, str):
+            return Outcome(400, {"error": "The key must be text."})
+        value = value.strip()
+        if not value:
+            return Outcome(400, {"error": "Paste the key first."})
+        if len(value) > MAX_KEY_VALUE:
+            return Outcome(400, {"error": f"A key can be at most {MAX_KEY_VALUE} characters."})
+        if any(_control(c) or c in LINE_BREAKERS for c in value):
+            return Outcome(400, {"error": "The key must be one line of plain characters."})
+        env = folder / SECRETS_FILE
+        current: dict[str, str] = {}
+        if env.is_file() and not is_link(env):
+            try:
+                current, _bad = parse_env(env.read_bytes().decode("utf-8-sig", "replace"), declared)
+            except OSError:
+                current = {}
+        current[name] = value
+        # Quoted: parse_env takes off one pair of matching outer quotes and nothing else,
+        # so any value comes back exactly.
+        lines = [f'{n}="{current[n]}"' for n in declared if current.get(n)]
+        try:
+            _write_atomic(env, ("\n".join(lines) + "\n").encode("utf-8"))
+        except OSError as exc:
+            log.warning("Builder: a key couldn't be saved (%s)", type(exc).__name__)
+            return Outcome(500, {"error": "The key couldn't be saved."})
+        log.info("Builder: key %s saved for %s", name, skill.slug)
+        return Outcome(200, {"message": SAVED})
+
+    # --- install, change, discard ---
+
+    def install(self) -> Outcome:
+        """Copy the tried draft into SKILLS_DIR and approve it."""
+        return self._operation(self._install)
+
+    def _install(self) -> Outcome:
+        folder = self._folder()
+        if folder is None or not folder.is_dir():
+            return NO_DRAFT
+        skill = inspect_skill(folder)
+        with self._mu:
+            tried_fp = self._tried_fp
+        if skill.manifest is None or not skill.valid:
+            return Outcome(400, {"error": "The draft isn't valid; ask the builder to fix it."})
+        if tried_fp is None or tried_fp != skill.fingerprint:
+            return Outcome(
+                400, {"error": "Press Try it first: it must work before it's installed."}
+            )
+        problems = check_files(folder)
+        if problems:
+            return Outcome(400, {"error": f"The draft can't be installed: {problems[0]}."})
+        slug = skill.slug
+        skills_dir = Path(self._settings().skills_dir)
+        target = skills_dir / slug
+        if os.path.lexists(target) and not _is_built_folder(target):
+            return Outcome(
+                409,
+                {"error": f'There is already a skill called "{slug}" that wasn\'t built here.'},
+            )
+        clashes = self._name_clashes(slug, skill.manifest)
+        if clashes:
+            return Outcome(409, {"error": "; ".join(clashes)})
+        try:
+            _copy_in(folder, skills_dir, slug)
+        except OSError as exc:
+            log.warning("Builder: %s couldn't be installed (%s)", slug, type(exc).__name__)
+            return Outcome(500, {"error": f"The skill couldn't be copied ({type(exc).__name__})."})
+        log.info("Builder: %s copied into SKILLS_DIR", slug)
+        outcome = self._approve(
+            self._store,
+            self._runner,
+            str(skills_dir),
+            slug,
+            self._other_names,
+            lock=self._setup_lock,
+        )
+        if outcome.status != 200:
+            error = outcome.body.get("error", "it couldn't be turned on")
+            return Outcome(outcome.status, {"error": f"Installed, but not turned on: {error}"})
+        shutil.rmtree(folder, ignore_errors=True)
+        self._reset()
+        name = skill.manifest.name
+        return Outcome(200, {"message": f"Installed {name}. CARL can use it now."})
+
+    def change(self, slug: Any) -> Outcome:
+        """Start a draft from an installed built skill (with its .env)."""
+        return self._operation(lambda: self._change(slug))
+
+    def _change(self, slug: Any) -> Outcome:
+        try:
+            check_slug(slug)
+        except ValueError as exc:
+            return Outcome(400, {"error": str(exc)})
+        with self._mu:
+            if self._slug is not None:
+                return Outcome(409, {"error": "Install or discard the current draft first."})
+        source = Path(self._settings().skills_dir) / slug
+        if not source.is_dir() or is_link(source):
+            return Outcome(404, {"error": "There's no such skill."})
+        if not _is_built_folder(source):
+            return Outcome(400, {"error": "Only skills built here can be changed here."})
+        problems = check_files(source)
+        if problems:
+            return Outcome(400, {"error": f"That skill can't be changed here: {problems[0]}."})
+        folder = self.drafts_dir / slug
+        try:
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True)
+            for name in DRAFT_FILES:
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, folder / name)
+        except OSError as exc:
+            shutil.rmtree(folder, ignore_errors=True)
+            return Outcome(500, {"error": f"The skill couldn't be copied ({type(exc).__name__})."})
+        skill = inspect_skill(folder)
+        name = skill.manifest.name if skill.manifest else slug
+        with self._mu:
+            self._reset_locked()
+            self._slug = slug
+            self._changing = slug
+            self._context = True
+            self._messages = [
+                {
+                    "role": "user",
+                    "content": f'I want to change my skill "{name}". '
+                    + self._files_message(folder)
+                    + "\n\nAsk me what I'd like to change.",
+                }
+            ]
+            self._chat = [{"role": "note", "text": f"Changing {name}."}]
+            if skill.manifest is not None:
+                self._example_inputs = self._inputs_for(skill.manifest, {})
+        log.info("Builder: changing %s", slug)
+        return Outcome(200, {"message": f"Changing {name}."})
+
+    def discard(self) -> Outcome:
+        """Remove the draft's folder and the chat."""
+        return self._operation(self._discard, available=False)
+
+    def _discard(self) -> Outcome:
+        folder = self._folder()
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+            if folder.exists():
+                return Outcome(500, {"error": "The draft couldn't be removed."})
+        self._reset()
+        log.info("Builder: draft discarded")
+        return Outcome(200, {"message": "Discarded."})
+
+    # --- internals ---
+
+    def _operation(self, fn: Callable[[], Outcome], *, available: bool = True) -> Outcome:
+        """Run `fn` unless another operation is running (busy) or, with `available`, the
+        builder is unavailable. Saving a key and discarding work either way."""
+        if available:
+            reason = self.availability()
+            if reason is not None:
+                return Outcome(503, {"error": reason})
+        if not self._op.acquire(blocking=False):
+            return BUSY
+        try:
+            return fn()
+        finally:
+            self._op.release()
+
+    def _folder(self) -> Path | None:
+        with self._mu:
+            slug = self._slug
+        return None if slug is None else self.drafts_dir / slug
+
+    def _find_draft(self) -> None:
+        """A draft left from before a restart (the first one, if there are several)."""
+        try:
+            folders = sorted(p for p in self.drafts_dir.iterdir() if p.is_dir())
+        except OSError:
+            return
+        for folder in folders:
+            try:
+                check_slug(folder.name)
+            except ValueError:
+                continue
+            if not is_link(folder):
+                self._slug = folder.name
+                return
+
+    def _reset(self) -> None:
+        with self._mu:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        self._context = False
+        self._slug = None
+        self._changing = None
+        self._messages = []
+        self._chat = []
+        self._turns = 0
+        self._tried_fp = None
+        self._last_try = None
+        self._example_inputs = {}
+
+    def _snapshot(self) -> tuple[Any, ...]:
+        with self._mu:
+            return (list(self._messages), list(self._chat), self._turns, self._context)
+
+    def _restore(self, snapshot: tuple[Any, ...]) -> None:
+        with self._mu:
+            self._messages, self._chat = list(snapshot[0]), list(snapshot[1])
+            self._turns, self._context = snapshot[2], snapshot[3]
+
+    def _add_user(self, content: str, *, chat: str | None) -> None:
+        with self._mu:
+            self._messages = merge_consecutive(
+                [*self._messages, {"role": "user", "content": content}]
+            )
+            if chat is not None:
+                self._chat.append({"role": "user", "text": chat})
+
+    def _add_user_blocks(self, blocks: list[dict[str, Any]]) -> None:
+        with self._mu:
+            self._messages = merge_consecutive(
+                [*self._messages, {"role": "user", "content": blocks}]
+            )
+
+    def _add_assistant(self, content: list[Any]) -> None:
+        # Sent back unchanged (thinking and server tool blocks too); a resumed pause_turn
+        # joins the paused content.
+        with self._mu:
+            self._messages = merge_consecutive(
+                [*self._messages, {"role": "assistant", "content": content}]
+            )
+
+    def _chat_add(self, role: str, text: str) -> None:
+        with self._mu:
+            self._chat.append({"role": role, "text": text})
+
+    @staticmethod
+    def _inputs_for(manifest: Manifest, wanted: Mapping[str, Any]) -> dict[str, Any]:
+        """`wanted` if it fits the manifest, else the defaults (or first options)."""
+        try:
+            return check_inputs(manifest, wanted)
+        except ValueError:
+            pass
+        out: dict[str, Any] = {c.name: c.default or c.options[0] for c in manifest.choices}
+        if manifest.text is not None:
+            out[TEXT_KEY] = ""
+        return out
+
+
+# --- helpers ---
+
+
+def check_inputs(manifest: Manifest, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Inputs for a run, checked against the manifest: every choice (its default when
+    left out), and the text when the manifest has one (an empty text is left out of a
+    run's inputs but kept here as ""). Raises ValueError."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("The inputs must be an object.")
+    known = {c.name for c in manifest.choices} | ({TEXT_KEY} if manifest.text else set())
+    unknown = [str(k) for k in raw if k not in known]
+    if unknown:
+        raise ValueError(f"Unknown inputs: {', '.join(sorted(unknown))}.")
+    out: dict[str, Any] = {}
+    for choice in manifest.choices:
+        value = raw.get(choice.name, choice.default)
+        if value is None:
+            raise ValueError(f"Pick a value for {choice.name}.")
+        if not isinstance(value, str) or value.strip().lower() not in choice.options:
+            raise ValueError(f"{choice.name} must be one of: {', '.join(choice.options)}.")
+        out[choice.name] = value.strip().lower()
+    if manifest.text is not None:
+        text = raw.get(TEXT_KEY, "")
+        if not isinstance(text, str):
+            raise ValueError("The text must be text.")
+        text = " ".join(text.split())
+        if len(text) > manifest.text.max_length:
+            raise ValueError(f"The text can be at most {manifest.text.max_length} characters.")
+        if any(_control(c) for c in text):
+            raise ValueError("The text has characters that can't be used.")
+        if manifest.text.required and not text:
+            raise ValueError("This skill needs some text.")
+        out[TEXT_KEY] = text
+    return out
+
+
+def run_inputs(checked: Mapping[str, Any]) -> dict[str, Any]:
+    """What a run gets: the choices, and the text only when there is some."""
+    return {k: v for k, v in checked.items() if not (k == TEXT_KEY and not v)}
+
+
+def _control(c: str) -> bool:
+    return unicodedata.category(c) in ("Cc", "Cf")
+
+
+def _field(obj: Any, name: str) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _text_of(content: Iterable[Any]) -> str:
+    return "".join(
+        str(_field(b, "text") or "") for b in content if _field(b, "type") == "text"
+    ).strip()
+
+
+def _result(tool_id: Any, text: str, *, error: bool = False) -> dict[str, Any]:
+    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": tool_id, "content": text}
+    if error:
+        block["is_error"] = True
+    return block
+
+
+def _host(url: str) -> str:
+    """A fetched page's host for a progress line: plain ASCII only, else ""."""
+    from urllib.parse import urlsplit
+
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    return host if HOST_TEXT.fullmatch(host) else ""
+
+
+def _web_tools_off(exc: anthropic.BadRequestError) -> set[str]:
+    """The web tools a 400 says aren't enabled for this key (or none)."""
+    text = str(exc).lower()
+    if not any(phrase in text for phrase in _NOT_ENABLED):
+        return set()
+    off = set()
+    if "web_search" in text or "web search" in text:
+        off.add(WEB_SEARCH)
+    if "web_fetch" in text or "web fetch" in text:
+        off.add(WEB_FETCH)
+    return off
+
+
+def _api_problem(exc: anthropic.APIError) -> str:
+    if isinstance(exc, anthropic.RateLimitError):
+        return "The builder is rate limited by the API; wait a minute and try again."
+    if isinstance(exc, anthropic.AuthenticationError):
+        return "The API key was rejected (check ANTHROPIC_API_KEY)."
+    if isinstance(exc, (anthropic.NotFoundError, anthropic.PermissionDeniedError)):
+        return "The smart model isn't available to this API key."
+    if isinstance(exc, anthropic.APIStatusError):
+        return f"The API answered with an error ({exc.status_code}); try again."
+    if isinstance(exc, anthropic.APIConnectionError):
+        return "The builder can't reach the API right now."
+    return "The builder couldn't get an answer; try again."
+
+
+def _failure_text(result: Any) -> str:
+    tail = (getattr(result, "stderr", "") or "").replace("\r\n", "\n")[-TRY_STDERR:].strip()
+    text = f"failed: {result.summary}"
+    return f"{text}\nstderr (the end):\n{tail}" if tail else text
+
+
+def _unwrap(text: str) -> str:
+    """A skill result's text as the runner wrapped it for Claude, back to plain text."""
+    match = _WRAPPED_RESULT.fullmatch(text)
+    return html.unescape(match.group(1)) if match else text
+
+
+def _json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _is_built_folder(folder: Path) -> bool:
+    """Whether a skill folder was built here: its skill.json says "built": true (read
+    raw, so a broken built skill still counts). Links never count."""
+    if is_link(folder) or not folder.is_dir():
+        return False
+    try:
+        raw = json.loads((folder / MANIFEST).read_bytes()[: MAX_MANIFEST_BYTES + 1])
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(raw, dict) and raw.get("built") is True
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _copy_in(draft: Path, skills_dir: Path, slug: str) -> None:
+    """Copy the draft's files into SKILLS_DIR/<slug>: into a hidden sibling first, then
+    swapped in (an existing built skill is moved aside and removed after the swap, or
+    put back if the swap fails)."""
+    target = skills_dir / slug
+    staging = skills_dir / f".{slug}.installing"
+    old = skills_dir / f".{slug}.replaced"
+    for leftover in (staging, old):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+    staging.mkdir()
+    try:
+        for name in DRAFT_FILES:
+            if (draft / name).is_file():
+                shutil.copyfile(draft / name, staging / name)
+        if os.path.lexists(target):
+            os.rename(target, old)
+            try:
+                os.rename(staging, target)
+            except OSError:
+                os.rename(old, target)
+                raise
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            os.rename(staging, target)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
