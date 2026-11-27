@@ -136,6 +136,13 @@ async def _run(settings: Settings) -> None:
             skill_runner=skill_runner,
         )
         stack.callback(brain.close)  # runs after the farewell, which restores the music
+        if skill_runner is not None and settings.skills_dir:
+            # The sandbox self-test, once, off the event loop, so built skills are offered
+            # (or not) from what it found. Never fatal; nothing waits for it.
+            sandbox_check = asyncio.create_task(
+                asyncio.to_thread(_check_sandbox, skills, settings.skills_dir, skill_runner)
+            )
+            stack.callback(sandbox_check.cancel)
         conversation = Conversation(settings.history_turns)
         # A connected robot takes over the mic, speaker and button; else the PC's are used.
         switch = DeviceSwitch(mic, speaker)
@@ -607,6 +614,21 @@ def _skill_runner(settings: Settings) -> SkillRunner | None:
     if not python_ok(python):
         log.warning("Skills: Python wasn't found at %s; skills without a project won't run", python)
     return SkillRunner(uv, app_data_dir())
+
+
+def _check_sandbox(skills: SkillsStore, skills_dir: str, runner: SkillRunner) -> None:
+    """At startup, on a worker thread: if an approved skill is a built one, run the
+    sandbox self-test now (it's cached), so the tools reflect it. Never raises."""
+    try:
+        for slug in skills.approvals():
+            skill = skills.check(skills_dir, slug)
+            if skill is not None and skill.manifest is not None and skill.manifest.built:
+                status = runner.built_status()
+                if not status.ok:
+                    log.warning("Skills: built skills are off: %s", status.reason)
+                return
+    except Exception:
+        log.warning("Skills: the sandbox check at startup failed", exc_info=True)
 
 
 def _apps_ducker(settings: Settings) -> SessionDucker | None:

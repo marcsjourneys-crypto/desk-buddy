@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from desk_buddy.apps_store import check_name
+from desk_buddy.skill_broker import load_source
+from desk_buddy.skill_check import check_code, check_files
 from desk_buddy.skills_store import (
     APPROVED,
     CHANGED,
@@ -64,6 +66,8 @@ def skill_view(s: Skill) -> dict[str, Any]:
         "description": m.description if m else "",
         "spoken_names": list(m.spoken_names) if m else [],
         "needs_yes": m.needs_yes if m else False,
+        "built": m.built if m else False,
+        "sites": list(m.sites) if m else [],
         "timeout_seconds": m.timeout_seconds if m else None,
         "choices": [
             {"name": c.name, "options": list(c.options), "default": c.default}
@@ -147,6 +151,12 @@ def _approve(
     present = frozenset(s.slug for s in scan.skills)
     if skill.status == INVALID:
         return _invalid(skill)
+    if skill.manifest is not None and skill.manifest.built:
+        # A built skill is never set up (no uv sync): it runs in the sandbox, and only
+        # if its folder and code pass the checks a run makes.
+        problem = built_problem(skill)
+        if problem is not None:
+            return Outcome(400, {"error": f"This built skill can't be turned on: {problem}."})
     if skill.status == APPROVED and skill.fingerprint is not None:
         # Its files match the approval, so there's nothing to set up; saving it again
         # bumps the version so CARL rescans (say, after its files were restored).
@@ -210,6 +220,20 @@ def disable(
     finally:
         lock.release()
     return Outcome(200, skills_view(store, skills_dir, other_names(), uv_found=uv_found))
+
+
+def built_problem(skill: Skill) -> str | None:
+    """The first problem with a built skill's folder (check_files) or code (check_code),
+    or None."""
+    problems = check_files(skill.folder)
+    if not problems:
+        try:
+            problems = check_code(load_source(skill.folder, skill.slug).code)
+        except ValueError as exc:
+            problems = [str(exc)]
+        except OSError:
+            problems = ["main.py can't be read"]
+    return problems[0].rstrip(".") if problems else None
 
 
 def _invalid(skill: Skill) -> Outcome:

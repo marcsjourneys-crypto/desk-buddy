@@ -804,12 +804,15 @@ def run_built(
     clock: Callable[[], datetime] | None = None,
     timeout: float | None = None,
     logger: logging.Logger | None = None,
+    on_start: Callable[[Any], None] | None = None,
 ) -> BuiltResult:
     """Run a built skill in the sandbox and serve its fetches until it gives a result,
     ends, or runs out of time (`timeout`, default the manifest's timeout_seconds).
     `skill` is its folder (main.py and config.json are read) or a SkillSource; `keys`
-    are its .env's values (only the names its card declares are used). Blocking: call
-    it on a worker thread. Never raises for anything the skill does."""
+    are its .env's values (only the names its card declares are used). `on_start(proc)`
+    gets the live sandboxed process once it's started (so shutdown can kill it), then
+    None when the run is over. Blocking: call it on a worker thread. Never raises for
+    anything the skill does."""
     logger = logger or log
     try:
         source = skill if isinstance(skill, SkillSource) else load_source(Path(skill))
@@ -836,13 +839,19 @@ def run_built(
     except SandboxError as exc:
         logger.warning("Skills: %s couldn't run in the sandbox (%s)", slug, exc)
         return BuiltResult(False, UNAVAILABLE)
-    session = FetchSession(
-        slug, manifest, keys, fetcher or Fetcher(), deadline=deadline, logger=logger
-    )
     try:
+        if on_start is not None:
+            on_start(proc)
+        session = FetchSession(
+            slug, manifest, keys, fetcher or Fetcher(), deadline=deadline, logger=logger
+        )
         return _converse(proc, session, manifest, first, deadline, logger)
     finally:
-        proc.close()
+        try:
+            proc.close()
+        finally:
+            if on_start is not None:
+                on_start(None)
 
 
 def _converse(

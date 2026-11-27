@@ -1636,6 +1636,19 @@ class Sandbox:
             self._log.warning("Sandbox: self-test failed (%s)", type(exc).__name__)
             return Status(False, "the sandbox self-test failed")
 
+    def cached_status(self) -> Status | None:
+        """What's known without doing anything: not Windows or a failed set-up (no), the
+        last definitive self-test while it's fresh, else None (not known yet). Cheap and
+        never blocks on a run: for deciding which tools to offer."""
+        if sys.platform != "win32":
+            return Status(False, "built skills need Windows")
+        if self._prepare_error is not None:
+            return Status(False, f"the sandbox couldn't be set up: {self._prepare_error}")
+        status = self._self_test
+        if status is None or time.monotonic() - self._self_test_at >= SELF_TEST_MAX_AGE_S:
+            return None
+        return status
+
     def remove(self) -> None:
         """Delete the profile and this sandbox's Python copies (for tests and uninstall)."""
         with self._lock:

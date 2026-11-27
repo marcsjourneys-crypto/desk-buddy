@@ -27,6 +27,11 @@
   a dropped one kept as a numbered gap) come back for SearchResults, so
   open_search_result can open them after a yes. Anything
   else is "failed (bad output)"; the log gets a short reason, never the output.
+- A built skill (`"built": true`, written by the skill builder) never runs through uv or
+  the base Python: its folder (check_files) and code (check_code) are checked, the
+  sandbox must be working (its self-test), and it runs in the AppContainer with the fetch
+  broker (`skill_broker.run_built`), with the keys its card declares read from its .env
+  (values never logged). Its result is shaped like any other skill's.
 """
 
 from __future__ import annotations
@@ -34,15 +39,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from desk_buddy.skills_store import ENTRY, Skill, check_slug
+from desk_buddy.skills_store import ENTRY, SECRETS_FILE, Manifest, Skill, check_slug
 from desk_buddy.tools.untrusted import wrap
 from desk_buddy.tools.urls import GAP, Page, check_url, is_public_host, plain_line, site_name
 
@@ -96,6 +102,11 @@ NOT_STARTED = "failed: couldn't start"
 INVALID = "failed: not a valid skill"
 INSIDE_PROJECT = "failed: inside another uv project"
 BAD_OUTPUT = "failed (bad output)"
+NOT_ALLOWED = "failed: not allowed"
+SANDBOX_UNAVAILABLE = "failed (sandbox unavailable)"
+NO_RESULT = "failed (no result)"
+MAX_ENV_BYTES = 16 * 1024  # a built skill's .env; a bigger one is ignored
+ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)", re.ASCII)
 
 OUTPUT_KEYS = frozenset({"text", "pages"})
 PAGE_KEYS = frozenset({"title", "url"})
@@ -337,6 +348,69 @@ def kill_tree(pid: int) -> None:
         log.warning("Skills: couldn't kill process %d (%s)", pid, type(exc).__name__)
 
 
+# --- a built skill's keys ---
+
+
+def parse_env(text: str, names: Iterable[str]) -> tuple[dict[str, str], list[int]]:
+    """A .env's `NAME=value` lines, keeping only `names`: (values, numbers of lines that
+    aren't `NAME=value`, blank or a # comment). A value may be wrapped in matching single
+    or double quotes, which are removed; nothing else is interpreted. The last line with
+    a name wins."""
+    wanted = set(names)
+    values: dict[str, str] = {}
+    bad: list[int] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = ENV_LINE.fullmatch(line)
+        if match is None:
+            bad.append(number)
+            continue
+        name, value = match[1], match[2].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if name in wanted:
+            values[name] = value
+    return values, bad
+
+
+def read_keys(
+    folder: Path, manifest: Manifest, *, slug: str = "", logger: logging.Logger | None = None
+) -> dict[str, str]:
+    """The keys a built skill's card declares, from the top-level .env in its folder (a
+    missing .env, or one that can't be read, gives none). Never logs a value."""
+    logger = logger or log
+    names = [spec.name for spec in manifest.keys]
+    if not names:
+        return {}
+    path = Path(folder) / SECRETS_FILE
+    try:
+        if os.path.islink(path) or (path.exists() and not path.is_file()):
+            logger.warning("Skills: %s .env isn't a plain file; no keys used", slug)
+            return {}
+        with open(path, "rb") as f:
+            data = f.read(MAX_ENV_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        logger.warning("Skills: %s .env couldn't be read (%s)", slug, type(exc).__name__)
+        return {}
+    if len(data) > MAX_ENV_BYTES:
+        logger.warning("Skills: %s .env is over %d bytes; no keys used", slug, MAX_ENV_BYTES)
+        return {}
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        logger.warning("Skills: %s .env isn't UTF-8; no keys used", slug)
+        return {}
+    values, bad = parse_env(text, names)
+    if bad:
+        lines = ", ".join(str(n) for n in bad[:5])
+        logger.warning("Skills: %s .env line(s) %s aren't NAME=value (ignored)", slug, lines)
+    return values
+
+
 # --- the runner ---
 
 
@@ -352,7 +426,13 @@ class SkillRunner:
         popen: Popen = subprocess.Popen,
         killer: Killer = kill_tree,
         logger: logging.Logger | None = None,
+        sandbox: Any = None,
+        fetcher_for_tests: Any = None,
     ) -> None:
+        """`sandbox` is where built skills run (default: sandbox.default_sandbox(), made
+        at the first built run). `fetcher_for_tests` replaces the broker's Fetcher: for
+        tests only (a loopback server under a made-up public name); never set it
+        anywhere else."""
         self.uv = uv
         self.app_dir = Path(app_dir)
         self.python = python or default_python()
@@ -362,7 +442,41 @@ class SkillRunner:
         self._lock = threading.Lock()  # one skill (run or setup) at a time
         self._live_lock = threading.Lock()
         self._live: Any = None  # the process running now, for stop()
+        self._live_sandboxed: Any = None  # a built skill's SandboxProcess, for stop()
         self._stopped = False
+        self._sandbox = sandbox
+        self._fetcher = fetcher_for_tests
+        self._sandbox_warned: str | None = None  # the last unavailable reason logged
+
+    # --- the sandbox (built skills) ---
+
+    def sandbox(self) -> Any:
+        """The sandbox built skills run in, made on first use."""
+        if self._sandbox is None:
+            from desk_buddy.sandbox import default_sandbox
+
+            self._sandbox = default_sandbox()
+        return self._sandbox
+
+    def built_status(self) -> Any:
+        """Whether built skills can run (sandbox.Status): set-up and the self-test, cached
+        by the sandbox. Blocking (the self-test takes about a second when it runs): call
+        it on a worker thread. Never raises."""
+        try:
+            return self.sandbox().status()
+        except Exception as exc:
+            from desk_buddy.sandbox import Status
+
+            self._log.warning("Skills: the sandbox check failed (%s)", type(exc).__name__)
+            return Status(False, "the sandbox check failed")
+
+    def built_status_cached(self) -> Any:
+        """What's known about the sandbox without running anything (sandbox.Status), or
+        None when nothing is known yet. Cheap: for deciding which tools to offer."""
+        try:
+            return self.sandbox().cached_status()
+        except Exception:
+            return None
 
     def clean_env(self, slug: str) -> dict[str, str]:
         return clean_env(slug, self.app_dir)
@@ -397,9 +511,13 @@ class SkillRunner:
         with self._live_lock:
             self._stopped = True
             proc = self._live
+            sandboxed = self._live_sandboxed
         if proc is not None:
             self._log.info("Skills: stopping process %d for shutdown", proc.pid)
             self._kill(proc.pid)
+        if sandboxed is not None:
+            self._log.info("Skills: stopping a sandboxed skill for shutdown")
+            self._kill_sandboxed(sandboxed)
 
     def _track(self, proc: Any) -> None:
         with self._live_lock:
@@ -407,6 +525,19 @@ class SkillRunner:
             stopped = self._stopped
         if proc is not None and stopped:
             self._kill(proc.pid)  # started just as shutdown began
+
+    def _track_sandboxed(self, proc: Any) -> None:
+        with self._live_lock:
+            self._live_sandboxed = proc
+            stopped = self._stopped
+        if proc is not None and stopped:
+            self._kill_sandboxed(proc)  # started just as shutdown began
+
+    def _kill_sandboxed(self, proc: Any) -> None:
+        try:
+            proc.kill()
+        except Exception as exc:  # SandboxError; never into shutdown
+            self._log.warning("Skills: couldn't stop a sandboxed skill (%s)", exc)
 
     def run(self, skill: Skill, inputs: Mapping[str, Any]) -> SkillResult:
         """Run `skill` with already-checked `inputs` (its choices and maybe "text")."""
@@ -425,6 +556,8 @@ class SkillRunner:
         slug = skill.slug
         if skill.manifest is None:
             return SkillResult(False, "That skill isn't available.", INVALID)
+        if skill.manifest.built:
+            return self._run_built(skill, skill.manifest, inputs)
         try:
             env = self.clean_env(slug)
         except ValueError:
@@ -469,6 +602,82 @@ class SkillRunner:
             return self._pages_result(slug, out)
         return SkillResult(True, self._result_text(slug, out), "ok")
 
+    def _run_built(
+        self, skill: Skill, manifest: Manifest, inputs: Mapping[str, Any]
+    ) -> SkillResult:
+        """A built skill: checked, then run in the sandbox with the fetch broker (never
+        through uv or the base Python). Called holding the runner's lock."""
+        from desk_buddy import skill_broker as broker
+        from desk_buddy.skill_check import check_code, check_files
+
+        slug = skill.slug
+        not_allowed = SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
+        problems = check_files(skill.folder)
+        source = None
+        if not problems:
+            try:
+                source = broker.load_source(skill.folder, slug)
+            except (OSError, ValueError) as exc:
+                problems = [str(exc) if isinstance(exc, ValueError) else "main.py can't be read"]
+        if source is not None and not problems:
+            problems = check_code(source.code)
+        if problems or source is None:
+            first = problems[0] if problems else "it couldn't be read"
+            self._log.warning("Skills: %s not run: %s", slug, first)
+            return not_allowed
+        status = self.built_status()
+        if not status.ok:
+            if status.reason != self._sandbox_warned:
+                self._sandbox_warned = status.reason
+                self._log.warning("Skills: built skills can't run: %s", status.reason)
+            return SkillResult(
+                False, "Built skills can't run on this PC right now.", SANDBOX_UNAVAILABLE
+            )
+        self._sandbox_warned = None
+        keys = read_keys(skill.folder, manifest, slug=slug, logger=self._log)
+        res = broker.run_built(
+            source,
+            manifest,
+            inputs,
+            sandbox=self.sandbox(),
+            keys=keys,
+            fetcher=self._fetcher,
+            logger=self._log,
+            on_start=self._track_sandboxed,
+        )
+        return self._built_result(slug, manifest, res)
+
+    def _built_result(self, slug: str, manifest: Manifest, res: Any) -> SkillResult:
+        """A BuiltResult as a SkillResult, shaped like any other skill's."""
+        from desk_buddy import skill_broker as broker
+
+        if res.ok and res.summary == broker.OK:
+            pages = tuple(res.pages) if manifest.pages else ()
+            return SkillResult(True, self._wrap_text(slug, res.text), "ok", pages)
+        summary = res.summary
+        if summary == broker.BUSY:
+            return SkillResult(
+                False, "Another skill is still running; nothing was run.", REFUSED_BUSY
+            )
+        if summary == broker.TIMED_OUT:
+            result = SkillResult(False, "The skill took too long and was stopped.", TIMED_OUT)
+        elif summary == broker.BAD_OUTPUT:
+            result = SkillResult(False, f"The skill {BAD_OUTPUT}.", BAD_OUTPUT)
+        elif summary == broker.INVALID:
+            result = SkillResult(False, "That skill isn't available.", INVALID)
+        elif summary == broker.UNAVAILABLE:
+            result = SkillResult(
+                False, "Built skills can't run on this PC right now.", SANDBOX_UNAVAILABLE
+            )
+        elif summary == broker.NO_RESULT:
+            result = SkillResult(False, f"The skill {NO_RESULT}.", NO_RESULT)
+        elif summary.startswith("failed (exit "):
+            result = SkillResult(False, f"The skill {summary}.", summary)
+        else:
+            result = SkillResult(False, "The skill failed.", "failed")
+        self._log_stderr(slug, result.summary, res.stderr)
+        return result
+
     def _pages_result(self, slug: str, out: bytes | None) -> SkillResult:
         """A pages skill's JSON output: its text (capped and wrapped as for plain output)
         and its checked pages; or failed (bad output), with only a short reason logged."""
@@ -482,8 +691,11 @@ class SkillRunner:
             self._log.warning("Skills: %s dropped %d pages", slug, dropped)
         return SkillResult(True, self._wrap_text(slug, text), "ok", pages)
 
-    def _log_stderr(self, slug: str, what: str, err: bytes | None) -> None:
-        tail = _decode(err)[-STDERR_LOG_LIMIT:].strip() if err else ""
+    def _log_stderr(self, slug: str, what: str, err: bytes | str | None) -> None:
+        if isinstance(err, str):
+            tail = err[-STDERR_LOG_LIMIT:].strip()
+        else:
+            tail = _decode(err)[-STDERR_LOG_LIMIT:].strip() if err else ""
         if tail:
             self._log.warning("Skills: %s %s; stderr: %s", slug, what, tail)
         else:
