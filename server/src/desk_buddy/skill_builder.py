@@ -72,8 +72,18 @@ log = logging.getLogger(__name__)
 DRAFTS_DIR = "skill-drafts"
 MAX_USER_TURNS = 30  # messages to the model per draft (the user's, and failed Try runs)
 MAX_ROUNDS = 6  # API calls per message (save_draft rounds and paused turns)
-MAX_TOKENS = 16000
+MAX_EXTRA_RESUMES = 2  # a turn paused at the round cap may still resume this often
+MAX_TOKENS = 32000
+EFFORT = "medium"
 WEB_MAX_USES = 5  # per request, each of web search and web fetch
+WEB_FETCH_MAX_CONTENT_TOKENS = 15000  # of each fetched page the model reads
+TOKEN_BUDGET = 2_000_000  # input + output tokens (cache reads and writes too) per draft
+# Rough prices for the cost estimate on the panel (Sonnet 5.5, USD per token).
+PRICE_INPUT, PRICE_OUTPUT = 2e-6, 10e-6
+PRICE_CACHE_READ, PRICE_CACHE_WRITE = 0.2e-6, 2.5e-6  # 10 % and 125 % of input
+PRICE_SEARCH = 0.01  # each web search
+API_TIMEOUT_S = 120.0
+API_RETRIES = 1
 MAX_TRY_RUNS = 3  # runs per Try it click (the first, and two after fixes)
 MAX_MESSAGE = 2000  # characters of a user message
 MAX_KEY_VALUE = 200
@@ -88,8 +98,8 @@ WEB_FETCH = "web_fetch"
 # The versions with dynamic filtering, for the smart model (Sonnet 5.5 and the like).
 WEB_TOOLS = {WEB_SEARCH: "web_search_20260209", WEB_FETCH: "web_fetch_20260209"}
 WEB_OFF_HINT = (
-    "Builder: %s isn't enabled for this API key (turn it on in the Anthropic Console); "
-    "building without it until restart"
+    "Builder: %s is not enabled for this account or not supported by this model (it can "
+    "be turned on in the Anthropic Console); building without it until restart"
 )
 _NOT_ENABLED = ("not enabled", "not available", "disabled")
 
@@ -97,6 +107,9 @@ DRAFT_FILES = (MANIFEST, ENTRY, CONFIG_FILE, SECRETS_FILE)
 SAVED = "saved"
 BUSY = Outcome(409, {"error": "The builder is busy; try again when it's done."})
 NO_DRAFT = Outcome(404, {"error": "There's no draft yet: describe a skill first."})
+TOO_LONG = "The builder took too long; try again."
+CANT_HELP = "Sorry, I can't help with that request."
+OVER_BUDGET = "This draft has used its budget. Start over, or install it."
 
 SAVE_DRAFT_TOOL: dict[str, Any] = {
     "name": SAVE_DRAFT,
@@ -132,7 +145,9 @@ _WRAPPED_RESULT = re.compile(r'<untrusted source="[^"]*">\n(.*)\n</untrusted>', 
 
 
 def default_client(settings: Settings) -> Any:
-    return anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    return anthropic.Anthropic(
+        api_key=settings.anthropic_api_key, timeout=API_TIMEOUT_S, max_retries=API_RETRIES
+    )
 
 
 @dataclass
@@ -150,6 +165,14 @@ class BuilderError(Exception):
     def __init__(self, message: str, status: int = 502) -> None:
         super().__init__(message)
         self.status = status
+        self.saved = False  # whether the message saved a draft before it failed
+
+
+class _Refused(BuilderError):
+    """The model declined (stop_reason "refusal")."""
+
+    def __init__(self) -> None:
+        super().__init__(CANT_HELP, 200)
 
 
 class SkillBuilder:
@@ -197,6 +220,8 @@ class SkillBuilder:
         self._last_try: dict[str, Any] | None = None
         self._example_inputs: dict[str, Any] = {}
         self._web_off: set[str] = set()  # web tools the API refused for this key
+        self._tokens = 0  # this draft's tokens so far (see TOKEN_BUDGET)
+        self._cost = 0.0  # and roughly what they cost, in USD
         # Whether the model has been shown the draft's files or watched it being written
         # in this chat (not so for a draft reopened after a restart).
         self._context = False
@@ -236,7 +261,8 @@ class SkillBuilder:
         reason = self.availability()
         with self._mu:
             chat = [dict(entry) for entry in self._chat]
-            slug, turns = self._slug, self._turns
+            slug, turns, changing = self._slug, self._turns, self._changing
+            tokens, cost = self._tokens, self._cost
         return {
             "available": reason is None,
             "reason": reason,
@@ -244,7 +270,8 @@ class SkillBuilder:
             "chat": chat,
             "turns_left": max(MAX_USER_TURNS - turns, 0),
             "draft": slug,
-            "changing": self._changing,
+            "changing": changing,
+            "usage": {"tokens": tokens, "budget": TOKEN_BUDGET, "cost_usd": round(cost, 4)},
             "card": self._card() if slug else None,
         }
 
@@ -301,6 +328,9 @@ class SkillBuilder:
                 ),
             },
             "example_inputs": examples,
+            "text_note": (
+                f"What you say is sent to: {', '.join(m.sites)}" if m.text is not None else None
+            ),
             "tried": tried,
             "last_try": last_try,
         }
@@ -328,14 +358,35 @@ class SkillBuilder:
                         "or discard it and start again."
                     },
                 )
-        snapshot = self._snapshot()
-        self._add_user(self._opening() + text, chat=text)
+            if self._tokens >= TOKEN_BUDGET:
+                return Outcome(400, {"error": OVER_BUDGET})
         try:
-            turn = self._converse()
+            turn = self._ask(text, chat=text)
+        except _Refused:
+            return Outcome(200, {"reply": CANT_HELP})
         except BuilderError as exc:
-            self._restore(snapshot)
             return Outcome(exc.status, {"error": str(exc)})
         return Outcome(200, {"reply": "\n".join(turn.text)})
+
+    def _ask(self, content: str, *, chat: str | None) -> _Turn:
+        """Add a user message and run the conversation. On a failure, a refusal or a turn
+        that stays paused, the whole message is rolled back (the files a save in it wrote
+        stay, and the next message carries them), the chat says why, and BuilderError is
+        raised."""
+        snapshot = self._snapshot()
+        self._add_user(self._opening() + content, chat=chat)
+        try:
+            return self._converse()
+        except BuilderError as exc:
+            self._restore(snapshot)
+            with self._mu:
+                if exc.saved:
+                    self._context = False  # the model no longer knows the current files
+                if chat is not None:
+                    self._chat.append({"role": "user", "text": chat})
+                role = "assistant" if isinstance(exc, _Refused) else "note"
+                self._chat.append({"role": role, "text": str(exc)})
+            raise
 
     def _opening(self) -> str:
         """Before the first message of a chat about a draft already on disk (reopened
@@ -372,19 +423,40 @@ class SkillBuilder:
         client = self._client_factory(settings)
         turn = _Turn(text=[])
         self._progress("Thinking…")
-        for _round in range(MAX_ROUNDS):
+        try:
+            self._rounds(client, model, turn)
+        except BuilderError as exc:
+            exc.saved = turn.saved
+            raise
+        return turn
+
+    def _rounds(self, client: Any, model: str, turn: _Turn) -> None:
+        """At most MAX_ROUNDS calls; a turn paused at the cap may resume MAX_EXTRA_RESUMES
+        more times, and one still paused then raises BuilderError (TOO_LONG). A refusal
+        raises _Refused, so the caller rolls the message back."""
+        calls = 0
+        while True:
             message = self._call(client, model)
+            calls += 1
             content = list(message.content)
+            reason = message.stop_reason
+            if reason == "refusal":
+                details = getattr(message, "stop_details", None)
+                category = _field(details, "category") if details is not None else None
+                log.info("Builder: the model declined (category %s)", category or "none")
+                raise _Refused
             self._add_assistant(content)
             said = _text_of(content)
             if said:
                 turn.text.append(said)
                 self._chat_add("assistant", said)
-            reason = message.stop_reason
             if reason == "pause_turn":
-                continue  # the server resumes from the content as it is
+                if calls < MAX_ROUNDS + MAX_EXTRA_RESUMES:
+                    continue  # the server resumes from the content as it is
+                log.info("Builder: still paused after %d calls", calls)
+                raise BuilderError(TOO_LONG, 504)
             uses = [b for b in content if _field(b, "type") == "tool_use"]
-            if reason in ("refusal", "max_tokens"):
+            if reason == "max_tokens":
                 # A call cut off here never runs (its input may be partial), but it still
                 # gets a result, so the conversation stays valid.
                 if uses:
@@ -394,21 +466,19 @@ class SkillBuilder:
                             for b in uses
                         ]
                     )
-                if reason == "refusal":
-                    self._chat_add("note", "The builder declined that.")
-                else:
-                    self._chat_add("note", "The reply was cut off. Try asking for less at once.")
-                return turn
+                self._chat_add("note", "The reply was cut off. Try asking for less at once.")
+                return
             if reason != "tool_use" or not uses:
-                return turn
+                return
             results = []
             for block in uses:
                 result, ok = self._tool(block)
                 turn.saved = turn.saved or ok
                 results.append(result)
             self._add_user_blocks(results)
-        log.info("Builder: stopped after %d rounds", MAX_ROUNDS)
-        return turn
+            if calls >= MAX_ROUNDS:
+                log.info("Builder: stopped after %d rounds", calls)
+                return
 
     def _call(self, client: Any, model: str) -> Any:
         """One API call (streamed, then the final message). A 400 saying a web tool isn't
@@ -424,7 +494,9 @@ class SkillBuilder:
                             block = getattr(event, "content_block", None)
                             if _field(block, "type") == "tool_use":
                                 self._progress("Writing the skill…")
-                    return stream.get_final_message()
+                    message = stream.get_final_message()
+                self._count(getattr(message, "usage", None))
+                return message
             except anthropic.BadRequestError as exc:
                 off = _web_tools_off(exc) - self._web_off
                 if off:
@@ -447,6 +519,8 @@ class SkillBuilder:
             if name in self._web_off:
                 continue
             tool: dict[str, Any] = {"type": kind, "name": name, "max_uses": WEB_MAX_USES}
+            if name == WEB_FETCH:
+                tool["max_content_tokens"] = WEB_FETCH_MAX_CONTENT_TOKENS
             if name == WEB_SEARCH:
                 where = self._where()
                 if where:
@@ -457,11 +531,38 @@ class SkillBuilder:
         return {
             "model": model,
             "max_tokens": MAX_TOKENS,
+            "output_config": {"effort": EFFORT},
             "system": system_prompt(self._where()),
             "messages": messages,
             "tools": tools,
             "cache_control": {"type": "ephemeral"},
         }
+
+    def _count(self, usage: Any) -> None:
+        """Add one response's tokens (cache reads and writes at their real size) and its
+        rough cost to the draft's running totals."""
+        if usage is None:
+            return
+
+        def n(obj: Any, name: str) -> int:
+            value = _field(obj, name)
+            return value if isinstance(value, int) and value > 0 else 0
+
+        fresh, out = n(usage, "input_tokens"), n(usage, "output_tokens")
+        written = n(usage, "cache_creation_input_tokens")
+        read = n(usage, "cache_read_input_tokens")
+        tools = _field(usage, "server_tool_use")
+        searches = n(tools, "web_search_requests") if tools is not None else 0
+        cost = (
+            fresh * PRICE_INPUT
+            + written * PRICE_CACHE_WRITE
+            + read * PRICE_CACHE_READ
+            + out * PRICE_OUTPUT
+            + searches * PRICE_SEARCH
+        )
+        with self._mu:
+            self._tokens += fresh + out + written + read
+            self._cost += cost
 
     def _where(self) -> dict[str, str]:
         try:
@@ -528,6 +629,7 @@ class SkillBuilder:
         assert slug is not None
         try:
             folder = self._move_draft(slug)
+            _clean_temp_files(folder)
             for name, data in files.items():
                 _write_atomic(folder / name, data)
         except OSError as exc:
@@ -708,21 +810,23 @@ class SkillBuilder:
                 self._tried(skill, result)
                 return Outcome(200, {"result": self._last_try})
             last = self._failed(result)
+            report = "(Try it result: " + wrap("skill-try", _failure_text(result)) + ")"
             with self._mu:
-                if self._turns >= MAX_USER_TURNS:
-                    break
-            if run == MAX_TRY_RUNS:
-                note = "That was the last try for this click; press Try it again after a fix."
-            else:
-                note = "Fix it and save the draft; the server will try it again."
-            message = "(Try it result: " + wrap("skill-try", _failure_text(result)) + f")\n{note}"
-            self._add_user(self._opening() + message, chat=None)
+                out_of_room = self._turns >= MAX_USER_TURNS or self._tokens >= TOKEN_BUDGET
+            if run == MAX_TRY_RUNS or out_of_room:
+                # No fix is asked for: the report rides along with the next message.
+                self._add_user(
+                    self._opening() + report + "\nThat was the last run for this click.",
+                    chat=None,
+                )
+                break
+            note = "Fix it and save the draft; the server will try it again."
             try:
-                turn = self._converse()
+                turn = self._ask(report + f"\n{note}", chat=None)
             except BuilderError as exc:
                 error = str(exc)
                 break
-            if not turn.saved or run == MAX_TRY_RUNS:
+            if not turn.saved:
                 break
             self._progress("Trying the fix…")
         body: dict[str, Any] = {"result": last}
@@ -830,11 +934,23 @@ class SkillBuilder:
         slug = skill.slug
         skills_dir = Path(self._settings().skills_dir)
         target = skills_dir / slug
-        if os.path.lexists(target) and not _is_built_folder(target):
-            return Outcome(
-                409,
-                {"error": f'There is already a skill called "{slug}" that wasn\'t built here.'},
-            )
+        if os.path.lexists(target):
+            if not _is_built_folder(target):
+                return Outcome(
+                    409,
+                    {"error": f'There is already a skill called "{slug}" that wasn\'t built here.'},
+                )
+            with self._mu:
+                changing = self._changing
+            if changing != slug:
+                # As when it was saved: only the built skill being changed is replaced.
+                return Outcome(
+                    409,
+                    {
+                        "error": f'There is already a built skill called "{slug}". Ask the '
+                        "builder to give this one another name."
+                    },
+                )
         clashes = self._name_clashes(slug, skill.manifest)
         if clashes:
             return Outcome(409, {"error": "; ".join(clashes)})
@@ -844,6 +960,9 @@ class SkillBuilder:
             log.warning("Builder: %s couldn't be installed (%s)", slug, type(exc).__name__)
             return Outcome(500, {"error": f"The skill couldn't be copied ({type(exc).__name__})."})
         log.info("Builder: %s copied into SKILLS_DIR", slug)
+        with self._mu:
+            # Installed now: pressing Install again replaces this copy.
+            self._changing = slug
         outcome = self._approve(
             self._store,
             self._runner,
@@ -853,8 +972,25 @@ class SkillBuilder:
             lock=self._setup_lock,
         )
         if outcome.status != 200:
-            error = outcome.body.get("error", "it couldn't be turned on")
-            return Outcome(outcome.status, {"error": f"Installed, but not turned on: {error}"})
+            error = str(outcome.body.get("error", "it couldn't be turned on")).rstrip(".")
+            return Outcome(
+                outcome.status,
+                {
+                    "error": f"The new version is installed but off: {error}. Press Install "
+                    "again to turn it on."
+                },
+            )
+        if self._store.approvals().get(slug) != tried_fp:
+            # What was turned on isn't what was tried (a file changed during the copy).
+            self._store.disable(slug)
+            log.warning("Builder: %s approved with other files than were tried; off", slug)
+            return Outcome(
+                409,
+                {
+                    "error": "The installed files aren't the ones you tried, so the skill was "
+                    "left off. Press Try it again, then Install."
+                },
+            )
         shutil.rmtree(folder, ignore_errors=True)
         self._reset()
         name = skill.manifest.name
@@ -960,6 +1096,10 @@ class SkillBuilder:
                 continue
             if not is_link(folder):
                 self._slug = folder.name
+                # A change of an installed built skill stays a change after a restart.
+                skills_dir = self._settings().skills_dir
+                if skills_dir and _is_built_folder(Path(skills_dir) / folder.name):
+                    self._changing = folder.name
                 return
 
     def _reset(self) -> None:
@@ -967,6 +1107,8 @@ class SkillBuilder:
             self._reset_locked()
 
     def _reset_locked(self) -> None:
+        self._tokens = 0
+        self._cost = 0.0
         self._context = False
         self._slug = None
         self._changing = None
@@ -1146,13 +1288,23 @@ def _json_bytes(value: Any) -> bytes:
 def _is_built_folder(folder: Path) -> bool:
     """Whether a skill folder was built here: its skill.json says "built": true (read
     raw, so a broken built skill still counts). Links never count."""
-    if is_link(folder) or not folder.is_dir():
+    try:
+        if not os.path.lexists(folder) or is_link(folder) or not folder.is_dir():
+            return False
+    except OSError:
         return False
     try:
         raw = json.loads((folder / MANIFEST).read_bytes()[: MAX_MANIFEST_BYTES + 1])
     except (OSError, ValueError, RecursionError):
         return False
     return isinstance(raw, dict) and raw.get("built") is True
+
+
+def _clean_temp_files(folder: Path) -> None:
+    """Remove temp files a crashed save left in the draft folder (.<name>.*.tmp)."""
+    for stale in folder.glob(".*.tmp"):
+        if stale.is_file() and not is_link(stale):
+            stale.unlink(missing_ok=True)
 
 
 def _write_atomic(path: Path, data: bytes) -> None:

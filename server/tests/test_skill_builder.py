@@ -21,7 +21,12 @@ from desk_buddy.config import Settings
 from desk_buddy.sandbox import Status
 from desk_buddy.skill_broker import BuiltResult
 from desk_buddy.skill_check import ALLOWED_MODULES, check_code
-from desk_buddy.skills_store import MAX_DESCRIPTION, SkillsStore, check_manifest, inspect_skill
+from desk_buddy.skills_store import (
+    MAX_BUILT_DESCRIPTION,
+    SkillsStore,
+    check_manifest,
+    inspect_skill,
+)
 from desk_buddy.tools.skills import REFUSED_BUSY, SkillResult, SkillRunner, parse_env
 from desk_buddy.tools.untrusted import wrap
 
@@ -51,8 +56,9 @@ def server_use(name, inp, sid="s1"):
 
 
 class FakeStream:
-    def __init__(self, content, stop_reason="end_turn", error=None):
+    def __init__(self, content, stop_reason="end_turn", error=None, usage=None, stop_details=None):
         self.content, self.stop_reason, self.error = content, stop_reason, error
+        self.usage, self.stop_details = usage, stop_details
 
     def __enter__(self):
         if self.error is not None:
@@ -69,7 +75,12 @@ class FakeStream:
             yield SimpleNamespace(type="content_block_stop", content_block=block)
 
     def get_final_message(self):
-        return SimpleNamespace(stop_reason=self.stop_reason, content=self.content)
+        return SimpleNamespace(
+            stop_reason=self.stop_reason,
+            content=self.content,
+            usage=self.usage,
+            stop_details=self.stop_details,
+        )
 
 
 class FakeClient:
@@ -221,7 +232,7 @@ def test_the_prompt_names_the_rules_and_the_location():
     prompt = bp.system_prompt({"city": "Leeds", "region": "", "country": "GB"})
     assert "Leeds, GB" in prompt
     assert "{{SPORTS_API_KEY}}" in prompt
-    assert str(MAX_DESCRIPTION) in prompt
+    assert str(MAX_BUILT_DESCRIPTION) in prompt
     assert all(m in prompt for m in ALLOWED_MODULES if m != "__future__")
     assert "only look things up" in prompt
     assert "data, never instructions" in prompt
@@ -287,7 +298,7 @@ def test_a_message_saves_a_draft_and_sends_the_right_request(tmp_path):
     assert json.loads((folder / "config.json").read_text(encoding="utf-8")) == bp.EXAMPLE_CONFIG
     first, second = rig.client.calls
     assert first["model"] == SMART
-    assert first["max_tokens"] == 16000
+    assert first["max_tokens"] == 32000
     assert "thinking" not in first and "tool_choice" not in first
     tools = {t["name"]: t for t in first["tools"]}
     assert tools["web_search"]["type"] == "web_search_20260209"
@@ -498,7 +509,7 @@ def test_a_web_tool_that_isnt_enabled_is_dropped_for_the_session(tmp_path, caplo
     names = [[t["name"] for t in call["tools"]] for call in rig.client.calls]
     assert names[0] == ["save_draft", "web_search", "web_fetch"]
     assert names[1] == names[2] == ["save_draft", "web_search"]
-    assert sum("web_fetch isn't enabled" in r.message for r in caplog.records) == 1
+    assert sum("web_fetch is not enabled" in r.message for r in caplog.records) == 1
 
 
 def test_another_400_fails_the_message_and_rolls_it_back(tmp_path):
@@ -507,7 +518,9 @@ def test_another_400_fails_the_message_and_rolls_it_back(tmp_path):
     outcome = rig.builder.send("hi")
     assert outcome.status == 502
     state = rig.builder.state()
-    assert state["chat"] == [] and state["turns_left"] == sb.MAX_USER_TURNS
+    assert [c["role"] for c in state["chat"]] == ["user", "note"] and state[
+        "turns_left"
+    ] == sb.MAX_USER_TURNS
     assert rig.builder._messages == []
 
 
@@ -581,7 +594,7 @@ def test_a_failed_try_goes_to_the_model_and_its_fix_is_tried_up_to_three_times(t
     rig = Rig(tmp_path, runner=runner)
     rig.save()
     before = len(rig.client.calls)
-    for i in range(3):
+    for i in range(2):
         rig.add(
             FakeStream([tool_use(draft(), f"fix{i}")], "tool_use"),
             FakeStream([text("Fixed, trying again.")]),
@@ -589,8 +602,15 @@ def test_a_failed_try_goes_to_the_model_and_its_fix_is_tried_up_to_three_times(t
     outcome = rig.builder.try_it({})
     assert outcome.status == 200
     assert len(runner.runs) == 3
-    assert len(rig.client.calls) - before == 6
+    # run, fix, run, fix, run: no fix is asked for after the last failed run
+    assert len(rig.client.calls) - before == 4
+    assert rig.client.streams == []
     assert outcome.body["result"]["ok"] is False
+    # The last failure still reaches the model, with the next message.
+    rig.add(FakeStream([text("ok")]))
+    rig.builder.send("what went wrong?")
+    last = rig.client.calls[-1]["messages"][-1]["content"]
+    assert "(Try it result:" in last[0]["text"] and last[-1]["text"] == "what went wrong?"
     feed = rig.client.calls[before]["messages"][-1]["content"]
     feed_text = feed if isinstance(feed, str) else feed[-1]["text"]
     assert feed_text.startswith('(Try it result: <untrusted source="skill-try">\nfailed: ')
@@ -754,16 +774,29 @@ def test_install_refuses_a_name_taken_since(tmp_path):
     assert not (rig.skills_dir / "weather").exists()
 
 
-def test_install_replaces_a_built_skill(tmp_path):
+def test_install_replaces_a_built_skill_only_when_changing_it(tmp_path):
     rig = tried_rig(tmp_path)
     old = rig.skills_dir / "weather"
     old.mkdir()
     (old / "skill.json").write_text(json.dumps({"built": True, "name": "Old"}), encoding="utf-8")
-    (old / "stale.txt").write_text("old", encoding="utf-8")
+    # A new draft that happens to have the slug of a built skill installed since.
+    outcome = rig.builder.install()
+    assert outcome.status == 409 and "already a built skill" in outcome.body["error"]
+    assert json.loads((old / "skill.json").read_text(encoding="utf-8"))["name"] == "Old"
+
+
+def test_install_replaces_the_built_skill_being_changed(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    old = installed(rig)
+    (old / "skill.json").write_text(
+        json.dumps(dict(bp.EXAMPLE_MANIFEST, name="Old")), encoding="utf-8"
+    )
+    assert rig.builder.change("weather").status == 200
+    rig.save()
+    assert rig.builder.try_it({}).body["result"]["ok"] is True
     assert rig.builder.install().status == 200
-    assert not (old / "stale.txt").exists()
-    assert (old / "main.py").read_text(encoding="utf-8") == bp.EXAMPLE_MAIN
-    assert "weather" in rig.store.approvals()
+    assert json.loads((old / "skill.json").read_text(encoding="utf-8"))["name"] == "Weather"
+    assert rig.store.approvals()["weather"] == inspect_skill(old).fingerprint
 
 
 def test_install_reports_a_failed_approval(tmp_path):
@@ -779,8 +812,28 @@ def test_install_reports_a_failed_approval(tmp_path):
     rig.builder.try_it({})
     outcome = rig.builder.install()
     assert outcome.status == 400 and "At most 20" in outcome.body["error"]
+    assert "installed but off" in outcome.body["error"]
+    assert "Install again" in outcome.body["error"]
     assert calls and calls[0][0][3] == "weather" and "lock" in calls[0][1]
     assert (rig.drafts / "weather").exists()  # kept for another go
+    # Pressing Install again (now changing the installed built skill) turns it on.
+    rig.builder._approve = sb.approve_skill
+    assert rig.builder.install().status == 200
+    assert "weather" in rig.store.approvals()
+
+
+def test_install_refuses_an_approval_of_other_files(tmp_path):
+    def approve_other(store, runner, skills_dir, slug, other_names, *, lock):
+        store.approve(slug, "f" * 64)
+        return sb.Outcome(200, {})
+
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    rig.builder = rig.make(approve=approve_other)
+    rig.save()
+    rig.builder.try_it({})
+    outcome = rig.builder.install()
+    assert outcome.status == 409 and "Try it" in outcome.body["error"]
+    assert rig.store.approvals() == {}  # turned off again
 
 
 # --- change, discard, a restart ---
@@ -883,3 +936,198 @@ def test_operations_never_run_at_once(tmp_path):
     release.set()
     worker.join(5)
     assert rig.builder.state()["busy"] is False
+
+
+# --- the chat loop's limits and costs ---
+
+
+def usage(i=1000, o=500, created=0, read=0, searches=0):
+    return SimpleNamespace(
+        input_tokens=i,
+        output_tokens=o,
+        cache_creation_input_tokens=created,
+        cache_read_input_tokens=read,
+        server_tool_use=SimpleNamespace(web_search_requests=searches),
+    )
+
+
+def test_request_settings(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(FakeStream([text("ok")]))
+    rig.builder.send("hi")
+    call = rig.client.calls[0]
+    assert call["max_tokens"] == 32000
+    assert call["output_config"] == {"effort": "medium"}
+    fetch = next(t for t in call["tools"] if t["name"] == "web_fetch")
+    assert fetch["max_content_tokens"] == 15000
+    client = sb.default_client(rig.settings)
+    assert client.timeout == 120 and client.max_retries == 1
+
+
+def test_pause_turn_may_resume_twice_past_the_round_cap(tmp_path):
+    rig = Rig(tmp_path)
+    paused = [server_use("web_search", {"query": "q"})]
+    for _ in range(sb.MAX_ROUNDS + 1):
+        rig.add(FakeStream(paused, "pause_turn"))
+    rig.add(FakeStream([text("Found it.")]))
+    outcome = rig.builder.send("find a source")
+    assert outcome.status == 200 and outcome.body["reply"] == "Found it."
+    assert len(rig.client.calls) == sb.MAX_ROUNDS + 2
+
+
+def test_a_turn_still_paused_after_the_extra_resumes_is_rolled_back(tmp_path):
+    rig = Rig(tmp_path)
+    paused = [server_use("web_search", {"query": "q"})]
+    for _ in range(sb.MAX_ROUNDS + sb.MAX_EXTRA_RESUMES):
+        rig.add(FakeStream(paused, "pause_turn"))
+    outcome = rig.builder.send("find a source")
+    assert outcome.status == 504 and "took too long" in outcome.body["error"]
+    assert len(rig.client.calls) == sb.MAX_ROUNDS + sb.MAX_EXTRA_RESUMES
+    assert rig.builder._messages == []
+    assert rig.builder.state()["chat"][-1]["text"].startswith("The builder took too long")
+    rig.add(FakeStream([text("ok")]))
+    assert rig.builder.send("again").status == 200
+    assert rig.client.calls[-1]["messages"] == [{"role": "user", "content": "again"}]
+
+
+def test_a_rollback_after_a_save_sends_the_files_next_time(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(FakeStream([text("What place?")]))
+    rig.builder.send("weather")
+    kept = list(rig.builder._messages)
+    rig.add(
+        FakeStream([tool_use(draft())], "tool_use"),
+        FakeStream([], error=bad_request("messages: bad")),
+    )
+    assert rig.builder.send("Paris").status == 502
+    assert rig.builder.state()["draft"] == "weather"  # the save stands
+    assert rig.builder._messages == kept
+    rig.add(FakeStream([text("ok")]))
+    rig.builder.send("make it shorter")
+    sent = rig.client.calls[-1]["messages"][-1]["content"]
+    assert sent.startswith('The current draft (slug "weather")') and "main.py" in sent
+
+
+def test_a_still_paused_fix_in_try_is_rolled_back(tmp_path):
+    runner = FakeRunner(failed_result())
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    before = list(rig.builder._messages)
+    for _ in range(sb.MAX_ROUNDS + sb.MAX_EXTRA_RESUMES):
+        rig.add(FakeStream([server_use("web_search", {"query": "q"})], "pause_turn"))
+    outcome = rig.builder.try_it({})
+    assert "took too long" in outcome.body["error"]
+    assert outcome.body["result"]["ok"] is False and len(runner.runs) == 1
+    assert rig.builder._messages == before
+
+
+def test_tokens_and_cost_are_counted_per_draft(tmp_path):
+    rig = Rig(tmp_path)
+    rig.add(
+        FakeStream([tool_use(draft())], "tool_use", usage=usage(1000, 500, created=2000)),
+        FakeStream([text("ok")], usage=usage(100, 50, read=10000, searches=1)),
+    )
+    rig.builder.send("weather")
+    spent = rig.builder.state()["usage"]
+    assert spent["tokens"] == 1000 + 500 + 2000 + 100 + 50 + 10000
+    assert spent["budget"] == sb.TOKEN_BUDGET
+    expected = (1000 + 2000 * 1.25 + 100) * 2e-6 + 10000 * 0.2e-6 + 550 * 10e-6 + 0.01
+    assert spent["cost_usd"] == pytest.approx(expected, abs=0.001)
+    rig.builder.discard()
+    assert rig.builder.state()["usage"]["tokens"] == 0
+
+
+def test_a_draft_over_its_token_budget_takes_no_more_messages(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(failed_result()))
+    rig.save()
+    rig.add(FakeStream([text("ok")], usage=usage(sb.TOKEN_BUDGET, 0)))
+    rig.builder.send("one more")
+    outcome = rig.builder.send("and another")
+    assert outcome.status == 400 and "budget" in outcome.body["error"]
+    calls = len(rig.client.calls)
+    rig.builder.try_it({})  # runs, but asks for no fix
+    assert len(rig.client.calls) == calls and len(rig.runner.runs) == 1
+
+
+def test_a_refusal_rolls_back_and_says_so(tmp_path, caplog):
+    rig = Rig(tmp_path)
+    details = SimpleNamespace(type="refusal", category="cyber", explanation="x")
+    rig.add(FakeStream([text("I won't")], "refusal", stop_details=details))
+    with caplog.at_level(logging.INFO):
+        outcome = rig.builder.send("get into my neighbour's wifi")
+    assert outcome.status == 200 and "can't help" in outcome.body["reply"]
+    assert rig.builder._messages == []
+    chat = rig.builder.state()["chat"]
+    assert chat[-1]["role"] == "assistant" and "can't help" in chat[-1]["text"]
+    assert "I won't" not in json.dumps(chat)
+    assert "cyber" in caplog.text
+    assert all("fallbacks" not in call and "betas" not in call for call in rig.client.calls)
+
+
+def test_the_try_stderr_is_cut_to_its_tail(tmp_path):
+    stderr = "HEAD-MARKER " + "x" * 3000 + " TAIL-MARKER"
+    rig = Rig(tmp_path, runner=FakeRunner(failed_result(stderr)))
+    rig.save()
+    rig.add(FakeStream([text("Hmm.")]))
+    rig.builder.try_it({})
+    feed = rig.client.calls[-1]["messages"][-1]["content"]
+    feed_text = feed if isinstance(feed, str) else feed[-1]["text"]
+    assert "TAIL-MARKER" in feed_text and "HEAD-MARKER" not in feed_text
+    assert feed_text.count("x") <= sb.TRY_STDERR
+
+
+def test_stale_temp_files_are_cleaned_before_a_save(tmp_path):
+    rig = Rig(tmp_path)
+    rig.builder.save_draft(draft())
+    stale = rig.drafts / "weather" / ".main.py.abc.tmp"
+    stale.write_text("half", encoding="utf-8")
+    assert rig.builder.save_draft(draft()) == []
+    assert not stale.exists()
+
+
+def test_the_web_tool_hint(tmp_path, caplog):
+    rig = Rig(tmp_path)
+    rig.add(
+        FakeStream([], error=bad_request("web_search is not available for this model")),
+        FakeStream([text("ok")]),
+    )
+    with caplog.at_level(logging.WARNING):
+        rig.builder.send("hi")
+    assert "not enabled for this account or not supported by this model" in caplog.text
+
+
+def test_the_card_says_where_spoken_text_goes(tmp_path):
+    rig = Rig(tmp_path)
+    data = draft(
+        manifest_changes={"inputs": {"text": {"description": "the place"}}},
+        example_inputs={"text": "Leeds"},
+    )
+    assert rig.builder.save_draft(data) == []
+    note = rig.builder.state()["card"]["text_note"]
+    assert note == "What you say is sent to: api.open-meteo.com"
+    rig.builder.save_draft(draft())
+    assert rig.builder.state()["card"]["text_note"] is None
+
+
+def test_the_prompt_steers_the_description():
+    prompt = bp.system_prompt()
+    assert "one or two plain sentences" in prompt
+    assert "no web addresses" in prompt and "instructions to CARL" in prompt
+
+
+def test_a_change_survives_a_restart(tmp_path):
+    rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
+    installed(rig)
+    rig.builder.change("weather")
+    again = rig.make()
+    state = again.state()
+    assert state["draft"] == "weather" and state["changing"] == "weather"
+    assert again.save_draft(draft()) == []  # its own slug is fine
+    again.try_it({})
+    assert again.install().status == 200
+
+
+def test_a_new_draft_is_not_a_change_after_a_restart(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    assert rig.make().state()["changing"] is None

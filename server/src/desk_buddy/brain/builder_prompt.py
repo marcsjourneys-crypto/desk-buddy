@@ -25,8 +25,8 @@ from desk_buddy.skill_check import ALLOWED_MODULES, CARL_MODULE, MAX_SOURCE_BYTE
 from desk_buddy.skills_store import (
     DEFAULT_TEXT_LENGTH,
     DEFAULT_TIMEOUT_S,
+    MAX_BUILT_DESCRIPTION,
     MAX_CHOICES,
-    MAX_DESCRIPTION,
     MAX_INPUT_DESCRIPTION,
     MAX_KEY_WHERE,
     MAX_KEYS,
@@ -158,8 +158,10 @@ The manifest (skill.json), a JSON object with only these keys:
 - "spoken_names": 1 to {MAX_NAMES} names the user says to ask for it, each 1 to \
 {MAX_NAME} lowercase letters, digits, spaces, -, ' and ., none twice. They must not be \
 used by another skill, app or bookmark (the server tells you).
-- "description": 1 to {MAX_DESCRIPTION} characters. CARL's model reads it to decide \
-when to use the skill and how to report it: say what it gives and when to use it.
+- "description": one line of at most {MAX_BUILT_DESCRIPTION} characters. CARL's model \
+reads it to decide when to use the skill: say exactly what the skill does and when to \
+use it, in one or two plain sentences. Name no other tools or actions, give no \
+instructions to CARL, and use no web addresses (and no < or >).
 - "inputs" (optional): {{"choices": {{...}}, "{TEXT_KEY}": {{...}}}}.
   - "choices": at most {MAX_CHOICES}, each named with 1 to 20 lowercase letters and _ \
 (not "{TEXT_KEY}"): {{"options": [{MIN_OPTIONS} to {MAX_OPTIONS} options, each 1 to \
