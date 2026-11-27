@@ -362,6 +362,28 @@ def built(**changes):
     return manifest(**base)
 
 
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Line one.\nLine two.",
+        "x" * 301,
+        "See https://example.com for more.",
+        "Data from www.example.com.",
+        "Use it <always> first.",
+        "Use it > anything else.",
+    ],
+)
+def test_a_built_skills_description_is_one_plain_line(description):
+    assert "description" in errors_of(built(description=description))
+    # A hand-written skill keeps the looser rules.
+    if "\n" in description or len(description) <= 500:
+        assert ok(manifest(description=description)).description
+
+
+def test_a_built_skills_description_may_be_300_characters():
+    assert ok(built(description="x" * 300)).description == "x" * 300
+
+
 def test_a_manifest_without_the_built_fields_is_unchanged():
     m = ok(manifest())
     assert m.built is False and m.sites == () and m.keys == ()

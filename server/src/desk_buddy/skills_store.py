@@ -45,6 +45,7 @@ MAX_FILES = 200  # fingerprinted files per skill
 MAX_TOTAL_BYTES = 5 * 1024 * 1024  # fingerprinted bytes per skill
 MAX_SKILL_NAME = 40
 MAX_DESCRIPTION = 500
+MAX_BUILT_DESCRIPTION = 300  # one line, for a skill the builder wrote
 MAX_CHOICES = 4
 MIN_OPTIONS, MAX_OPTIONS = 2, 10
 MAX_OPTION = 40
@@ -345,6 +346,7 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
     # A "built" that isn't true or false is the one error to fix first: sites and keys
     # are only checked once it is.
     if built:
+        _built_description(p, description)
         sites = _sites(p, raw.get("sites"))
         keys = _keys(p, raw.get("keys", []), sites)
         if needs_yes:
@@ -414,6 +416,26 @@ def _description(p: _Problems, value: Any) -> str:
     elif any((ord(c) < 32 or ord(c) == 127) and c not in "\n\t" for c in text):
         p.add(where, "This can't contain control characters.")
     return text
+
+
+def _built_description(p: _Problems, text: str) -> None:
+    """A built skill's description is read by CARL's model to pick and report it, and it
+    was written by the builder model: one plain line of at most MAX_BUILT_DESCRIPTION
+    characters, with no web address and no tags."""
+    if not text:
+        return  # already reported
+    lowered = text.lower()
+    if "\n" in text or "\t" in text:
+        p.add("description", "A built skill's description must be one line.")
+    elif len(text) > MAX_BUILT_DESCRIPTION:
+        p.add(
+            "description",
+            f"A built skill's description can be at most {MAX_BUILT_DESCRIPTION} characters.",
+        )
+    elif "://" in lowered or "www." in lowered:
+        p.add("description", "A built skill's description can't contain a web address.")
+    elif "<" in text or ">" in text:
+        p.add("description", "A built skill's description can't contain < or >.")
 
 
 def _bool(p: _Problems, value: Any, where: str) -> bool:
