@@ -48,7 +48,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from desk_buddy.skills_store import ENTRY, SECRETS_FILE, Manifest, Skill, check_slug
+from desk_buddy.skills_store import (
+    ENTRY,
+    SECRETS_FILE,
+    Manifest,
+    Skill,
+    check_slug,
+    snapshot,
+)
 from desk_buddy.tools.untrusted import wrap
 from desk_buddy.tools.urls import GAP, Page, check_url, is_public_host, plain_line, site_name
 
@@ -617,10 +624,17 @@ class SkillRunner:
         problems = check_files(skill.folder)
         source = None
         if not problems:
+            # Read the files once, and run exactly those bytes, only if they are the ones
+            # the skill was checked (and approved, or tried) with: a file changed after
+            # that check can't slip into the run.
             try:
-                source = broker.load_source(skill.folder, slug)
+                fingerprint, files = snapshot(skill.folder)
+                if skill.fingerprint is None or fingerprint != skill.fingerprint:
+                    problems = ["its files changed since it was checked"]
+                else:
+                    source = broker.source_from_files(slug, files)
             except (OSError, ValueError) as exc:
-                problems = [str(exc) if isinstance(exc, ValueError) else "main.py can't be read"]
+                problems = [str(exc) if isinstance(exc, ValueError) else "it can't be read"]
         if source is not None and not problems:
             problems = check_code(source.code)
         if problems or source is None:

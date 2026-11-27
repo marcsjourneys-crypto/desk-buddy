@@ -656,10 +656,22 @@ def fingerprint(folder: Path, manifest_bytes: bytes | None = None) -> str:
     skill.json is hashed from those exact bytes (the ones that were parsed) instead of
     being read again. Raises ValueError for a link or past the limits (MAX_FILES,
     MAX_TOTAL_BYTES), OSError if a file can't be read."""
+    return _read_and_hash(folder, manifest_bytes)[0]
+
+
+def snapshot(folder: Path) -> tuple[str, dict[str, bytes]]:
+    """The covered files read once, and their fingerprint: (fingerprint, {relative path:
+    bytes}). Run a skill from these bytes, so what runs is exactly what was hashed (a file
+    changed between the check and the run can't slip in). Raises like fingerprint."""
+    return _read_and_hash(folder, None)
+
+
+def _read_and_hash(folder: Path, manifest_bytes: bytes | None) -> tuple[str, dict[str, bytes]]:
     if is_link(folder):
         raise ValueError(LINKS_REFUSED)
     digest = hashlib.sha256()
     total = 0
+    contents: dict[str, bytes] = {}
     for rel, path, _size in covered_files(folder):
         if rel.lower() == MANIFEST and manifest_bytes is not None:
             content = manifest_bytes
@@ -676,7 +688,8 @@ def fingerprint(folder: Path, manifest_bytes: bytes | None = None) -> str:
         digest.update(b"%d:%d:" % (len(name), len(content)))
         digest.update(name)
         digest.update(content)
-    return digest.hexdigest()
+        contents[rel] = content
+    return digest.hexdigest(), contents
 
 
 # --- scanning one skill ---

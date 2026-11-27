@@ -252,14 +252,25 @@ def load_source(folder: Path, slug: str | None = None) -> SkillSource:
     """main.py (UTF-8) and config.json (optional: a JSON object of at most
     MAX_CONFIG_BYTES) from a skill folder. Raises ValueError (or OSError)."""
     folder = Path(folder)
+    files = {ENTRY: (folder / ENTRY).read_bytes()}
+    if (folder / CONFIG_FILE).is_file():
+        files[CONFIG_FILE] = (folder / CONFIG_FILE).read_bytes()
+    return source_from_files(slug or folder.name, files)
+
+
+def source_from_files(slug: str, files: Mapping[str, bytes]) -> SkillSource:
+    """A SkillSource from files already read ({relative path: bytes}, e.g. the bytes a
+    fingerprint was taken over): main.py (UTF-8, required) and config.json (optional).
+    Raises ValueError."""
+    if ENTRY not in files:
+        raise ValueError("main.py is missing")
     try:
-        code = (folder / ENTRY).read_bytes().decode("utf-8")
+        code = files[ENTRY].decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("main.py isn't UTF-8") from None
     config: Any = {}
-    path = folder / CONFIG_FILE
-    if path.is_file():
-        data = path.read_bytes()
+    data = files.get(CONFIG_FILE)
+    if data is not None:
         if len(data) > MAX_CONFIG_BYTES:
             raise ValueError("config.json is too big")
         try:
@@ -268,7 +279,7 @@ def load_source(folder: Path, slug: str | None = None) -> SkillSource:
             raise ValueError("config.json isn't valid JSON") from None
         if not isinstance(config, dict):
             raise ValueError("config.json isn't a JSON object")
-    return SkillSource(slug or folder.name, code, config)
+    return SkillSource(slug, code, config)
 
 
 def now_info(clock: Callable[[], datetime] | None = None) -> dict[str, Any]:

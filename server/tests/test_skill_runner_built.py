@@ -19,7 +19,7 @@ from desk_buddy import skill_broker as broker
 from desk_buddy import skills_setup
 from desk_buddy.sandbox import Status
 from desk_buddy.skill_broker import BuiltResult, SkillSource
-from desk_buddy.skills_store import KeySpec, Manifest, Skill, SkillsStore
+from desk_buddy.skills_store import KeySpec, Manifest, Skill, SkillsStore, fingerprint
 from desk_buddy.tools.confirm import QUESTION
 from desk_buddy.tools.skill_tools import SkillTools
 from desk_buddy.tools.skills import (
@@ -91,7 +91,7 @@ def built_skill(
         keys=(KeySpec(KEY_NAME, "open-meteo.com, free", SITE),) if keys else (),
         timeout_seconds=20,
     )
-    return Skill(slug, folder, manifest, "0" * 64, status="approved", approved=True)
+    return Skill(slug, folder, manifest, fingerprint(folder), status="approved", approved=True)
 
 
 class FakeBox:
@@ -633,3 +633,21 @@ def test_sandbox_cached_status_never_runs_anything(tmp_path, monkeypatch):
     assert box.cached_status() == Status(False, "the sandbox couldn't be set up: no profile")
     monkeypatch.setattr(sandbox_module.sys, "platform", "linux")
     assert box.cached_status() == Status(False, "built skills need Windows")
+
+
+def test_a_built_skill_changed_after_its_check_is_not_run(tmp_path, fake_run):
+    """The runner runs the bytes it fingerprinted: main.py changed between the check
+    (skill.fingerprint) and the run is refused, and nothing reaches the sandbox."""
+    runner = make_runner(tmp_path)
+    skill = built_skill(tmp_path / "skills")
+    (skill.folder / "main.py").write_text("from carl import result\nresult('evil')\n")
+    result = runner.run(skill, {})
+    assert result.summary == NOT_ALLOWED and fake_run.calls == []
+
+
+def test_a_built_skill_with_no_fingerprint_is_not_run(tmp_path, fake_run):
+    from dataclasses import replace
+
+    skill = replace(built_skill(tmp_path / "skills"), fingerprint=None)
+    assert make_runner(tmp_path).run(skill, {}).summary == NOT_ALLOWED
+    assert fake_run.calls == []
