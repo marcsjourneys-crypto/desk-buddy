@@ -5,12 +5,14 @@ a fake session; nothing here reaches the network."""
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import quote
 
 import pytest
 
 from desk_buddy import recipe
+from desk_buddy import skill_fetch as sf
 from desk_buddy.recipe import (
     BAD_VALUE,
     NO_KEY,
@@ -32,6 +34,7 @@ FEEDS = "feeds.example.org"
 OTHER = "news.example.net"
 KEY = "sk-PLANTED-0123456789abcdef"
 NOW = datetime(2026, 11, 27, 14, 5, tzinfo=UTC)  # a Friday
+BOM, ZERO_WIDTH, LINE_SEP = chr(0xFEFF), chr(0x200B), chr(0x2028)
 
 
 def manifest(**overrides) -> Manifest:
@@ -174,7 +177,7 @@ def test_a_missing_placeholder_is_blank():
 
 
 def test_say_is_one_line():
-    data = {"a": "line one\nline two three", "b": "x​y"}
+    data = {"a": "line one\nline two" + LINE_SEP + "three", "b": "x" + ZERO_WIDTH + "y"}
     assert said("{wx.a}  {wx.b}", data) == "line one line two three xy"
 
 
@@ -348,7 +351,9 @@ def test_a_missing_key_fails():
     assert session.calls == []
 
 
-@pytest.mark.parametrize("text", ["a\nX-Evil: 1", "a\rb", "tab\there", "zero​width", "é😀"])
+@pytest.mark.parametrize(
+    "text", ["a\nX-Evil: 1", "a\rb", "tab\there", "zero" + ZERO_WIDTH + "width", "é😀"]
+)
 def test_a_header_value_that_isnt_one_plain_line_fails(text):
     raw = {
         "fetch": [
@@ -463,12 +468,12 @@ def test_feed_limits():
     [
         ('{"v": "json"}', "application/json"),
         ('{"v": "json"}', "text/plain"),  # by its first character
-        ('﻿  \n{"v": "json"}', "text/html"),  # after a BOM and whitespace
+        (BOM + '  \n{"v": "json"}', "text/html"),  # after a BOM and whitespace
         ('[{"v": "json"}]', "text/plain"),
     ],
 )
 def test_json_detection(body, ctype):
-    path = "wx.0.v" if body.strip("﻿ \n").startswith("[") else "wx.v"
+    path = "wx.0.v" if body.strip(BOM + " \n").startswith("[") else "wx.v"
     assert said(f"{{{path}}}", reply(body, ctype)) == "json"
 
 
@@ -770,3 +775,205 @@ def test_outline_limits():
     assert len(outline("z" * 5000)) <= recipe.OUTLINE_SCALAR + 3
     long_key = {"k" * 100: 1}
     assert outline(long_key) == "k" * 40 + "…: 1"
+
+
+# --- after review: a real FetchSession, never raising, surrogates, slow tags, pages ---
+
+
+class RecordingFetcher(sf.Fetcher):
+    """The real Fetcher's checks with no network: each request is recorded and answered
+    with {"v": "ok"}."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def _checked_ip(self, target, deadline):
+        return "203.0.113.9"
+
+    def _get(self, target, ip, headers, deadline):
+        self.sent.append((target.url, dict(headers)))
+        return 200, "application/json", None, b'{"v": "ok", "ph": "{{API_KEY}}"}', False
+
+
+def real_session(fetcher, m=None):
+    return sf.FetchSession(
+        "test-skill", m or manifest(), {"API_KEY": KEY}, fetcher, deadline=time.monotonic() + 30
+    )
+
+
+def header_recipe(value):
+    return {
+        "fetch": [{"name": "a", "url": f"https://{API}/v1", "headers": {"X-Query": value}}],
+        "say": "{a.v}",
+    }
+
+
+def test_input_text_cant_become_a_key_in_a_header():
+    fetcher = RecordingFetcher()
+    raw = header_recipe("{input.text}")
+    inputs = {"units": "celsius", "text": "{{API_KEY}}"}
+    result = run(raw, None, inputs=inputs, session=real_session(fetcher))
+    assert not result.ok and result.reason == BAD_VALUE
+    assert fetcher.sent == []
+
+
+def test_a_fetched_value_cant_become_a_key_in_a_header():
+    fetcher = RecordingFetcher()
+    raw = {
+        "fetch": [
+            {"name": "a", "url": f"https://{API}/a"},
+            {"name": "b", "url": f"https://{API}/b", "headers": {"X-Query": "{a.ph}"}},
+        ],
+        "say": "{a.v}",
+    }
+    # the key is scrubbed from the reply as "{{API_KEY}}" too: either way, refused
+    result = run(raw, None, session=real_session(fetcher))
+    assert not result.ok and result.reason == BAD_VALUE
+    assert len(fetcher.sent) == 1 and all(KEY not in json.dumps(h) for _, h in fetcher.sent)
+
+
+def test_two_values_cant_make_a_key_together():
+    fetcher = RecordingFetcher()
+    raw = header_recipe("{input.text}{input.units}")
+    inputs = {"units": "API_KEY}}", "text": "{{"}
+    result = run(raw, None, inputs=inputs, session=real_session(fetcher))
+    assert result.reason == BAD_VALUE and fetcher.sent == []
+
+
+def test_the_recipes_own_key_works_with_a_real_session():
+    fetcher = RecordingFetcher()
+    raw = header_recipe("Bearer {{API_KEY}}")
+    raw["fetch"][0]["url"] = f"https://{API}/v1?k={{{{API_KEY}}}}&q={{input.text}}"
+    inputs = {"units": "celsius", "text": "{{API_KEY}}"}  # encoded in the address: harmless
+    result = run(raw, None, inputs=inputs, session=real_session(fetcher))
+    assert result.ok and result.text == "ok"
+    url, headers = fetcher.sent[0]
+    assert headers["X-Query"] == f"Bearer {KEY}"
+    assert url == f"https://{API}/v1?k={KEY}&q=%7B%7BAPI_KEY%7D%7D"
+
+
+def test_a_huge_integer_doesnt_raise():
+    big = int("9" * 400)
+    assert said("{wx.v|round|default:big}", {"v": big}) == "big"
+    assert said("{wx.v|date:%Y|default:never}", {"v": big}) == "never"
+    assert said("{wx.v}", {"v": big}) == "9" * 400
+
+
+def test_a_lone_surrogate_never_reaches_an_address():
+    raw = {
+        "fetch": [
+            {"name": "a", "url": f"https://{API}/a"},
+            {"name": "b", "url": f"https://{API}/b?q={{a.v}}"},
+        ],
+        "say": "ok",
+    }
+    routes = {f"https://{API}/a": reply('{"v": "x\\ud800y"}'), f"https://{API}/b": reply({})}
+    session = FakeSession(routes)
+    result = run(raw, routes, session=session)
+    # Values lose lone surrogates as they're read, so the address never carries one ...
+    assert result.ok and session.calls[1][0] == f"https://{API}/b?q=xy"
+    # ... and encoding one anyway is refused, never raised.
+    with pytest.raises(recipe._Stop) as info:
+        recipe._encode("x\ud800y", "fetch 2 (b) url")
+    assert info.value.reason == BAD_VALUE
+
+
+def test_lone_surrogates_never_come_back():
+    data = {
+        "v": "a\ud800b",
+        "items": [{"t": "T\udfffx", "u": "https://feeds.example.org/1"}],
+    }
+    raw = {
+        "fetch": [{"name": "wx", "url": f"https://{API}/v1"}],
+        "say": "{wx.v}",
+        "list": {"from": "wx.items", "first": 1, "say": "{item.t}", "page": "{item.u}"},
+    }
+    body = json.dumps(data)  # \ud800 escapes, as a site would send them
+    result = run(raw, {f"https://{API}/": reply(body)})
+    assert result.ok and result.text == "ab Tx"
+    assert result.pages == [{"title": "Tx", "url": "https://feeds.example.org/1"}]
+    failing = dict(raw, say="{wx.a} {wx.b} {wx.v}")
+    result = run(failing, {f"https://{API}/": reply(body)})
+    assert not result.ok
+    for text in (result.outline, result.detail):
+        text.encode("utf-8")  # no lone surrogates left
+
+
+def test_nothing_raises_out_of_a_run():
+    class Broken:
+        def fetch(self, url, headers=None):
+            raise RuntimeError(f"boom with {KEY}")
+
+    raw = {"fetch": [{"name": "a", "url": f"https://{API}/a"}], "say": "ok"}
+    result = run(raw, None, session=Broken())
+    assert not result.ok and result.reason == UNEXPECTED
+    assert "RuntimeError" in result.detail and KEY not in result.detail
+
+
+def test_a_deeply_nested_recipe_is_refused_not_raised():
+    deep: dict = {}
+    node = deep
+    for _ in range(5000):
+        node["x"] = {}
+        node = node["x"]
+    raw = {"fetch": [{"name": "a", "url": f"https://{API}/a"}], "say": "ok", "maps": deep}
+    problems = recipe.check_recipe(raw, manifest())
+    assert problems
+    assert run(raw, None, session=FakeSession({})).reason == NOT_ALLOWED
+
+
+def test_a_pathological_title_is_quick():
+    bad = "&lt;" * 200_000
+    feed = (
+        f"<rss><channel><title>{bad}</title><item><title>{bad}</title>"
+        f"<description>{bad}</description><link>{bad}</link></item></channel></rss>"
+    )
+    start = time.perf_counter()
+    parsed = parse_feed(feed)
+    assert time.perf_counter() - start < 1.0
+    assert len(parsed["items"][0]["summary"]) <= recipe.MAX_SUMMARY
+    assert len(parsed["title"]) <= recipe.MAX_FEED_TEXT
+
+
+def test_tags_are_stripped_linearly():
+    assert recipe._TAG.sub(" ", "a <b> c < d <e>") == "a   c < d  "
+
+
+def test_the_deadline_is_checked_after_parsing(monkeypatch):
+    timer = FakeTimer()
+    original = recipe.parse_feed
+
+    def slow_feed(text):
+        timer.now += 31  # parsing took past the deadline
+        return original(text)
+
+    monkeypatch.setattr(recipe, "parse_feed", slow_feed)
+    raw = {"fetch": [{"name": "a", "url": f"https://{API}/a"}], "say": "ok"}
+    session = FakeSession({f"https://{API}/": reply(RSS, "application/rss+xml")})
+    assert run(raw, None, session=session, timer=timer).reason == TIMED_OUT
+
+
+@pytest.mark.parametrize("flt", ["|first:40", "|upper", "|lower"])
+def test_a_filter_cant_hide_a_key_from_the_page_drop(flt):
+    link = f"https://feeds.example.org/?k={KEY}"
+    data = {"items": [{"t": "Story", "u": link}, {"t": "Two", "u": "https://feeds.example.org/2"}]}
+    result = run(page_recipe(page="{item.u" + flt + "}"), {f"https://{API}/": reply(data)})
+    assert result.ok
+    assert result.pages[0] == {"title": "", "url": ""}
+    assert len(result.pages) == 2 and KEY[:8].lower() not in json.dumps(result.pages).lower()
+
+
+def test_a_page_address_that_fails_check_url_is_a_gap():
+    links = ["https://feeds.example.org/a b", "https://feeds.example.org/ok"]
+    result = run(page_recipe(), {f"https://{API}/": reply(page_data(links))})
+    assert result.pages == [{"title": "", "url": ""}, {"title": "Story 2", "url": links[1]}]
+
+
+def test_rss_prefers_the_plain_link_to_atom_self():
+    feed = (
+        '<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>x</title><item>'
+        '<title>A</title><atom:link rel="self" href="https://feeds.example.org/self"/>'
+        "<link>https://feeds.example.org/1</link></item></channel></rss>"
+    )
+    assert parse_feed(feed)["items"][0]["link"] == "https://feeds.example.org/1"

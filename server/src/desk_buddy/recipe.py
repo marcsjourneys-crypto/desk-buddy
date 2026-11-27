@@ -36,6 +36,7 @@ from desk_buddy.skill_fetch import (
     MAX_FETCH_URL,
     MAX_HEADER_VALUE,
     MAX_HEADERS,
+    PLACEHOLDER,
     Fetched,
     FetchFailed,
     FetchRefused,
@@ -219,7 +220,7 @@ class _Checker:
         self._unknown("recipe", raw, TOP_KEYS)
         try:
             size = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             self.add("recipe", "it must be plain JSON")
         else:
             if size > MAX_RECIPE_BYTES:
@@ -742,29 +743,46 @@ def run_recipe(
     .env). `session.fetch` does every request (and checks it all again); `clock` gives
     local now (its time zone is the one dates are shown in) and `timer` the monotonic
     time for the deadline (tests pass fakes). The recipe is checked again first: a
-    problem gives `failed: not allowed`. Never raises for anything a site sends."""
-    scrub = getattr(session, "scrub", None)
-    if not callable(scrub):
-        scrub = _same
-    problems = check_recipe(recipe, manifest)
-    if problems:
-        return RecipeResult(False, reason=NOT_ALLOWED, detail=scrub(problems[0]))
-    run = _Run(recipe, manifest, inputs, keys, session, clock=clock, timer=timer, scrub=scrub)
+    problem gives `failed: not allowed`. Never raises: anything unforeseen gives
+    `failed (unexpected reply)` with only the exception's type in `detail`. Every text
+    that goes back is scrubbed of keys and has no lone surrogates."""
+    session_scrub = getattr(session, "scrub", None)
+    key_scrub = session_scrub if callable(session_scrub) else _same
+
+    def scrub(text: str) -> str:
+        return _drop_surrogates(key_scrub(text))
+
     try:
-        text, pages = run.run()
-    except _Stop as stop:
+        problems = check_recipe(recipe, manifest)
+        if problems:
+            return RecipeResult(False, reason=NOT_ALLOWED, detail=scrub(problems[0]))
+        run = _Run(recipe, manifest, inputs, keys, session, clock=clock, timer=timer, scrub=scrub)
+        try:
+            text, pages = run.run()
+        except _Stop as stop:
+            return RecipeResult(
+                False, reason=stop.reason, detail=scrub(stop.detail), outline=scrub(stop.outline)
+            )
+        if pages is not None:
+            pages = [_page_out(page, scrub) for page in pages]
+            while pages and not pages[-1]["url"]:
+                pages.pop()
+        return RecipeResult(True, text=scrub(text), pages=pages)
+    except Exception as exc:  # a backstop: never raise into the runner
         return RecipeResult(
-            False, reason=stop.reason, detail=scrub(stop.detail), outline=scrub(stop.outline)
+            False, reason=UNEXPECTED, detail=f"the run stopped on a {type(exc).__name__}"
         )
-    if pages is not None:
-        pages = [_page_out(page, scrub) for page in pages]
-        while pages and not pages[-1]["url"]:
-            pages.pop()
-    return RecipeResult(True, text=scrub(text), pages=pages)
 
 
 def _same(text: str) -> str:
     return text
+
+
+def _drop_surrogates(text: str) -> str:
+    """Text without lone surrogates (JSON can carry them; they can't be encoded)."""
+    if not any("\ud800" <= c <= "\udfff" for c in text):
+        return text
+    return "".join(c for c in text if not "\ud800" <= c <= "\udfff")
 
 
 def _gap() -> dict[str, str]:
@@ -858,6 +876,7 @@ class _Run:
         if not 200 <= got.status < 300:
             raise _Stop(couldnt_reach(host), f"{where}: {host} -> {got.status}")
         self.ctx[name] = self._parse(where, host, got)
+        self._check_time(where)  # parsing a big reply takes time too
         self.replies.add(name)
 
     def _check_time(self, where: str) -> None:
@@ -909,14 +928,17 @@ class _Run:
 
     def _page(self, parts: list[Part], item: Any, title: str) -> dict[str, str]:
         """One item's page: its filled `page` (no encoding) titled by its `say`; a gap
-        if a path is missing or the address isn't on one of the card's sites. The values
-        go in unscrubbed, so an address with a key's value in it can be told and dropped
-        (run_recipe does that)."""
+        if a path is missing, a value it reads holds a key's value (checked before any
+        filter, which could cut or change the key past recognising), or the address
+        fails check_url or isn't on one of the card's sites."""
         out: list[str] = []
         for part in parts:
             if isinstance(part, Literal):
                 out.append(part.text)
             elif isinstance(part, Placeholder):
+                raw = _leaf(self._walk(part.path, item))
+                if isinstance(raw, str) and self.scrub(raw) != _drop_surrogates(raw):
+                    return _gap()
                 value = self._value(part, item, scrub=False)
                 if value is MISSING:
                     return _gap()
@@ -924,6 +946,10 @@ class _Run:
             else:
                 return _gap()  # not reached: the check refuses keys here
         url = "".join(out).strip()
+        try:
+            check_url(url)
+        except ValueError:
+            return _gap()
         if _host_of(url) not in self.sites:
             return _gap()
         return {"title": title, "url": url}
@@ -966,7 +992,7 @@ class _Run:
             if isinstance(part, Literal):
                 out.append(part.text)
             elif isinstance(part, Key):
-                out.append(quote(self._key(where, part.name), safe=""))
+                out.append(_encode(self._key(where, part.name), f"{where} url"))
             else:
                 value = self._value(part, _NO_ITEM)
                 if value is MISSING:
@@ -975,17 +1001,20 @@ class _Run:
                         f"{where} url: {{{part.dotted}}} is missing",
                         self._outline_for([part.dotted]),
                     )
-                encoded = quote(value, safe="")
+                encoded = _encode(value, f"{where} url: {{{part.dotted}}}")
                 if encoded in (".", ".."):
                     raise _Stop(
                         BAD_VALUE, f"{where} url: {{{part.dotted}}} was . or .., not allowed"
                     )
                 out.append(encoded)
-        return "".join(out)
+        filled = "".join(out)
+        _no_new_key(filled, f"{where} url")
+        return filled
 
     def _fill_header(self, where: str, header: str, parts: list[Part]) -> str:
         """A header value: placeholders and keys as they are (a missing path blank or
-        its default); it must stay one line of plain text."""
+        its default); it must stay one line of plain text, and no value may make a
+        {{NAME}} (the fetch session would fill it in with the real key)."""
         out: list[str] = []
         for part in parts:
             if isinstance(part, Literal):
@@ -1000,6 +1029,7 @@ class _Run:
             raise _Stop(
                 BAD_VALUE, f"{where} header {header}: the value isn't one line of plain text"
             )
+        _no_new_key(filled, f"{where} header {header}")
         return filled
 
     def _key(self, where: str, name: str) -> str:
@@ -1143,16 +1173,15 @@ def _number(value: Any) -> Decimal | None:
     """A number, or text that is one (like "21.46"); None otherwise."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, Decimal):
+    if isinstance(value, Decimal):
         return value
-    elif isinstance(value, str) and len(value) <= 100 and _NUMBER_TEXT.fullmatch(value):
-        try:
-            number = float(value)
-        except ValueError:
-            return None
-    else:
+    if not isinstance(value, (int, float)) and not (
+        isinstance(value, str) and len(value) <= 100 and _NUMBER_TEXT.fullmatch(value)
+    ):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):  # OverflowError: an int too big for a float
         return None
     if not math.isfinite(number):
         return None
@@ -1234,6 +1263,22 @@ def _format_date(moment: datetime, fmt: str) -> str:
     return "".join(out)
 
 
+def _encode(value: str, where: str) -> str:
+    """Percent-encoded with nothing safe; a value that can't be encoded (a lone
+    surrogate) is refused."""
+    try:
+        return quote(value, safe="")
+    except UnicodeEncodeError:
+        raise _Stop(BAD_VALUE, f"{where}: the value can't be put in an address") from None
+
+
+def _no_new_key(filled: str, where: str) -> None:
+    """The recipe's own keys are filled in already, so a {{NAME}} left in a filled
+    address or header came from a value: refused, or the fetch session would fill it."""
+    if PLACEHOLDER.search(filled):
+        raise _Stop(BAD_VALUE, f"{where}: a value made a {{{{NAME}}}}, which isn't allowed")
+
+
 def _plain_header(value: str) -> bool:
     if len(value) > MAX_HEADER_VALUE:
         return False
@@ -1256,10 +1301,12 @@ def _host_of(url: str) -> str:
 
 # --- feeds ---
 
-_BLANK = " \t\r\n﻿"  # stripped before a reply's first character (a BOM too)
+_BLANK = " \t\r\n" + chr(0xFEFF)  # stripped before a reply's first character (a BOM too)
 _FORBIDDEN_XML = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 _XML_DECLARATION = re.compile(r"\A<\?xml[^>]*\?>")
-_TAG = re.compile(r"<[^>]*>")
+_TAG = re.compile(r"<[^<>]*>")  # no < inside, so it's linear on a run of <<<<
+MAX_FEED_TEXT = 2000  # characters of a title, link or date's text read (then plain)
+MAX_SUMMARY_TEXT = 2 * MAX_SUMMARY  # characters of a summary's raw text read
 
 
 def parse_feed(text: str) -> dict[str, Any]:
@@ -1296,17 +1343,43 @@ def _child(element: ET.Element | None, *names: str) -> ET.Element | None:
     return None
 
 
-def _raw_text(element: ET.Element | None) -> str:
-    return "".join(element.itertext()) if element is not None else ""
+def _raw_text(element: ET.Element | None, limit: int = MAX_FEED_TEXT) -> str:
+    """An element's text, the first `limit` characters of it."""
+    if element is None:
+        return ""
+    out: list[str] = []
+    size = 0
+    for piece in element.itertext():
+        out.append(piece[: limit - size])
+        size += len(out[-1])
+        if size >= limit:
+            break
+    return "".join(out)
 
 
-def _plain(element: ET.Element | None) -> str:
-    """An element's text as one plain line: markup (escaped HTML too) stripped."""
-    return plain_line(html.unescape(_TAG.sub(" ", _raw_text(element))))
+def _plain(element: ET.Element | None, limit: int = MAX_FEED_TEXT) -> str:
+    """An element's text (cut first, so stripping stays quick) as one plain line:
+    markup (escaped HTML too) stripped."""
+    return plain_line(html.unescape(_TAG.sub(" ", _raw_text(element, limit))))
 
 
 def _summary(element: ET.Element | None) -> str:
-    return _plain(element)[:MAX_SUMMARY].rstrip()
+    return _plain(element, MAX_SUMMARY_TEXT)[:MAX_SUMMARY].rstrip()
+
+
+def _rss_link(item: ET.Element) -> str:
+    """An RSS item's link: its own <link> element's text (not an atom:link rel=self,
+    which shares the local name), else the href of an Atom alternate link."""
+    links = [c for c in item if _local(c.tag) == "link"]
+    for link in links:
+        if link.tag == "link" or not link.get("href"):
+            text = plain_line(_raw_text(link))
+            if text:
+                return text
+    for link in links:
+        if link.get("rel", "alternate") == "alternate" and link.get("href"):
+            return plain_line(link.get("href", "")[:MAX_FEED_TEXT])
+    return ""
 
 
 def _rss(root: ET.Element) -> dict[str, Any]:
@@ -1318,7 +1391,7 @@ def _rss(root: ET.Element) -> dict[str, Any]:
         items.append(
             {
                 "title": _plain(_child(element, "title")),
-                "link": plain_line(_raw_text(_child(element, "link"))),
+                "link": _rss_link(element),
                 "date": plain_line(_raw_text(_child(element, "pubDate", "date"))),
                 "summary": _summary(_child(element, "description", "encoded")),
             }
@@ -1340,7 +1413,9 @@ def _atom(root: ET.Element) -> dict[str, Any]:
         items.append(
             {
                 "title": _plain(_child(entry, "title")),
-                "link": plain_line(chosen.get("href", "")) if chosen is not None else "",
+                "link": (
+                    plain_line(chosen.get("href", "")[:MAX_FEED_TEXT]) if chosen is not None else ""
+                ),
                 "date": plain_line(_raw_text(_child(entry, "published", "updated"))),
                 "summary": _summary(_child(entry, "summary", "content")),
             }
