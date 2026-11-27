@@ -94,7 +94,7 @@ You don't need to write Python to give CARL a new skill: describe it, and CARL's
 
 **What it can't do:** send, post, buy, book or delete anything, open apps or pages by itself, see your files, the clipboard or the screen, or run other programs. That's enforced by Windows, not by trusting the code: the skill runs in a sealed-off sandbox with no network of its own, and CARL fetches each page for it only if it's on the card. If you ask for something that sends ("text my partner when I leave"), the builder explains that it can only look things up. A key only ever goes to the one website it's for, over a secure (https) connection.
 
-**Costs:** your messages and the pages the builder reads go to Anthropic. A skill usually costs a few cents to build (up to about 25 cents for a long chat); the panel shows a running estimate and how many messages are left (30 per draft). Using the skill afterwards costs nothing extra beyond the normal question.
+**Costs:** your messages and the pages the builder reads go to Anthropic. A skill usually costs 5 to 25 cents to build (a long chat costs more; each draft stops at a budget of 2 million tokens, about $4 at most); the panel shows a running estimate and how many messages are left (30 per draft). Using the skill afterwards costs nothing extra beyond the normal question.
 
 **Limits:** at most 10 page fetches a run, 2 keys and 5 websites a skill. A built skill can't use packages. For anything more, write a skill yourself (below).
 
