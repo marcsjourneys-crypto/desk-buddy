@@ -523,6 +523,12 @@ def parse_pages_output(out: bytes) -> tuple[str, list[dict[str, str]]]:
         raise BadOutput("not valid JSON (nested too deeply)") from None
     except ValueError:
         raise BadOutput("not valid JSON") from None
+    return check_pages_value(raw)
+
+
+def check_pages_value(raw: Any) -> tuple[str, list[dict[str, str]]]:
+    """A pages skill's output already parsed from JSON (stdout, or a built skill's
+    result): (text, pages) as given, or BadOutput (see parse_pages_output)."""
     if not isinstance(raw, dict):
         raise BadOutput("not a JSON object")
     if set(raw) != OUTPUT_KEYS:

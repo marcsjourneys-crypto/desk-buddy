@@ -249,13 +249,14 @@ def is_public_host(url: str) -> bool:
     )
 
 
-def check_url(url: Any) -> str:
+def check_url(url: Any, *, max_length: int = MAX_URL) -> str:
     """The address, unchanged, if it may be opened. Raises ValueError (a sentence the
-    dashboard can show) if not."""
+    dashboard can show) if not. `max_length` is only raised by the fetch broker (an API
+    address with a long query is never opened, only fetched)."""
     if not isinstance(url, str) or not url:
         raise ValueError("The address can't be empty.")
-    if len(url) > MAX_URL:
-        raise ValueError(f"The address can be at most {MAX_URL} characters.")
+    if len(url) > max_length:
+        raise ValueError(f"The address can be at most {max_length} characters.")
     # Control and format characters (direction marks too), and any kind of space.
     if any(unicodedata.category(c)[0] in "CZ" for c in url):
         raise ValueError("The address can't contain spaces or invisible characters.")
