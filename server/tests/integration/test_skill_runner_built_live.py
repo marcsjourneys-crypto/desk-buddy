@@ -67,7 +67,9 @@ def box(tmp_path_factory):
 @pytest.fixture
 def runner(box, tmp_path):
     # Test only: a loopback server under a made-up public name.
-    fetcher = sb.Fetcher(resolver=lambda h, p: ["127.0.0.1"], ip_allowed=lambda ip: True)
+    fetcher = sb.Fetcher(
+        resolver=lambda h, p: ["127.0.0.1"], ip_allowed=lambda ip: True, any_port=True
+    )
     return SkillRunner("unused-uv.exe", tmp_path / "app", sandbox=box, fetcher_for_tests=fetcher)
 
 
@@ -97,17 +99,17 @@ def test_a_built_skill_runs_through_the_runner_in_the_sandbox(runner, port, tmp_
     code = f"""
 import json
 from carl import fetch, result, inputs
-page = fetch("http://{SITE}:{port}/w?town=" + inputs["town"],
-             {{"X-Api-Key": "{{{{LIVE_API_KEY}}}}"}})
+keyed = fetch("http://{SITE}:{port}/w", {{"X-Api-Key": "{{{{LIVE_API_KEY}}}}"}})
+page = fetch("http://{SITE}:{port}/w?town=" + inputs["town"])
 data = json.loads(page["text"])
-result("Weather for " + data["path"] + " with " + str(data["key"]))
+result("Weather for " + data["path"] + " with " + str(data["key"]) + "; " + keyed["error"])
 """
     skill = write_skill(tmp_path / "skills", code)
     result = runner.run(skill, {"town": "york"})
     assert result.ok, (result.summary, caplog.text[-2000:])
     assert result.text == (
         '<untrusted source="skill:live-weather">\n'
-        "Weather for /w?town=york with {{LIVE_API_KEY}}\n</untrusted>"
+        "Weather for /w?town=york with None; keys only go over https\n</untrusted>"
     )
     assert KEY not in result.text and KEY not in caplog.text
     assert f"live-weather fetched {SITE} -> 200" in caplog.text

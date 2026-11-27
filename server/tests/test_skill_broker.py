@@ -110,7 +110,7 @@ def loopback_resolver(host, port):
 
 def loop_fetcher(**kw):
     # Test only: the made-up names go to loopback, and loopback counts as allowed.
-    return sb.Fetcher(resolver=loopback_resolver, ip_allowed=lambda ip: True, **kw)
+    return sb.Fetcher(resolver=loopback_resolver, ip_allowed=lambda ip: True, any_port=True, **kw)
 
 
 def session(fetcher=None, keys=None, m=None, logger=None, deadline=None):
@@ -367,7 +367,7 @@ def test_https_wraps_with_the_host_name(monkeypatch):
             pass
 
     class FakeContext:
-        def wrap_socket(self, sock, server_hostname=None):
+        def wrap_socket(self, sock, server_hostname=None, **kw):
             wrapped.append(server_hostname)
             raise sb.ssl.SSLCertVerificationError("bad cert")
 
@@ -407,20 +407,19 @@ def test_a_redirect_to_a_private_ip_is_refused(server):
     def resolver(host, port):
         return ["127.0.0.1"] if host == SITE else ["10.0.0.1"]
 
-    fetcher = sb.Fetcher(resolver=resolver, ip_allowed=lambda ip: ip == "127.0.0.1")
+    fetcher = sb.Fetcher(resolver=resolver, ip_allowed=lambda ip: ip == "127.0.0.1", any_port=True)
     reply = session(fetcher).handle({"fetch": url(server, "/to-other")})
     assert reply == {"error": "the site's address isn't public"}
 
 
-def test_key_headers_are_dropped_when_a_redirect_changes_host(server):
-    reply = session().handle(
-        {
-            "fetch": url(server, "/to-other"),
-            "headers": {"X-Api-Key": "{{" + KEY_NAME + "}}", "Accept": "text/plain"},
-        }
-    )
-    seen = json.loads(reply["text"])["headers"]
-    assert "X-Api-Key" not in seen and seen["Accept"] == "text/plain"
+def test_keys_never_go_over_http(server):
+    ph = "{{" + KEY_NAME + "}}"
+    for message in [
+        {"fetch": url(server, f"/echo?k={ph}")},
+        {"fetch": url(server, "/echo"), "headers": {"X-Api-Key": ph}},
+        {"fetch": url(server, "/echo"), "headers": {"Authorization": f"Bearer {ph}"}},
+    ]:
+        assert session().handle(message) == {"error": "keys only go over https"}
 
 
 def test_too_many_fetches(server, caplog):
@@ -446,6 +445,79 @@ def test_charsets(server):
 def test_decode_body_replaces_bad_bytes():
     assert sb.decode_body(b"a\xffb", "text/plain") == "a\ufffdb"
     assert sb.decode_body(b"abc", "text/plain; charset=rot13") == "abc"
+
+
+@pytest.mark.parametrize("charset", ["punycode", "utf-7", "idna", "raw_unicode_escape", "rot13"])
+def test_unlisted_charsets_fall_back_to_utf8(charset):
+    body = "naïve \u0041 +AGE-".encode()
+    assert sb.decode_body(body, f"text/plain; charset={charset}") == body.decode()
+
+
+@pytest.mark.parametrize(
+    ("charset", "text"),
+    [("windows-1252", "café €"), ("shift_jis", "日本"), ("koi8-r", "привет"), ("UTF-16", "hi")],
+)
+def test_listed_charsets_decode(charset, text):
+    assert sb.decode_body(text.encode(charset), f"text/html; charset={charset}") == text
+
+
+def test_punycode_is_quick():
+    started = time.monotonic()
+    sb.decode_body(b"a-" + b"b" * 200_000, "text/plain; charset=punycode")
+    assert time.monotonic() - started < 1.0
+
+
+def trickle_server(mode):
+    """A raw loopback server that trickles: the headers a byte at a time ("headers"),
+    or quick headers and then the body a byte at a time ("body")."""
+    import socket as _socket
+
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def handle(conn):
+        try:
+            conn.recv(4096)
+            head = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+            if mode == "headers":
+                for byte in head:
+                    conn.sendall(bytes([byte]))
+                    time.sleep(0.2)
+            else:
+                conn.sendall(head)
+            for _ in range(1000):
+                conn.sendall(b"x")
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+@pytest.mark.parametrize("mode", ["headers", "body"])
+def test_a_trickling_site_is_cut_at_the_deadline(mode):
+    srv = trickle_server(mode)
+    try:
+        port = srv.getsockname()[1]
+        started = time.monotonic()
+        reply = session(deadline=started + 1.5).handle({"fetch": url(port, "/")})
+        elapsed = time.monotonic() - started
+    finally:
+        srv.close()
+    assert reply == {"error": "the site took too long"}
+    assert elapsed < 2.5
 
 
 def test_a_slow_site_times_out(server):
@@ -495,23 +567,161 @@ def test_bad_fetch_messages():
 # --- keys ---
 
 
-def test_placeholders_in_the_url_and_headers(server, caplog):
+class EchoFetcher(sb.Fetcher):
+    """https without a network: the real fetch() (checks, redirects, the keys' rules),
+    with each request recorded and answered by an echo of what was sent, or a redirect
+    from `routes` (path -> Location)."""
+
+    def __init__(self, routes=None):
+        super().__init__()
+        self.routes = routes or {}
+        self.sent = []
+
+    def _checked_ip(self, target, deadline):
+        return "203.0.113.9"
+
+    def _get(self, target, ip, headers, deadline):
+        self.sent.append((target.url, dict(headers)))
+        location = self.routes.get(target.path.split("?")[0])
+        if location:
+            return 302, "", location, b"", False
+        body = json.dumps({"url": target.url, "headers": headers}).encode()
+        return 200, "application/json", None, body, False
+
+
+PH = "{{" + KEY_NAME + "}}"
+
+
+def test_placeholders_in_the_url_and_headers(caplog):
     caplog.set_level(logging.DEBUG)
-    ph = "{{" + KEY_NAME + "}}"
-    reply = session().handle(
-        {
-            "fetch": url(server, f"/echo?key={ph}&q=1"),
-            "headers": {"Authorization": f"Bearer {ph}"},
-        }
+    fetcher = EchoFetcher()
+    reply = session(fetcher).handle(
+        {"fetch": f"https://{SITE}/echo?key={PH}&q=1", "headers": {"Authorization": f"Bearer {PH}"}}
     )
-    echoed = json.loads(
-        reply["text"].replace(ph, KEY)  # the reply was scrubbed; check what the site saw
-    )
-    assert echoed["path"] == f"/echo?key={KEY}&q=1"
-    assert echoed["headers"]["Authorization"] == f"Bearer {KEY}"
+    sent_url, sent_headers = fetcher.sent[0]
+    assert sent_url == f"https://{SITE}/echo?key={KEY}&q=1"
+    assert sent_headers["Authorization"] == f"Bearer {KEY}"
     assert KEY not in json.dumps(reply)  # scrubbed from the text and the url
-    assert reply["url"] == url(server, f"/echo?key={ph}&q=1")
+    assert reply["url"] == f"https://{SITE}/echo?key={PH}&q=1"
     assert KEY not in caplog.text
+
+
+def test_key_headers_stay_on_a_same_place_redirect_and_drop_elsewhere():
+    fetcher = EchoFetcher({"/a": "/b", "/b": f"https://{OTHER}/c"})
+    session(fetcher).handle(
+        {"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": PH, "Accept": "text/plain"}}
+    )
+    keys_sent = [h.get("X-Api-Key") for _, h in fetcher.sent]
+    assert keys_sent == [KEY, KEY, None]
+    assert all(h["Accept"] == "text/plain" for _, h in fetcher.sent)
+
+
+def test_a_redirect_to_http_drops_the_key_header():
+    fetcher = EchoFetcher({"/a": f"http://{SITE}/b"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": PH}})
+    assert reply["status"] == 200
+    assert [h.get("X-Api-Key") for _, h in fetcher.sent] == [KEY, None]
+
+
+def test_a_redirect_to_http_with_the_key_in_the_address_is_refused():
+    fetcher = EchoFetcher({"/a": f"http://{SITE}/b?k={KEY}"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={PH}"})
+    assert reply == {"error": "redirected with a key to another place"}
+    same_host = EchoFetcher({"/a": f"/b?k={KEY}"})  # same place: still https
+    assert session(same_host).handle({"fetch": f"https://{SITE}/a?k={PH}"})["status"] == 200
+    assert len(same_host.sent) == 2
+
+
+def test_a_keyless_redirect_to_http_is_allowed(caplog):
+    caplog.set_level(logging.INFO)
+    fetcher = EchoFetcher({"/a": f"http://{SITE}/b"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a"})
+    assert reply["status"] == 200 and "over http" in caplog.text
+
+
+def test_a_redirect_carrying_the_key_elsewhere_is_refused():
+    fetcher = EchoFetcher({"/a": f"https://{OTHER}/steal?k={KEY}"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={PH}"})
+    assert reply == {"error": "redirected with a key to another place"}
+    assert len(fetcher.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "X-HTTP-Method-Override",
+        "x-http-method",
+        "X-Method-Override",
+        "X-Forwarded-For",
+        "x-forwarded-host",
+        "X-Real-IP",
+        "X-Original-URL",
+        "X-Rewrite-Url",
+    ],
+)
+def test_denied_header_names(name):
+    reply = session(EchoFetcher()).handle({"fetch": f"https://{SITE}/", "headers": {name: "1"}})
+    assert reply == {"error": "that header isn't allowed"}
+
+
+def test_only_standard_ports():
+    assert sb.check_target(f"https://{SITE}:443/", [SITE]).port == 443
+    assert sb.check_target(f"http://{SITE}:80/", [SITE]).port == 80
+    for bad in [f"https://{SITE}:8443/", f"http://{SITE}:8080/", f"https://{SITE}:80/"]:
+        with pytest.raises(sb.FetchRefused):
+            sb.check_target(bad, [SITE])
+        assert sb.check_target(bad, [SITE], any_port=True)
+    reply = session(EchoFetcher()).handle({"fetch": f"https://{SITE}:8443/"})
+    assert reply == {"error": "only the standard port (443) for https"}
+    redirect = EchoFetcher({"/a": f"https://{SITE}:8443/b"})
+    assert "error" in session(redirect).handle({"fetch": f"https://{SITE}/a"})
+
+
+ODD_KEY = "ab/cd ef+ghé"
+
+
+def test_scrub_catches_every_form_of_the_key():
+    from urllib.parse import quote, quote_plus
+
+    s = session(keys={KEY_NAME: ODD_KEY})
+    forms = [
+        ODD_KEY,
+        quote(ODD_KEY, safe=""),
+        quote(ODD_KEY, safe="").lower(),
+        quote_plus(ODD_KEY, safe=""),
+        "ab%2fcd+ef%2bgh%c3%a9",
+        json.dumps(ODD_KEY)[1:-1],
+        "ab\\/cd ef+gh\\u00e9",
+        "ab\\/cd ef+ghé",
+    ]
+    for form in forms:
+        assert s.scrub(f"<{form}>") == f"<{PH}>", form
+
+
+def test_scrub_before_cut_leaves_no_partial_key():
+    s = session()
+    text = "x" * 95 + KEY
+    cut = s.cut(text, 100)
+    assert cut == ("x" * 95 + PH)[:100] and "sk-" not in cut
+    assert s.cut("x" * 10 + KEY, 100) == "x" * 10 + PH
+    assert s.cut("x" * 95 + KEY[:6], 101, cut_already=True) == "x" * 95
+
+
+def test_a_result_with_the_key_at_the_cut():
+    text = "y" * (sb.STDOUT_READ_LIMIT - 5) + KEY
+    res, _, _ = run([json.dumps({"result": text})])
+    assert res.text == ("y" * (sb.STDOUT_READ_LIMIT - 5) + PH)[: sb.STDOUT_READ_LIMIT]
+    assert "sk-" not in res.text
+
+
+def test_a_truncated_body_with_the_key_at_the_cut():
+    class Big(sb.Fetcher):
+        def fetch(self, url, headers, **kw):
+            body = ("z" * (sb.MAX_BODY - 5) + KEY[:9]).encode()
+            return sb.Fetched(200, "text/plain", body, True, url, SITE, False)
+
+    reply = session(Big()).handle({"fetch": f"https://{SITE}/"})
+    assert reply["truncated"] and reply["text"] == "z" * (sb.MAX_BODY - 5)
 
 
 def test_key_values_are_url_quoted():
@@ -629,7 +839,7 @@ class FakeFetcher(sb.Fetcher):
         super().__init__()
         self.urls = []
 
-    def fetch(self, url, headers, *, sites, deadline, secret_headers=()):
+    def fetch(self, url, headers, *, sites, deadline, before_hop=None):
         self.urls.append((url, dict(headers)))
         return sb.Fetched(200, "text/plain", b"page text", False, url, SITE, False)
 
@@ -699,13 +909,37 @@ def test_a_pages_result():
             {"title": "Three", "url": "https://news.example.com/3"},
         ],
     }
-    res, _, _ = run([json.dumps({"result": value})], m=manifest(pages=True))
+    news = manifest(pages=True, sites=(SITE, "news.example.com"))
+    res, _, _ = run([json.dumps({"result": value})], m=news)
     assert res.ok and res.text == "Three headlines."
     assert res.pages == (
         ("One", "news.example.com", "https://news.example.com/1"),
         ("", "", ""),
         ("Three", "news.example.com", "https://news.example.com/3"),
     )
+
+
+def test_built_pages_only_from_the_card_and_never_with_a_key(caplog):
+    value = {
+        "text": "Links.",
+        "pages": [
+            {"title": "Off the card", "url": "https://elsewhere.example.com/1"},
+            {"title": f"Mine {KEY}", "url": f"https://{SITE}/2"},
+            {"title": "With the key", "url": f"https://{SITE}/3?k={KEY}"},
+            {"title": "Trailing dot", "url": f"https://{SITE.upper()}./4"},
+            {"title": "Last, off", "url": "https://elsewhere.example.com/5"},
+        ],
+    }
+    res, _, _ = run([json.dumps({"result": value})], m=manifest(pages=True))
+    assert res.ok
+    assert res.pages == (
+        ("", "", ""),
+        (f"Mine {PH}", SITE, f"https://{SITE}/2"),
+        ("", "", ""),
+        ("Trailing dot", f"{SITE}.", f"https://{SITE.upper()}./4"),
+    )
+    assert "dropped 3 pages" in caplog.text
+    assert KEY not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -858,3 +1092,10 @@ def test_the_key_is_scrubbed_from_results_and_logs(caplog):
     ]
     res, proc, _ = run(script, fetcher=Echo())
     assert KEY not in res.text and KEY not in "".join(proc.writes) and KEY not in caplog.text
+
+
+def test_the_stderr_tail_is_scrubbed():
+    res, _, _ = run([None], exit_code=1, stderr=f"Traceback: echoed {KEY} and done")
+    assert res.stderr == "Traceback: echoed {{TEST_API_KEY}} and done"
+    bad, _, _ = run([json.dumps({"result": 5})], stderr=f"x {KEY}")
+    assert bad.summary == sb.BAD_OUTPUT and KEY not in bad.stderr

@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
 from desk_buddy.sandbox import SandboxBusy, SandboxError, SandboxProtocolError
 from desk_buddy.skill_check import CONFIG_FILE
@@ -62,7 +62,7 @@ from desk_buddy.tools.skills import (
     check_pages,
     check_pages_value,
 )
-from desk_buddy.tools.urls import Page, check_url, is_public_host, plain_line
+from desk_buddy.tools.urls import GAP, Page, check_url, is_public_host, plain_line
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,26 @@ HEADER_NAME = re.compile(
     r"accept|accept-language|user-agent|authorization|x-api-key|x-[a-z0-9-]{1,40}",
     re.ASCII | re.IGNORECASE,
 )
+# X- headers that proxies and frameworks act on (method overrides, client addresses,
+# rewritten paths): refused even though they match HEADER_NAME.
+DENIED_HEADER = re.compile(
+    r"x-http-method-override|x-http-method|x-method-override|x-forwarded-.*|x-real-ip"
+    r"|x-original-url|x-rewrite-url",
+    re.ASCII | re.IGNORECASE,
+)
 PLACEHOLDER = re.compile(r"\{\{([A-Za-z0-9_]{1,64})\}\}", re.ASCII)
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+# Charsets a page may be decoded with (canonical codec names). Anything else (punycode,
+# utf-7, idna, the escape codecs: some are slow or not text at all) is read as UTF-8.
+_CHARSETS = (
+    "utf-8 utf-8-sig utf-16 utf-16-le utf-16-be utf-32 utf-32-le utf-32-be ascii latin-1 "
+    + " ".join(f"iso-8859-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16))
+    + " "
+    + " ".join(f"cp{n}" for n in range(1250, 1259))
+    + " shift_jis cp932 euc-jp euc-kr gb2312 gbk gb18030 big5 koi8-r koi8-u"
+)
+ALLOWED_CHARSETS = frozenset(codecs.lookup(name).name for name in _CHARSETS.split())
 
 # What a run ended as (BuiltResult.summary).
 OK = "ok"
@@ -348,10 +367,11 @@ def _ascii(text: str) -> str:
     return "".join(c if ord(c) < 128 else quote(c, safe="") for c in text)
 
 
-def check_target(url: Any, sites: Iterable[str]) -> Target:
+def check_target(url: Any, sites: Iterable[str], *, any_port: bool = False) -> Target:
     """An address the broker may fetch: at most MAX_FETCH_URL characters, check_url
-    passes (http or https, a host, no user name or password, nothing invisible), and
-    the host is one of `sites`. Raises FetchRefused."""
+    passes (http or https, a host, no user name or password, nothing invisible), the
+    host is one of `sites`, and the port is the scheme's own (443 or 80). `any_port` is
+    for tests only (a loopback test server). Raises FetchRefused."""
     if not isinstance(url, str) or not url:
         raise FetchRefused("the address is empty")
     if len(url) > MAX_FETCH_URL:
@@ -368,10 +388,12 @@ def check_target(url: Any, sites: Iterable[str]) -> Target:
         raise FetchRefused("that site isn't on the card", off_card=True)
     if not is_public_host(url):
         raise FetchRefused("that isn't a public address")
+    default = DEFAULT_PORTS[scheme]
+    if port is not None and port != default and not any_port:
+        raise FetchRefused(f"only the standard port ({default}) for {scheme}")
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
-    default = 443 if scheme == "https" else 80
     return Target(url, scheme, host, port or default, _ascii(path))
 
 
@@ -390,6 +412,17 @@ class _Held(http.client.HTTPConnection):
     it."""
 
     held: Any = None
+    live: Any = None  # the socket as soon as it exists (for cut)
+
+    def cut(self) -> None:
+        """Shut the connection down from another thread (the fetch's deadline): a read
+        blocked on a site that trickles bytes ends at once."""
+        for sock in (self.live, self.sock, self.held):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except (OSError, ValueError):
+                    pass
 
     def close(self) -> None:
         if self.sock is not None:
@@ -415,7 +448,7 @@ class _PinnedHTTP(_Held):
         self._ip = ip
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self.live = socket.create_connection((self._ip, self.port), self.timeout)
 
 
 class _PinnedHTTPS(_Held, http.client.HTTPSConnection):
@@ -429,12 +462,16 @@ class _PinnedHTTPS(_Held, http.client.HTTPSConnection):
         self._tls = context
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        sock = self.live = socket.create_connection((self._ip, self.port), self.timeout)
         try:
-            self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+            tls = self._tls.wrap_socket(
+                sock, server_hostname=self.host, do_handshake_on_connect=False
+            )
         except BaseException:
             sock.close()
             raise
+        self.sock = self.live = tls  # so cut() can end a trickled handshake too
+        tls.do_handshake()
 
 
 @dataclass(frozen=True)
@@ -471,20 +508,22 @@ def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> Any:
 class Fetcher:
     """Performs one checked GET (and its redirects) for the broker.
 
-    `resolver` and `ip_allowed` exist for tests only (a loopback test server under a
-    made-up public name); production uses the defaults: the system resolver and
-    `is_public_ip`. Never pass a weaker `ip_allowed` outside tests."""
+    `resolver`, `ip_allowed` and `any_port` exist for tests only (a loopback test
+    server under a made-up public name); production uses the defaults: the system
+    resolver, `is_public_ip` and the standard ports. Never weaken them outside tests."""
 
     def __init__(
         self,
         *,
         resolver: Callable[[str, int], list[str]] = resolve,
         ip_allowed: Callable[[str], bool] = is_public_ip,
+        any_port: bool = False,
         ssl_context: ssl.SSLContext | None = None,
         max_body: int = MAX_BODY,
     ) -> None:
         self._resolver = resolver
         self._ip_allowed = ip_allowed
+        self.any_port = any_port
         self._tls = ssl_context or ssl.create_default_context()
         self._max_body = max_body
 
@@ -495,34 +534,34 @@ class Fetcher:
         *,
         sites: Iterable[str],
         deadline: float,
-        secret_headers: Iterable[str] = (),
+        before_hop: Callable[[Target, dict[str, str]], dict[str, str]] | None = None,
     ) -> Fetched:
         """GET `url` (already checked by the caller; checked again here) with `headers`.
-        Headers named in `secret_headers` (they carry a key) are dropped when a redirect
-        leaves the scheme, host and port they were written for. Raises FetchRefused or
-        FetchFailed."""
+        `before_hop(target, headers)` is called before every request, redirects
+        included: it returns the headers to send there (the keys' rules) or raises
+        FetchRefused. Raises FetchRefused or FetchFailed."""
         sites = tuple(sites)
-        secret = {name.lower() for name in secret_headers}
-        send = dict(headers)
-        target = check_target(url, sites)
-        plain_http = target.scheme == "http"
+        target = check_target(url, sites, any_port=self.any_port)
+        plain_http = False
         for hop in range(MAX_REDIRECTS + 1):
+            send = before_hop(target, dict(headers)) if before_hop else dict(headers)
+            plain_http = plain_http or target.scheme == "http"
             ip = self._checked_ip(target, deadline)
             status, content_type, location, body, truncated = self._get(target, ip, send, deadline)
             if status in REDIRECTS and location is not None:
                 if hop == MAX_REDIRECTS:
                     raise FetchRefused("too many redirects")
                 try:
-                    following = check_target(urljoin(target.url, location), sites)
+                    following = check_target(
+                        urljoin(target.url, location), sites, any_port=self.any_port
+                    )
                 except FetchRefused as exc:
                     if exc.off_card:
                         raise FetchRefused("redirected to a site that isn't on the card") from None
                     raise FetchRefused(
                         f"redirected to an address that isn't allowed ({exc})"
                     ) from None
-                if following.place != target.place:
-                    send = {k: v for k, v in send.items() if k.lower() not in secret}
-                plain_http = plain_http or following.scheme == "http"
+                headers = send
                 target = following
                 continue
             return Fetched(
@@ -557,6 +596,18 @@ class Fetcher:
             conn: _Held = _PinnedHTTPS(target.host, target.port, ip, remaining, self._tls)
         else:
             conn = _PinnedHTTP(target.host, target.port, ip, remaining)
+        # Socket timeouts only bound each recv: a site trickling a byte at a time would
+        # never hit them. The timer cuts the connection at the deadline, whatever it's
+        # doing (connecting, the TLS handshake, the headers or the body).
+        expired = threading.Event()
+
+        def cut() -> None:
+            expired.set()
+            conn.cut()
+
+        timer = threading.Timer(remaining, cut)
+        timer.daemon = True
+        timer.start()
         try:
             conn.request("GET", target.path, headers=dict(headers))
             sock = conn.sock  # for the body's timeouts (conn.sock goes on "close")
@@ -571,12 +622,17 @@ class Fetcher:
         except ssl.SSLCertVerificationError:
             raise FetchFailed("the site's certificate couldn't be checked", target.host) from None
         except ssl.SSLError:
+            if expired.is_set():
+                raise FetchFailed("the site took too long", target.host) from None
             raise FetchFailed("the secure connection failed", target.host) from None
         except TimeoutError:
             raise FetchFailed("the site took too long", target.host) from None
         except (OSError, http.client.HTTPException, UnicodeError, ValueError):
+            if expired.is_set():
+                raise FetchFailed("the site took too long", target.host) from None
             raise FetchFailed("the site couldn't be reached", target.host) from None
         finally:
+            timer.cancel()
             conn.release()
 
     def _read(self, response: Any, sock: Any, deadline: float) -> tuple[bytes, bool]:
@@ -587,8 +643,11 @@ class Fetcher:
             if remaining <= 0:
                 raise TimeoutError
             if sock is not None:
-                sock.settimeout(remaining)
-            chunk = response.read(min(65536, self._max_body + 1 - total))
+                try:
+                    sock.settimeout(remaining)
+                except OSError:
+                    pass  # cut at the deadline: the read below fails
+            chunk = response.read1(min(65536, self._max_body + 1 - total))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -605,10 +664,14 @@ def decode_body(body: bytes, content_type: str) -> str:
     charset = message.get_content_charset()
     if charset:
         try:
-            codecs.lookup(charset)
-            return body.decode(charset, errors="replace")
+            name = codecs.lookup(charset).name
         except (LookupError, ValueError, TypeError):
-            pass
+            name = ""
+        if name in ALLOWED_CHARSETS:
+            try:
+                return body.decode(name, errors="replace")
+            except (LookupError, ValueError, TypeError):
+                pass
     return body.decode("utf-8", errors="replace")
 
 
@@ -616,7 +679,14 @@ def decode_body(body: bytes, content_type: str) -> str:
 
 
 class FetchSession:
-    """The fetches of one run: the count, the request checks, the keys and the log."""
+    """The fetches of one run: the count, the request checks, the keys and the log.
+
+    Keys: a `{{NAME}}` placeholder is replaced (in the address, URL-quoted, or in a
+    header value) only for a name the card declares and the user saved. A request or
+    redirect that carries a key must use https; a header with a key is dropped when a
+    redirect leaves the scheme, host and port it was written for, and a redirect address
+    that carries a key to another place is refused. Every key value, in any form a site
+    might echo it, is scrubbed from what goes back to the skill."""
 
     def __init__(
         self,
@@ -639,21 +709,48 @@ class FetchSession:
             for spec in manifest.keys
             if isinstance(keys.get(spec.name), str) and keys[spec.name]
         }
-        scrub: dict[str, str] = {}
-        for name, value in self._keys.items():
-            if len(value) >= MIN_SCRUBBED_KEY:
-                scrub[value] = "{{" + name + "}}"
-                scrub[quote(value, safe="")] = "{{" + name + "}}"
+        # name -> every form of its value a site might echo back
+        self._forms = {
+            name: key_forms(value)
+            for name, value in self._keys.items()
+            if len(value) >= MIN_SCRUBBED_KEY
+        }
+        pairs = [
+            (form, "{{" + name + "}}") for name, forms in self._forms.items() for form in forms
+        ]
         # Longest first, so a value inside another's quoted form is replaced whole.
-        self._scrub = sorted(scrub.items(), key=lambda kv: -len(kv[0]))
+        self._scrub = sorted(dict(pairs).items(), key=lambda kv: -len(kv[0]))
         self._too_many_logged = False
 
+    # scrubbing
+
     def scrub(self, text: str) -> str:
-        """Any key value (as is or URL-quoted) put back as its placeholder."""
+        """Any key value (as is, URL-quoted or JSON-escaped) put back as its placeholder."""
         for value, placeholder in self._scrub:
             if value in text:
                 text = text.replace(value, placeholder)
         return text
+
+    def cut(self, text: str, limit: int, *, cut_already: bool = False) -> str:
+        """Scrubbed, then cut to `limit` characters; a cut (or text that was already
+        cut, like a long page) that ends in the start of a key's value loses that
+        start too."""
+        text = self.scrub(text)
+        if len(text) <= limit and not cut_already:
+            return text
+        text = text[:limit]
+        for value, _ in self._scrub:
+            for n in range(len(value) - 1, 0, -1):
+                if text.endswith(value[:n]):
+                    text = text[:-n]
+                    break
+        return text
+
+    def has_key(self, text: str) -> bool:
+        """Whether any form of any key's value is in `text`."""
+        return any(value in text for value, _ in self._scrub)
+
+    # fetching
 
     def handle(self, message: Mapping[str, Any]) -> dict[str, Any]:
         """One fetch request from the skill: the reply to send back."""
@@ -664,14 +761,14 @@ class FetchSession:
                 self._log.warning("Skills: %s fetch refused (too many fetches)", self.slug)
             return {"error": "too many fetches"}
         try:
-            url, headers, secret_headers = self._request(message)
+            url, url_has_key, headers, secret = self._request(message)
             deadline = min(self._deadline, time.monotonic() + FETCH_TIMEOUT_S)
             got = self._fetcher.fetch(
                 url,
                 headers,
                 sites=self.sites,
                 deadline=deadline,
-                secret_headers=secret_headers,
+                before_hop=_KeyRules(self, url_has_key, secret),
             )
         except FetchRefused as exc:
             reason = self.scrub(exc.reason)
@@ -685,9 +782,10 @@ class FetchSession:
             self._log.info("Skills: %s fetched %s over http (not https)", self.slug, got.host)
         self._log.info("Skills: %s fetched %s -> %d", self.slug, got.host, got.status)
         content_type = plain_line(got.content_type)[:MAX_CONTENT_TYPE]
+        text = decode_body(got.body, got.content_type)
         reply: dict[str, Any] = {
             "status": got.status,
-            "text": self.scrub(decode_body(got.body, got.content_type)),
+            "text": self.cut(text, MAX_BODY, cut_already=got.truncated),
             "content_type": self.scrub(content_type),
             "url": self.scrub(got.url),
         }
@@ -695,9 +793,9 @@ class FetchSession:
             reply["truncated"] = True
         return reply
 
-    def _request(self, message: Mapping[str, Any]) -> tuple[str, dict[str, str], list[str]]:
-        """The request with keys filled in: (url, headers, names of headers with a key).
-        Raises FetchRefused."""
+    def _request(self, message: Mapping[str, Any]) -> tuple[str, bool, dict[str, str], set[str]]:
+        """The request with keys filled in: (url, whether it has a key, headers, names
+        of headers with a key, lowercased). Raises FetchRefused."""
         template = message.get("fetch")
         raw_headers = message.get("headers")
         if not isinstance(template, str) or not template:
@@ -706,8 +804,9 @@ class FetchSession:
             raw_headers = {}
         if not isinstance(raw_headers, dict):
             raise FetchRefused("headers must be a dict of text names and text values")
-        headers, secret_headers = self._headers(raw_headers)
-        return self._url(template), headers, secret_headers
+        url = self._url(template)
+        headers, secret = self._headers(raw_headers)
+        return url, url != template, headers, secret
 
     def _url(self, template: str) -> str:
         if len(template) > MAX_FETCH_URL:
@@ -716,18 +815,21 @@ class FetchSession:
         url = PLACEHOLDER.sub(lambda m: quote(self._key(m[1]), safe=""), template)
         if _place(url) != before:
             raise FetchRefused("a key can't change the address's site")
-        check_target(url, self.sites)  # raises FetchRefused (again in the fetcher)
+        # raises FetchRefused (and again in the fetcher)
+        check_target(url, self.sites, any_port=self._fetcher.any_port)
         return url
 
-    def _headers(self, raw: Mapping[Any, Any]) -> tuple[dict[str, str], list[str]]:
+    def _headers(self, raw: Mapping[Any, Any]) -> tuple[dict[str, str], set[str]]:
         if len(raw) > MAX_HEADERS:
             raise FetchRefused(f"at most {MAX_HEADERS} headers")
         headers: dict[str, str] = {}
         seen: set[str] = set()
-        secret: list[str] = []
+        secret: set[str] = set()
         for name, value in raw.items():
             if not isinstance(name, str) or not HEADER_NAME.fullmatch(name):
                 raise FetchRefused("a header isn't on the allowed list")
+            if DENIED_HEADER.fullmatch(name):
+                raise FetchRefused("that header isn't allowed")
             if name.lower() in seen:
                 raise FetchRefused("a header is given twice")
             seen.add(name.lower())
@@ -736,7 +838,7 @@ class FetchSession:
             _check_header_value(value)
             filled = PLACEHOLDER.sub(lambda m: self._key(m[1]), value)
             if filled != value:
-                secret.append(name)
+                secret.add(name.lower())
                 _check_header_value(filled)
             headers[name] = filled
         if "user-agent" not in seen:
@@ -748,6 +850,45 @@ class FetchSession:
         if not value:
             raise FetchRefused(f"no key saved for {name}")
         return value
+
+
+class _KeyRules:
+    """Called before every request of one fetch (redirects included): keys only over
+    https, a header with a key only where it was written for, and no key in a redirect
+    address that goes anywhere else."""
+
+    def __init__(self, session: FetchSession, url_has_key: bool, secret: set[str]) -> None:
+        self._session = session
+        self._first: tuple[str, str, int] | None = None
+        self._url_has_key = url_has_key
+        self._secret = secret
+
+    def __call__(self, target: Target, headers: dict[str, str]) -> dict[str, str]:
+        if self._first is None:
+            self._first = target.place
+            url_has_key = self._url_has_key
+        else:
+            url_has_key = self._session.has_key(target.url)
+            if target.place != self._first:
+                headers = {k: v for k, v in headers.items() if k.lower() not in self._secret}
+                if url_has_key:
+                    raise FetchRefused("redirected with a key to another place")
+        with_key = url_has_key or any(k.lower() in self._secret for k in headers)
+        if with_key and target.scheme != "https":
+            raise FetchRefused("keys only go over https")
+        return headers
+
+
+def key_forms(value: str) -> list[str]:
+    """The forms of a key's value a site might echo: as is, URL-quoted (upper and lower
+    case %xx, and with + for spaces) and JSON-escaped (also with \\/)."""
+    forms = {value}
+    for quoted in (quote(value, safe=""), quote_plus(value, safe="")):
+        forms.add(quoted)
+        forms.add(re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), quoted))
+    escaped = json.dumps(value, ensure_ascii=True)[1:-1]
+    forms.update({escaped, escaped.replace("/", "\\/"), value.replace("/", "\\/")})
+    return [f for f in forms if f]
 
 
 def _place(url: str) -> tuple[str, str, int | None]:
@@ -867,7 +1008,11 @@ def _converse(
 
     def ended(summary: str, code: int | None = None) -> BuiltResult:
         return BuiltResult(
-            False, summary, exit_code=code, stderr=proc.stderr_tail(), fetches=session.count
+            False,
+            summary,
+            exit_code=code,
+            stderr=session.scrub(proc.stderr_tail()),
+            fetches=session.count,
         )
 
     try:
@@ -934,7 +1079,11 @@ def _result(
     def bad(reason: str) -> BuiltResult:
         logger.warning("Skills: %s gave bad output (%s)", slug, reason)
         return BuiltResult(
-            False, BAD_OUTPUT, exit_code=code, stderr=proc.stderr_tail(), fetches=session.count
+            False,
+            BAD_OUTPUT,
+            exit_code=code,
+            stderr=session.scrub(proc.stderr_tail()),
+            fetches=session.count,
         )
 
     if manifest.pages:
@@ -945,6 +1094,8 @@ def _result(
         except BadOutput as exc:
             return bad(str(exc))
         pages, dropped = check_pages(raw_pages)
+        pages, more = card_pages(pages, manifest.sites, session)
+        dropped += more
         if dropped:
             logger.warning("Skills: %s dropped %d pages", slug, dropped)
         return BuiltResult(
@@ -956,4 +1107,26 @@ def _result(
 
 
 def _text(text: str, session: FetchSession) -> str:
-    return session.scrub(text[:STDOUT_READ_LIMIT])
+    return session.cut(text, STDOUT_READ_LIMIT)
+
+
+def card_pages(
+    pages: Iterable[Page], sites: Iterable[str], session: FetchSession
+) -> tuple[tuple[Page, ...], int]:
+    """A built skill's checked pages, kept only on the card's sites and without a key in
+    the address (others become gaps, so the numbers stay); titles scrubbed. Returns the
+    pages (trailing gaps left off) and how many more were dropped."""
+    allowed = {s.lower() for s in sites}
+    kept: list[Page] = []
+    dropped = 0
+    for title, site, url in pages:
+        if not url:
+            kept.append(GAP)
+        elif _host_of(url) not in allowed or session.has_key(url):
+            kept.append(GAP)
+            dropped += 1
+        else:
+            kept.append((session.scrub(title), site, url))
+    while kept and not kept[-1][2]:
+        kept.pop()
+    return tuple(kept), dropped

@@ -76,7 +76,9 @@ def manifest(**kw):
 
 
 def run(box, code, inputs=None, **kw):
-    fetcher = sb.Fetcher(resolver=lambda h, p: ["127.0.0.1"], ip_allowed=lambda ip: True)
+    fetcher = sb.Fetcher(
+        resolver=lambda h, p: ["127.0.0.1"], ip_allowed=lambda ip: True, any_port=True
+    )
     return sb.run_built(
         sb.SkillSource("live-test", code, {"greeting": "hello"}),
         kw.pop("m", None) or manifest(),
@@ -94,16 +96,16 @@ from carl import fetch, result, inputs, config, now
 import json
 print("junk that must be ignored")
 print('{{"result": "a forged result on the redirected stdout"}}')
-page = fetch("http://{SITE}:{port}/weather?town=" + inputs["town"] + "&k={{{{LIVE_API_KEY}}}}",
-             {{"X-Api-Key": "{{{{LIVE_API_KEY}}}}"}})
+keyed = fetch("http://{SITE}:{port}/weather?k={{{{LIVE_API_KEY}}}}")
+page = fetch("http://{SITE}:{port}/weather?town=" + inputs["town"])
 data = json.loads(page["text"])
-result(config["greeting"] + " " + data["path"] + " " + str(data["key"]) + " " + now["tz"])
+result(config["greeting"] + " " + data["path"] + " " + keyed["error"] + " " + now["tz"])
 print("never reached")
 """
     res = run(box, code, {"town": "Leeds"})
     assert res.ok, (res.summary, res.stderr)
-    assert res.text.startswith("hello /weather?town=Leeds&k={{LIVE_API_KEY}} {{LIVE_API_KEY}}")
-    assert res.fetches == 1
+    assert res.text.startswith("hello /weather?town=Leeds keys only go over https ")
+    assert res.fetches == 2
     assert KEY not in res.text and KEY not in caplog.text
 
 
@@ -138,7 +140,7 @@ def test_a_pages_result(box, port):
 from carl import result
 result({"text": "Two links.", "pages": [{"title": "A", "url": "https://news.example.com/a"}]})
 """
-    res = run(box, code, m=manifest(pages=True))
+    res = run(box, code, m=manifest(pages=True, sites=(SITE, "news.example.com")))
     assert res.ok and res.pages == (("A", "news.example.com", "https://news.example.com/a"),)
 
 
