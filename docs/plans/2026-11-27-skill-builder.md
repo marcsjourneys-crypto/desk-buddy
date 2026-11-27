@@ -63,6 +63,11 @@ The runner starts a built skill as `[python, "-I", "-B", "-s", <guard.py>, <fold
    - `subprocess.Popen`, `os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn`, `os.startfile`, `os.kill`, `os.remove`, `os.rename`, `os.rmdir`, `os.mkdir`, `shutil.*`, `ctypes.*`, `winreg.*`, `import` of `socket`'s raw helpers is fine (urllib needs them) but `ctypes`, `_winapi`, `_ctypes`, `msvcrt`, `subprocess`, `multiprocessing` imports are refused.
 4. Runs `main.py` with `runpy.run_path(..., run_name="__main__")`.
 
+From the Task 1 review (2026-11-27):
+- **Only public addresses:** the `getaddrinfo` wrapper records (and `connect` allows) only resolved addresses that are public (the same loopback, private, link-local, reserved, multicast and unspecified rules as `is_public_host`), so an allowed name that resolves to a private address (`127.0.0.1.nip.io`, DNS rebinding) is still refused.
+- **Trailing dots:** a host is compared after stripping one trailing dot (`api.example.com.` is `api.example.com`).
+- **Keys never overwrite:** a declared key is loaded from `.env` only if the variable isn't already set (the manifest already refuses names used by Windows, Python or CARL).
+
 A refusal ends the run with a non-zero exit; the runner's result says `failed (blocked: <kind>)` (the guard prints one line `CARL-GUARD: <kind> <target>` to stderr; the runner reads only that marker, the target is a host or a path, and it is logged; the model gets it during Try so it can fix the draft).
 
 The runner also runs `check_code` on `main.py` and checks the file list before every built run; a failure is `failed: not allowed (<first problem>)` and nothing starts.
