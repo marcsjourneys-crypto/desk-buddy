@@ -1541,9 +1541,10 @@
   // maths, edited here and saved as a whole library (one PUT). Unsaved edits stay per
   // expression, in memory only, until Save or Revert (switching expressions or tabs keeps
   // them). Names are lowercase letters; hints are the user's text, shown as text only.
+  // The pure parts (the merge, the error routing, the preview queue) are in eyes_tab.js.
+  const { clone, canon, isDirty, routeErrors, mergeItems, createPreview } = CarlEyesTab;
   const NAME_RULE = /^[a-z]{2,20}$/; // expressions._NAME
-  const PREVIEW_MS = 100; // Show on robot: at most 10 previews a second from this page
-  const PREVIEW_QUIET_MS = 1000; // a non-preview look this long after our last preview: ended
+  const REQUEST_MS = 5000; // a preview or a stop that takes longer is given up
   const KINDS = ["shape", "thinking", "surprised", "excited"];
   const KIND_LABELS = {
     shape: "Shape",
@@ -1582,27 +1583,24 @@
     thumb: null, // the selected thumbnail's Animator; the others are still frames
     deleteTimer: null,
   };
-  const preview = {
-    on: false,
-    busy: false, // a preview request is on its way
-    again: false, // an edit came while it was: send the newest when it's done
-    lastSent: -Infinity,
-    timer: null,
-    queue: Promise.resolve(), // previews and stops go out in order
-  };
+  // Show on robot: previews and stops in order, at most 10 previews a second.
+  const preview = createPreview({
+    api,
+    now: () => performance.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    timeout: () => (typeof AbortSignal.timeout === "function" ? { signal: AbortSignal.timeout(REQUEST_MS) } : {}),
+    look: () => {
+      const item = selectedItem();
+      return item ? clone(item.draft.look) : null;
+    },
+    onOk: previewOk,
+    onError: previewFailed,
+  });
 
-  function clone(value) {
-    return JSON.parse(JSON.stringify(value));
-  }
-
-  // Key order doesn't matter: the page builds looks in its own order, the server in its.
-  function canon(value) {
-    if (Array.isArray(value)) return `[${value.map(canon).join(",")}]`;
-    if (value && typeof value === "object") {
-      const keys = Object.keys(value).sort();
-      return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(value[k])}`).join(",")}}`;
-    }
-    return JSON.stringify(value);
+  function newKey() {
+    ex.added += 1;
+    return `new:${ex.added}`;
   }
 
   function exItem(key) {
@@ -1615,10 +1613,6 @@
 
   function isBuiltin(item) {
     return Boolean(ex.view && item.saved && ex.view.builtins.includes(item.saved.name));
-  }
-
-  function isDirty(item) {
-    return item.saved === null || canon(item.draft) !== canon(item.base);
   }
 
   function eyesShown() {
@@ -1645,28 +1639,14 @@
     ex.thumb = null;
   }
 
-  // A fresh view from the server. Saved entries are taken as they are now, except those
-  // with unsaved edits here, which keep their draft (Revert then goes to the new one).
-  // Entries added on this page and not saved yet stay at the end.
+  // A fresh view from the server, keeping this page's unsaved edits (mergeItems).
   function setEyesView(view) {
     ex.view = view;
     setBanner("expressions", view.error || null);
-    const old = new Map(ex.items.map((item) => [item.key, item]));
-    const items = [];
-    for (const entry of view.library.expressions) {
-      const prior = old.get(entry.name);
-      old.delete(entry.name);
-      if (prior && prior.saved !== null && isDirty(prior)) {
-        prior.saved = entry;
-        prior.base = entry;
-        items.push(prior);
-      } else {
-        items.push({ key: entry.name, saved: entry, base: entry, draft: clone(entry), stash: null });
-      }
-    }
-    for (const item of old.values()) if (item.saved === null) items.push(item);
-    ex.items = items;
-    if (!selectedItem()) ex.selected = items.length ? items[0].key : null;
+    const selected = selectedItem();
+    ex.items = mergeItems(ex.items, view.library.expressions, newKey);
+    if (selected && ex.items.includes(selected)) ex.selected = selected.key; // re-keyed
+    if (!selectedItem()) ex.selected = ex.items.length ? ex.items[0].key : null;
     renderEyes();
   }
 
@@ -2005,18 +1985,11 @@
   // (or "look", for a preview) and a field shown here goes under that field; the rest
   // go in the general line.
   function showEyesErrors(errors, prefix, fallback) {
-    const general = [];
-    for (const text of errors) {
-      const cut = text.indexOf(": ");
-      const where = cut > 0 ? text.slice(0, cut) : "";
-      const field = where.startsWith(`${prefix} `) ? where.slice(prefix.length + 1) : null;
-      const msg = field !== null ? ex.fields.get(field) : undefined;
-      if (msg) {
-        msg.textContent = msg.textContent ? `${msg.textContent} ${text}` : text;
-        msg.className = "msg error";
-      } else {
-        general.push(text);
-      }
+    const { fields, general } = routeErrors(errors, prefix, (field) => ex.fields.has(field));
+    for (const [field, texts] of fields) {
+      const msg = ex.fields.get(field);
+      msg.textContent = [msg.textContent, ...texts].filter(Boolean).join(" ");
+      msg.className = "msg error";
     }
     const line = $("eyes-msg");
     line.textContent = general.length ? general.join(" ") : fallback;
@@ -2037,14 +2010,28 @@
     $("eyes-msg").className = "msg";
   }
 
-  // One change to the whole library; `done(view)` runs before the view is shown. A save
-  // that went through but couldn't send the view back ({ok, saved}) loads it again.
+  // One change to the whole library, with the version this page last read: a change
+  // made in another tab since is refused (409), and the page reloads the library,
+  // keeping its drafts. `done(view)` runs before the view is shown. A save that went
+  // through but couldn't send the view back ({ok, saved}) loads it again.
   async function putLibrary(body, done) {
     ex.busy = true;
     const item = selectedItem();
     if (item) updateEditorButtons(item);
     try {
-      let view = await api("PUT", "/api/expressions", body);
+      let view;
+      try {
+        view = await api("PUT", "/api/expressions", { ...body, version: ex.view.version });
+      } catch (error) {
+        if (error.status === 409) {
+          try {
+            setEyesView(await api("GET", "/api/expressions"));
+          } catch (_) {
+            // the message still says what happened; the next load brings it back
+          }
+        }
+        throw error;
+      }
       if (!view || !view.library) view = await api("GET", "/api/expressions");
       if (done) done(view);
       setEyesView(view);
@@ -2070,16 +2057,25 @@
       return;
     }
     // The saved library with this one expression's draft in its place (other drafts
-    // stay unsaved).
+    // stay unsaved). `sent` is what goes: edits made while the save runs aren't in it.
+    const sent = clone(d);
     const expressions = [];
     for (const other of ex.items) {
-      if (other === item) expressions.push(clone(d));
+      if (other === item) expressions.push(sent);
       else if (other.saved) expressions.push(other.saved);
     }
     try {
       await putLibrary({ expressions, states: ex.view.library.states }, () => {
-        ex.items = ex.items.filter((other) => other !== item); // its draft is saved now
-        ex.selected = d.name;
+        if (canon(item.draft) === canon(sent)) {
+          ex.items = ex.items.filter((other) => other !== item); // its draft is saved now
+        } else {
+          // Edited during the save: keep the newer edits, under the saved name, so the
+          // merge keeps them as unsaved changes to it.
+          item.key = sent.name;
+          item.saved = sent;
+          item.base = sent;
+        }
+        ex.selected = sent.name;
       });
       eyesSaved("Saved: the eyes use it at once, and CARL's tags from the next question.");
     } catch (error) {
@@ -2193,9 +2189,8 @@
     // It starts as a copy of the look in the editor.
     const from = selectedItem() || exItem("neutral");
     const look = from ? clone(from.draft.look) : clone(CarlEyes.ASLEEP);
-    ex.added += 1;
     const base = { name, hint: "", usable: true, look };
-    const item = { key: `new:${ex.added}`, saved: null, base, draft: clone(base), stash: null };
+    const item = { key: newKey(), saved: null, base, draft: clone(base), stash: null };
     ex.items.push(item);
     ex.selected = item.key;
     input.value = "";
@@ -2217,86 +2212,49 @@
     msg.dataset.robot = robot || "";
   }
 
+  const PREVIEW_ON = "On: edits show on the robot while CARL is idle.";
+
   function previewOn() {
-    preview.on = true;
-    preview.lastSent = -Infinity;
     $("eyes-robot").checked = true;
-    setPreviewMsg("On: edits show on the robot while CARL is idle.", false);
-    queuePreview();
+    setPreviewMsg(PREVIEW_ON, false);
+    preview.start();
   }
 
-  // `stop`: ask the server to put the real look back (not needed when it ended there).
-  function previewOff(message, stop) {
-    if (!preview.on) return;
-    preview.on = false;
-    preview.again = false;
-    if (preview.timer !== null) clearTimeout(preview.timer);
-    preview.timer = null;
+  // `stop`: queue a stop behind any preview on its way (not needed when the server
+  // ended it); `now`: also send one at once, keepalive (the page is hiding or going).
+  function previewOff(message, stop, now = false) {
+    if (!preview.off(stop, now)) return;
     $("eyes-robot").checked = false;
     setPreviewMsg(message, false);
-    if (stop) {
-      preview.queue = preview.queue.then(() => api("POST", "/api/expressions/preview/stop").catch(() => {}));
-    }
   }
 
-  // The page is going away: stop at once, not behind the queue (keepalive: it still goes).
+  // The page is going away: only the stop sent at once (keepalive: it still goes).
   function stopPreviewNow() {
-    if (!preview.on) return;
-    preview.on = false;
-    api("POST", "/api/expressions/preview/stop", undefined, { keepalive: true }).catch(() => {});
+    if (!preview.off(false, true)) return;
+    $("eyes-robot").checked = false;
   }
 
-  // At most one preview every 100 ms, and one request at a time: the newest edit wins.
+  // After an edit: the newest look, at most 10 a second (eyes_tab.js).
   function queuePreview() {
-    if (!preview.on || preview.timer !== null) return;
-    const wait = PREVIEW_MS - (performance.now() - preview.lastSent);
-    if (wait <= 0) sendPreview();
-    else {
-      preview.timer = setTimeout(() => {
-        preview.timer = null;
-        sendPreview();
-      }, wait);
-    }
+    preview.edited();
   }
 
-  function sendPreview() {
-    const item = selectedItem();
-    if (!preview.on || !item) return;
-    if (preview.busy) {
-      preview.again = true;
-      return;
-    }
-    preview.busy = true;
-    preview.lastSent = performance.now();
-    const look = clone(item.draft.look);
-    preview.queue = preview.queue.then(async () => {
-      try {
-        await api("POST", "/api/expressions/preview", { look });
-        if (preview.on && $("eyes-robot-msg").className.includes("error")) {
-          setPreviewMsg("On: edits show on the robot while CARL is idle.", false);
-        }
-      } catch (error) {
-        if (!preview.on) return;
-        if (error.status === 409) previewOff(error.message, false);
-        else if (error.data && Array.isArray(error.data.errors)) {
-          setPreviewMsg("Not shown on the robot: fix the values marked below.", true);
-          showEyesErrors(error.data.errors, "look", "Not shown on the robot.");
-        } else setPreviewMsg(error.message, true);
-      } finally {
-        preview.busy = false;
-        if (preview.again) {
-          preview.again = false;
-          queuePreview();
-        }
-      }
-    });
+  function previewOk() {
+    if (preview.on && $("eyes-robot-msg").className.includes("error")) setPreviewMsg(PREVIEW_ON, false);
+  }
+
+  function previewFailed(error) {
+    if (error.status === 409) previewOff(error.message, false);
+    else if (error.data && Array.isArray(error.data.errors)) {
+      setPreviewMsg("Not shown on the robot: fix the values marked below.", true);
+      showEyesErrors(error.data.errors, "look", "Not shown on the robot.");
+    } else setPreviewMsg(error.message, true);
   }
 
   // Another page's socket closing, a wake, the 60 s cap: the server ended the preview
-  // and says so with a look that isn't one. Ours if we sent nothing for a second.
+  // and says so with a look that isn't one (ignored while a stop of ours is answered).
   function eyesLookEvent(event) {
-    if (event.preview !== false || !preview.on) return;
-    if (performance.now() - preview.lastSent > PREVIEW_QUIET_MS) previewOff("Preview ended", false);
+    if (preview.ended(event)) previewOff("Preview ended.", false);
   }
 
   // A robot came or went: only whether it takes looks; the library isn't reloaded.
@@ -2316,7 +2274,7 @@
     else previewOff("", true);
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") previewOff("Stopped: the page was hidden.", true);
+    if (document.visibilityState === "hidden") previewOff("Stopped: the page was hidden.", true, true);
   });
   window.addEventListener("pagehide", stopPreviewNow);
 

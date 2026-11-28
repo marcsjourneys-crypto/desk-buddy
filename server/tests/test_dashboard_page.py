@@ -9,11 +9,12 @@ HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 CSS = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
 EYES = (STATIC_DIR / "eyes.js").read_text(encoding="utf-8")
+TAB = (STATIC_DIR / "eyes_tab.js").read_text(encoding="utf-8")
 END = "\n  }\n"  # the end of a function inside app.js's IIFE
 
 
 def test_no_outside_urls_anywhere():
-    for text in (HTML, JS, CSS, EYES):
+    for text in (HTML, JS, CSS, EYES, TAB):
         assert not re.search(
             r"(https?:)?//(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)[\w.-]+\.\w", text
         )
@@ -514,38 +515,59 @@ def test_thumbnails_are_still_frames_except_the_selected_one():
 def test_unsaved_edits_are_kept_per_expression_and_marked_with_a_dot():
     assert "thumb.dot.hidden = !isDirty(item)" in _fn("edited")
     assert 'class: "dot"' in _fn("renderExpressionList")
-    # A fresh view keeps a saved entry's draft while it has unsaved edits.
-    view = _fn("setEyesView")
-    assert "isDirty(prior)" in view and "prior.base = entry" in view
-    assert "item.saved === null" in view  # added here, not saved yet: kept
-    # Save sends the saved library with only this expression's draft.
+    # A fresh view keeps drafts with unsaved edits (eyes_tab.js mergeItems; run in node
+    # by test_dashboard_page_node.py).
+    assert "mergeItems(ex.items, view.library.expressions, newKey)" in _fn("setEyesView")
+    # Save sends the saved library with only this expression's draft, as it was sent.
     save = _fn("saveExpression")
-    assert "if (other === item) expressions.push(clone(d))" in save
+    assert "const sent = clone(d)" in save
+    assert "if (other === item) expressions.push(sent)" in save
     assert "else if (other.saved) expressions.push(other.saved)" in save
+    # Edits made during the save are kept, under the saved name.
+    assert "canon(item.draft) === canon(sent)" in save and "item.key = sent.name" in save
+    assert "ex.selected = sent.name" in save
     assert "item.draft = clone(item.base)" in _fn("revertExpression")
+
+
+def test_every_put_sends_the_version_and_a_409_reloads_keeping_the_drafts():
+    put = _fn("putLibrary")
+    assert "{ ...body, version: ex.view.version }" in put
+    assert "error.status === 409" in put
+    assert 'setEyesView(await api("GET", "/api/expressions"))' in put
+    # The resets are DELETEs, with no version.
+    assert 'api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`)' in JS
 
 
 def test_every_eyes_request_goes_through_api_with_the_token():
     for call in (
         'api("GET", "/api/expressions")',
-        'api("PUT", "/api/expressions", body)',
+        'api("PUT", "/api/expressions", { ...body, version: ex.view.version })',
         'api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`)',
-        'api("POST", "/api/expressions/preview", { look })',
-        'api("POST", "/api/expressions/preview/stop")',
-        'api("POST", "/api/expressions/preview/stop", undefined, { keepalive: true })',
     ):
         assert call in JS, call
+    # The preview queue gets app.js's api() (which sets the token) and nothing else.
+    assert "createPreview({\n    api," in JS
+    assert 'deps.api("POST", PREVIEW_PATH, { look }, options({}))' in TAB
+    assert '.api("POST", STOP_PATH, undefined, options(extra))' in TAB
+    assert "stopRequest({ keepalive: true })" in TAB
+    assert 'PREVIEW_PATH = "/api/expressions/preview"' in TAB
+    assert 'STOP_PATH = "/api/expressions/preview/stop"' in TAB
+    # Both time out after 5 s.
+    assert "AbortSignal.timeout(REQUEST_MS)" in JS and "const REQUEST_MS = 5000" in JS
     assert JS.count("fetch(") == 1 and 'headers: { "X-CARL-Token": TOKEN }' in JS
+    assert "fetch(" not in TAB and "fetch(" not in EYES
 
 
 def test_errors_go_under_their_field_by_the_where_prefix_and_the_rest_in_one_line():
     show = _fn("showEyesErrors")
-    assert 'text.indexOf(": ")' in show
-    assert "where.startsWith(`${prefix} `)" in show and "ex.fields.get(field)" in show
-    assert "general.push(text)" in show and 'general.join(" ")' in show
+    assert "routeErrors(errors, prefix, (field) => ex.fields.has(field))" in show
+    assert 'general.join(" ")' in show
+    route = TAB.split("function routeErrors(", 1)[1].split(END, 1)[0]
+    assert 'text.indexOf(": ")' in route and "where.startsWith(`${prefix} `)" in route
+    assert "general.push(text)" in route
     assert 'eyesFailed(error, d.name, "Not saved: see above.")' in _fn("saveExpression")
     # A preview's errors start with "look".
-    assert 'showEyesErrors(error.data.errors, "look"' in _fn("sendPreview")
+    assert 'showEyesErrors(error.data.errors, "look"' in _fn("previewFailed")
     # The field keys match the server's wording: "left radius", "anim detail", "hint".
     assert "`${side} ${f}`" in _fn("paramRows")
     editor = _fn("renderEditor")
@@ -554,11 +576,12 @@ def test_errors_go_under_their_field_by_the_where_prefix_and_the_rest_in_one_lin
 
 
 def test_previews_are_throttled_to_ten_a_second_one_at_a_time():
-    assert "const PREVIEW_MS = 100" in JS
-    queue = _fn("queuePreview")
-    assert "PREVIEW_MS - (performance.now() - preview.lastSent)" in queue and "setTimeout(" in queue
-    send = _fn("sendPreview")
-    assert "preview.again = true" in send and "preview.queue = preview.queue.then(" in send
+    # The behaviour is run in node (test_dashboard_page_node.py); here, the wiring.
+    assert "const PREVIEW_MS = 100" in TAB
+    assert "PREVIEW_MS - (deps.now() - s.lastSent)" in TAB
+    assert "s.again = true" in TAB and "s.queue = s.queue.then(" in TAB
+    assert "if (gen !== s.gen) return; // a stop came after it was queued" in TAB
+    assert "preview.edited()" in _fn("queuePreview")
     assert "queuePreview()" in _fn("edited")
 
 
@@ -566,25 +589,44 @@ def test_every_preview_release_trigger_is_listened_to():
     # The switch going off, the page hiding, leaving the tab, pagehide and the socket.
     assert 'else previewOff("", true)' in JS[JS.index('$("eyes-robot").addEventListener') :]
     hidden = JS[JS.rindex('document.addEventListener("visibilitychange"') :].split("});", 1)[0]
-    assert "previewOff(" in hidden and '"hidden"' in hidden
+    # Hidden: the ordered stop and one at once (keepalive).
+    assert 'previewOff("Stopped: the page was hidden.", true, true)' in hidden
+    assert '"hidden"' in hidden
     assert 'previewOff("", true)' in _fn("leaveEyes")
     assert 'window.addEventListener("pagehide", stopPreviewNow)' in JS
     now = _fn("stopPreviewNow")
-    assert "keepalive: true" in now and "preview.queue" not in now
+    assert "preview.off(false, true)" in now and '$("eyes-robot").checked = false' in now
     close = JS[JS.index('socket.addEventListener("close"') :].split("});", 1)[0]
     assert "previewOff(" in close
-    off = _fn("previewOff")
-    assert '"/api/expressions/preview/stop"' in off and "if (stop)" in off
+    assert "preview.off(stop, now)" in _fn("previewOff")
+    off = TAB.split("    function off(", 1)[1].split("\n    }\n", 1)[0]
+    for part in (
+        "s.gen += 1",
+        "clearTimer()",
+        "if (ordered)",
+        "if (now) stopRequest({ keepalive: true })",
+    ):
+        assert part in off, part
 
 
 def test_a_refused_or_ended_preview_turns_the_switch_off():
-    send = _fn("sendPreview")
-    assert "error.status === 409" in send and "previewOff(error.message, false)" in send
+    failed = _fn("previewFailed")
+    assert "error.status === 409" in failed and "previewOff(error.message, false)" in failed
     ended = _fn("eyesLookEvent")
-    assert "event.preview !== false" in ended and "PREVIEW_QUIET_MS" in ended
-    assert 'previewOff("Preview ended", false)' in ended
-    assert "const PREVIEW_QUIET_MS = 1000" in JS
+    assert "preview.ended(event)" in ended and 'previewOff("Preview ended.", false)' in ended
+    # Ended: not a preview, while on, and no stop of ours outstanding.
+    assert "event.preview === false && s.on && s.stops === 0" in TAB
+    assert "PREVIEW_QUIET_MS" not in JS
     assert "eyesLookEvent(event)" in JS.split('case "look":', 1)[1].split("break;", 1)[0]
+
+
+def test_eyes_tab_js_is_served_before_app_js_and_never_touches_the_page():
+    assert STATIC_FILES["eyes_tab.js"].startswith("text/javascript")
+    tab = HTML.index('<script src="/static/eyes_tab.js" defer></script>')
+    assert tab < HTML.index('<script src="/static/app.js" defer></script>')
+    assert "window.CarlEyesTab" in TAB
+    for sink in ("document", "innerHTML", "eval(", "Function(", "fetch(", "localStorage"):
+        assert sink not in TAB, sink
 
 
 def test_the_eyes_tab_renders_text_only():

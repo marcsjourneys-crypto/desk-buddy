@@ -391,7 +391,7 @@ button[hidden] { display: none; }
 .switch { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .eye-field {
   display: grid;
-  grid-template-columns: 140px minmax(100px, 1fr) 84px 90px;
+  grid-template-columns: minmax(90px, 140px) minmax(100px, 1fr) 84px 90px;
   gap: 2px 10px;
   align-items: center;
   padding: 3px 0;
@@ -410,6 +410,8 @@ button[hidden] { display: none; }
 
 @media (max-width: 800px) {
   .eyes-layout { grid-template-columns: 1fr; }
+  #tab-eyes .row { flex-wrap: wrap; }
+  #eyes-add-row input { min-width: 0; }
   .eye-field { grid-template-columns: 1fr 84px; }
   .eye-field .label, .eye-field input[type="range"], .eye-field .msg,
   .eye-field.wide > :nth-child(2) { grid-column: 1 / -1; }

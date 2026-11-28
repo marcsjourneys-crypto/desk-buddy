@@ -40,7 +40,12 @@ from desk_buddy import skills_setup
 from desk_buddy.apps_store import AppsStore, ListError
 from desk_buddy.config import ConfigError, Settings
 from desk_buddy.events import EventBus
-from desk_buddy.expressions import BUILTIN_NAMES, ExpressionStore, check_look
+from desk_buddy.expressions import (
+    BUILTIN_NAMES,
+    ExpressionsChanged,
+    ExpressionStore,
+    check_look,
+)
 from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.server import RunningServer, ServerStartError, start_server
@@ -56,6 +61,7 @@ STATIC_DIR = Path(__file__).with_name("dashboard_static")
 STATIC_FILES = {
     "app.js": "text/javascript; charset=utf-8",
     "eyes.js": "text/javascript; charset=utf-8",
+    "eyes_tab.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 TOKEN_PLACEHOLDER = "__CARL_TOKEN__"
@@ -309,8 +315,16 @@ def create_dashboard(
             return no_expressions()
         if isinstance(body, Response):
             return body
+        # The version the page read: a change from another tab since then is refused.
+        version = body.pop("version", None)
+        if version is not None and not isinstance(version, str):
+            return JSONResponse({"errors": ["version: must be text."]}, status_code=400)
         try:
-            _, errors = await asyncio.to_thread(expressions.update, body)
+            _, errors = await asyncio.to_thread(expressions.update, body, version)
+        except ExpressionsChanged:
+            return JSONResponse(
+                {"error": "The expressions changed in another tab; reloaded."}, status_code=409
+            )
         except OSError as exc:
             return _store_failed(exc)
         if errors:

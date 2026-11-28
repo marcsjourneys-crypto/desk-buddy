@@ -15,6 +15,7 @@ skipped and listed in view()["invalid"]; a save replaces the whole library atomi
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -520,6 +521,17 @@ def check_library(raw: Any) -> tuple[Library | None, list[str]]:
     return Library(_ordered(entries), states), []
 
 
+def library_version(lib: Library) -> str:
+    """A version for the page's lost-update check: the sha256 of the canonical library
+    (the same contents give the same version, after a restart too)."""
+    text = json.dumps(lib.to_json(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+class ExpressionsChanged(Exception):
+    """update(expected_version=...) found a newer library: nothing was saved."""
+
+
 def usable_names(lib: Library) -> list[str]:
     """The emotion tags CARL may use, in order."""
     return [e.name for e in lib.expressions if e.usable]
@@ -635,15 +647,26 @@ class ExpressionStore:
             "ranges": {key: list(r) for key, r in RANGES.items()},
             "builtins": list(BUILTIN_NAMES),
             "limit": MAX_EXPRESSIONS,
+            "version": library_version(lib),
         }
 
-    def update(self, raw: Any) -> tuple[Library | None, list[str]]:
+    def update(
+        self, raw: Any, expected_version: str | None = None
+    ) -> tuple[Library | None, list[str]]:
         """Replaces the whole library, all or nothing. Leaving an expression out deletes
-        it (refused for a built-in, or one a state uses)."""
+        it (refused for a built-in, or one a state uses). With `expected_version` (from
+        view()), raises ExpressionsChanged and saves nothing if the library has changed
+        since: checked and saved under the store's lock, so no other change slips in."""
         lib, errors = check_library(raw)
         if lib is None:
             return None, errors
-        return self._replace(lambda _old: lib), []
+
+        def make(old: Library) -> Library:
+            if expected_version is not None and library_version(old) != expected_version:
+                raise ExpressionsChanged
+            return lib
+
+        return self._replace(make), []
 
     def reset(self, name: str) -> Library:
         """One built-in back to its default (KeyError for any other name)."""

@@ -17,6 +17,7 @@ from desk_buddy.expressions import (
     DETAIL_DEFAULTS,
     MAX_EXPRESSIONS,
     RANGES,
+    ExpressionsChanged,
     ExpressionStore,
     Library,
     Params,
@@ -25,6 +26,7 @@ from desk_buddy.expressions import (
     default_library,
     expressions_path,
     hints,
+    library_version,
     lid_points,
     resolve,
     usable_names,
@@ -610,6 +612,41 @@ def test_update_is_all_or_nothing(store, path):
     assert errors == ["zany ms: must be from 0 to 2000."]
     assert path.read_text(encoding="utf-8") == before
     assert "smug" in usable_names(store.current())
+
+
+def test_the_view_has_a_version_that_follows_the_library(store, path):
+    v1 = store.view()["version"]
+    assert isinstance(v1, str) and len(v1) == 64  # a sha256 of the canonical library
+    assert v1 == library_version(store.current())
+    assert ExpressionStore(path).view()["version"] == v1  # the same library, the same version
+    store.update(library_json(entry("smug")))
+    v2 = store.view()["version"]
+    assert v2 != v1
+    store.update(library_json())
+    assert store.view()["version"] == v1  # back to the same contents
+
+
+def test_update_with_the_expected_version_saves(store, path):
+    version = store.view()["version"]
+    lib, errors = store.update(library_json(entry("smug")), expected_version=version)
+    assert errors == [] and lib is not None and lib.get("smug") is not None
+
+
+def test_update_with_a_stale_version_saves_nothing(store, path):
+    stale = store.view()["version"]
+    store.update(library_json(entry("smug")))
+    before = path.read_text(encoding="utf-8")
+    calls = []
+    store.on_change.append(lambda old, new: calls.append(new))
+    with pytest.raises(ExpressionsChanged):
+        store.update(library_json(entry("zany")), expected_version=stale)
+    assert path.read_text(encoding="utf-8") == before
+    assert store.current().get("zany") is None and calls == []
+
+
+def test_a_bad_library_is_reported_before_the_version(store):
+    lib, errors = store.update(library_json(entry("zany", shape(ms=5000))), expected_version="x")
+    assert lib is None and errors == ["zany ms: must be from 0 to 2000."]
 
 
 def test_a_failed_write_keeps_the_old_library(store, path, monkeypatch):

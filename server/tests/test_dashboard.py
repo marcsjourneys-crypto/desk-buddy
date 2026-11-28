@@ -1124,6 +1124,55 @@ def test_expressions_put_then_get_round_trip(tmp_path):
     assert json.loads((tmp_path / "expressions.json").read_text(encoding="utf-8")) == lib
 
 
+def test_a_put_with_a_stale_version_is_a_409_and_saves_nothing(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            view = json.loads(body)
+            stale = view["version"]
+            # This tab saves with the version it read: fine, and the version moves on.
+            mine = {**with_smug(view["library"]), "version": stale}
+            status, _, body = await call(
+                "PUT", d.base + "/api/expressions", body=mine, headers=change_headers(d)
+            )
+            assert status == 200, body
+            assert json.loads(body)["version"] != stale
+            # Another tab still holds the old version: refused, nothing saved.
+            theirs = {**view["library"], "version": stale}
+            theirs["expressions"][1]["hint"] = "lost update"
+            status, _, body = await call(
+                "PUT", d.base + "/api/expressions", body=theirs, headers=change_headers(d)
+            )
+            return status, json.loads(body)
+
+    status, body = asyncio.run(run())
+    assert status == 409
+    assert body == {"error": "The expressions changed in another tab; reloaded."}
+    assert store.current().get("smug") is not None
+    assert store.current().get("happy").hint == "good news, jokes, warmth"
+
+
+def test_a_put_without_a_version_still_saves_and_a_bad_version_is_a_400(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            lib = with_smug(default_library().to_json())
+            ok = await call("PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d))
+            bad = await call(
+                "PUT",
+                d.base + "/api/expressions",
+                body={**lib, "version": 7},
+                headers=change_headers(d),
+            )
+            return ok[0], bad[0], json.loads(bad[2])
+
+    ok, bad, body = asyncio.run(run())
+    assert ok == 200 and bad == 400 and body["errors"]
+
+
 @pytest.mark.parametrize(
     "body",
     [
