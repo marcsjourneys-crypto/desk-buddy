@@ -18,3 +18,10 @@ on Hugging Face, read 2026-11-26) says:
 ## `morning_brief/`
 
 Saved responses for the morning brief's tests.
+
+## `eye_geometry.json`
+
+Six sample eye looks and their lid points (the firmware's drawLid after fitInSprite), for
+`tests/test_eye_geometry.py`, which checks `expressions.lid_points` and the page's
+`eyes.js` against them. Generated from `expressions.lid_points`; the test's docstring says
+how to make it again.

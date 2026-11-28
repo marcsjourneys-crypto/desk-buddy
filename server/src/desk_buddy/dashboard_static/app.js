@@ -80,67 +80,42 @@
     button.addEventListener("click", () => showTab(button.dataset.tab));
   }
 
-  // ---------------------------------------------------------------- the eye
+  // ---------------------------------------------------------------- the eyes
 
-  // Lids: how far each closes (0 open .. 50 shut); gaze in eye units; pupil scale.
-  const LOOKS = {
-    idle: { top: 8, bottom: 6, x: 0, y: 0, pupil: 1 },
-    listening: { top: 0, bottom: 0, x: 0, y: 0, pupil: 1.3 },
-    thinking: { top: 14, bottom: 4, x: 9, y: -13, pupil: 0.9 },
-    sleep: { top: 47, bottom: 6, x: 0, y: 6, pupil: 0.8 },
-    neutral: { top: 8, bottom: 6, x: 0, y: 0, pupil: 1 },
-    happy: { top: 10, bottom: 24, x: 0, y: -2, pupil: 1.1 },
-    sad: { top: 22, bottom: 4, x: 0, y: 9, pupil: 0.9 },
-    surprised: { top: 0, bottom: 0, x: 0, y: 0, pupil: 1.4 },
-    sleepy: { top: 32, bottom: 8, x: 0, y: 4, pupil: 0.9 },
-    curious: { top: 4, bottom: 4, x: 7, y: -11, pupil: 1.15 },
-  };
-  LOOKS.thinking_emotion = { top: 16, bottom: 4, x: -10, y: -9, pupil: 0.9 };
+  // The server works out the look (look_driver.py) and sends it as a `look` event; eyes.js
+  // draws it with the firmware's maths. Offline, the eyes show the library's asleep look
+  // (or eyes.js's built-in copy, if the server was never reached).
+  const eye = { online: false, asleep: CarlEyes.ASLEEP, looks: 0 };
+  const eyes = new CarlEyes.Animator($("eye-left"), $("eye-right"));
 
-  const eye = { state: "idle", emotion: "neutral", online: false, blinking: false };
-
-  function currentLook() {
-    if (!eye.online) return LOOKS.sleep;
-    if (eye.state === "speaking") {
-      return eye.emotion === "thinking" ? LOOKS.thinking_emotion : LOOKS[eye.emotion] || LOOKS.idle;
-    }
-    return LOOKS[eye.state] || LOOKS.idle;
+  function showLook(look) {
+    eye.looks += 1; // a newer look than any GET still on its way
+    eyes.set(look);
   }
 
-  function drawEye() {
-    const look = currentLook();
-    const top = eye.blinking ? 50 : look.top;
-    const bottom = eye.blinking ? 0 : look.bottom;
-    $("lid-top").style.transform = `translateY(${top}px)`;
-    $("lid-bottom").style.transform = `translateY(${-bottom}px)`;
-    $("gaze").style.transform = `translate(${look.x}px, ${look.y}px)`;
-    $("pupil").style.transform = `scale(${look.pupil})`;
-    $("eye").classList.toggle("speaking", eye.online && eye.state === "speaking");
-  }
-
-  function blink() {
-    if (eye.online && eye.state === "idle" && !eye.blinking) {
-      eye.blinking = true;
-      drawEye();
-      setTimeout(() => {
-        eye.blinking = false;
-        drawEye();
-      }, 140);
+  // The asleep look and the current one, at load and at every reconnect. A look event
+  // that arrives while this is on its way wins over the answer's `current`.
+  async function loadLook() {
+    const seen = eye.looks;
+    try {
+      const view = await api("GET", "/api/expressions");
+      const lib = view && view.library;
+      const asleep = lib && lib.states && lib.expressions.find((e) => e.name === lib.states.asleep);
+      if (asleep && asleep.look) eye.asleep = asleep.look;
+      if (!eye.online) eyes.set(eye.asleep);
+      else if (eye.looks === seen && view.current && view.current.look) showLook(view.current.look);
+    } catch (_) {
+      // keep what we have: offline, the socket's retry brings it back
     }
-    setTimeout(blink, 2500 + Math.random() * 4000);
   }
 
   function setState(name) {
-    eye.state = name;
     $("state").textContent = name;
     $("state").className = `state ${name}`;
-    drawEye();
   }
 
   function setEmotion(name) {
-    eye.emotion = name;
     $("emotion").textContent = name ? `[${name}]` : "";
-    drawEye();
   }
 
   // ---------------------------------------------------------------- live lists
@@ -218,6 +193,9 @@
       case "emotion":
         setEmotion(event.name);
         break;
+      case "look":
+        if (event.look && typeof event.look === "object") showLook(event.look);
+        break;
       case "heard":
         say("you", event.text, `heard in ${ms(event.stt_ms)}`, event.ts);
         break;
@@ -279,8 +257,10 @@
     const conn = $("conn");
     conn.textContent = online ? "live" : "offline, retrying";
     conn.className = `conn ${online ? "on" : "off"}`;
-    if (!online) $("state").textContent = "not connected";
-    drawEye();
+    if (!online) {
+      $("state").textContent = "not connected";
+      eyes.set(eye.asleep);
+    }
   }
 
   function connect() {
@@ -292,6 +272,7 @@
       setOnline(true);
       setControls(true);
       loadStatus();
+      loadLook();
     });
     socket.addEventListener("message", (message) => {
       let event;
@@ -1544,8 +1525,8 @@
 
   setOnline(false);
   showTab(location.hash.slice(1));
+  loadLook(); // the asleep look, even if the event socket never opens
   connect();
-  setTimeout(blink, 3000);
   setInterval(() => {
     if (!document.hidden) loadStatus();
   }, 10000);

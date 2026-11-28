@@ -53,7 +53,11 @@ log = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"
 STATIC_DIR = Path(__file__).with_name("dashboard_static")
-STATIC_FILES = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
+STATIC_FILES = {
+    "app.js": "text/javascript; charset=utf-8",
+    "eyes.js": "text/javascript; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
+}
 TOKEN_PLACEHOLDER = "__CARL_TOKEN__"
 MAX_BODY = 64 * 1024
 CHANGES = ("PUT", "POST", "DELETE", "PATCH")

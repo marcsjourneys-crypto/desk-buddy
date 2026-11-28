@@ -8,11 +8,12 @@ from desk_buddy.dashboard import STATIC_DIR, STATIC_FILES, TOKEN_PLACEHOLDER
 HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 CSS = (STATIC_DIR / "style.css").read_text(encoding="utf-8")
+EYES = (STATIC_DIR / "eyes.js").read_text(encoding="utf-8")
 END = "\n  }\n"  # the end of a function inside app.js's IIFE
 
 
 def test_no_outside_urls_anywhere():
-    for text in (HTML, JS, CSS):
+    for text in (HTML, JS, CSS, EYES):
         assert not re.search(
             r"(https?:)?//(?!127\.0\.0\.1|localhost|www\.w3\.org/2000/svg)[\w.-]+\.\w", text
         )
@@ -42,6 +43,57 @@ def test_the_script_never_renders_text_as_html():
     assert "textContent" in JS
     assert 'setAttribute("style"' not in JS and "setAttribute('style'" not in JS
     assert not re.search(r"\.on[a-z]+\s*=\s*['\"]", JS)  # no handlers built from strings
+
+
+def test_eyes_js_is_a_served_script_loaded_before_app_js():
+    assert STATIC_FILES["eyes.js"].startswith("text/javascript")
+    eyes = HTML.index('<script src="/static/eyes.js" defer></script>')
+    assert eyes < HTML.index('<script src="/static/app.js" defer></script>')
+    assert "window.CarlEyes" in EYES
+    for name in ("drawLook", "lidPoints", "Animator", "ASLEEP"):
+        assert name in EYES.split("window.CarlEyes", 1)[1]
+
+
+def test_eyes_js_never_renders_text_or_builds_code():
+    for sink in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "Function(",
+        'setTimeout("',
+        "fillText",
+        "strokeText",
+    ):
+        assert sink not in EYES
+    assert "setAttribute" not in EYES and ".style" not in EYES  # no inline styles either
+    assert not re.search(r"\.on[a-z]+\s*=", EYES)  # no inline handlers
+    assert "requestAnimationFrame" in EYES and "document.hidden" in EYES
+
+
+def test_the_live_tab_has_two_canvas_eyes_and_the_old_svg_eye_is_gone():
+    assert re.search(r'<canvas id="eye-left" class="eye" width="\d+" height="\d+">', HTML)
+    assert re.search(r'<canvas id="eye-right" class="eye" width="\d+" height="\d+">', HTML)
+    assert "<svg" not in HTML
+    for old in ('id="lid-top"', 'id="lid-bottom"', 'id="gaze"', 'id="pupil"', 'id="iris"'):
+        assert old not in HTML
+    for old in ("const LOOKS", "function drawEye", "function blink", '$("lid-top")'):
+        assert old not in JS
+    for old in (".eye-lid", ".eye-iris", "#gaze", "@keyframes talk"):
+        assert old not in CSS
+
+
+def test_the_look_event_and_the_expressions_get_drive_the_eyes():
+    assert 'new CarlEyes.Animator($("eye-left"), $("eye-right"))' in JS
+    assert 'case "look":' in JS
+    assert '"/api/expressions"' in JS and "view.current" in JS
+    # Offline: the library's asleep look, or eyes.js's own copy when the GET fails.
+    assert "lib.states.asleep" in JS and "CarlEyes.ASLEEP" in JS
+    assert "eyes.set(eye.asleep)" in JS
+    # The state and emotion text still show.
+    assert '$("state").textContent = name' in JS
+    assert '$("emotion").textContent' in JS
 
 
 def test_every_change_sends_the_token_and_reconnects_with_back_off():

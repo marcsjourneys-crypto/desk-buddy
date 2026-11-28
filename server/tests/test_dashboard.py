@@ -138,9 +138,17 @@ def test_the_page_carries_the_token_and_a_strict_policy(tmp_path):
             assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp
             assert headers["x-content-type-options"] == "nosniff"
             assert headers["cache-control"] == "no-store"
-            for name in ("app.js", "style.css"):
-                status, _, _ = await call("GET", f"{d.base}/static/{name}")
+            for name, kind in (
+                ("app.js", "text/javascript"),
+                ("eyes.js", "text/javascript"),
+                ("style.css", "text/css"),
+            ):
+                status, headers, _ = await call("GET", f"{d.base}/static/{name}")
                 assert status == 200
+                assert headers["content-type"].startswith(kind)
+                assert headers["content-security-policy"] == csp  # script-src 'self'
+                assert "script-src 'self';" in csp
+                assert headers["x-content-type-options"] == "nosniff"
             status, _, _ = await call("GET", d.base + "/static/../dashboard.py")
             assert status == 404
 

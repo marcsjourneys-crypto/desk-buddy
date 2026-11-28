@@ -6,26 +6,15 @@
 <meta name="carl-token" content="__CARL_TOKEN__">
 <title>CARL-42</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/eyes.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
 <header class="top">
-  <svg id="eye" class="eye" viewBox="0 0 100 100" role="img" aria-label="CARL's eye">
-    <defs>
-      <clipPath id="eye-clip"><circle cx="50" cy="50" r="44"></circle></clipPath>
-    </defs>
-    <circle class="eye-rim" cx="50" cy="50" r="48"></circle>
-    <g clip-path="url(#eye-clip)">
-      <circle class="eye-white" cx="50" cy="50" r="44"></circle>
-      <g id="gaze">
-        <circle id="iris" class="eye-iris" cx="50" cy="50" r="17"></circle>
-        <circle id="pupil" class="eye-pupil" cx="50" cy="50" r="8"></circle>
-        <circle class="eye-glint" cx="44" cy="43" r="3"></circle>
-      </g>
-      <rect id="lid-top" class="eye-lid" x="0" y="-100" width="100" height="100"></rect>
-      <rect id="lid-bottom" class="eye-lid" x="0" y="100" width="100" height="100"></rect>
-    </g>
-  </svg>
+  <div id="eyes" class="eyes" role="img" aria-label="CARL's eyes">
+    <canvas id="eye-left" class="eye" width="120" height="120"></canvas>
+    <canvas id="eye-right" class="eye" width="120" height="120"></canvas>
+  </div>
   <div class="title">
     <h1>CARL-42</h1>
     <p><span id="state" class="state">connecting</span> <span id="emotion" class="emotion"></span></p>
