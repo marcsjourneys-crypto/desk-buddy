@@ -15,15 +15,14 @@ from datetime import date
 from types import MappingProxyType
 from typing import NamedTuple
 
-from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS
+from desk_buddy.brain.emotion import DEFAULT_EMOTION
 from desk_buddy.brain.memory import CUT_OFF_NOTE_START, INTERRUPTED_NOTE
-from desk_buddy.expressions import BUILTINS, default_library, hints
+from desk_buddy.expressions import default_library, hints
 from desk_buddy.tools.notes import day_heading
 
 # The tag list when none is given: the built-ins' usable expressions and their hints.
+# (test_personality checks these are the seven, and that the examples' tags are built-ins.)
 DEFAULT_HINTS: tuple[tuple[str, str], ...] = tuple(hints(default_library()))
-assert tuple(name for name, _ in DEFAULT_HINTS) == EMOTIONS
-assert {"curious", DEFAULT_EMOTION} <= {e.name for e in BUILTINS}  # the examples' tags
 
 
 class Line(NamedTuple):

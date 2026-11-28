@@ -264,6 +264,15 @@ def test_unlisted_built_ins_are_not_in_the_tag_sentence():
             assert f"[{e}]" not in sentence
 
 
+def test_the_default_hints_are_the_seven_and_the_examples_tags_are_built_ins():
+    from desk_buddy.brain.emotion import DEFAULT_EMOTION
+    from desk_buddy.brain.personality import DEFAULT_HINTS
+    from desk_buddy.expressions import BUILTINS
+
+    assert tuple(name for name, _ in DEFAULT_HINTS) == EMOTIONS
+    assert {"curious", DEFAULT_EMOTION} <= {e.name for e in BUILTINS}
+
+
 def test_an_empty_hint_list_falls_back_to_the_built_ins():
     assert system_prompt(2, hints=[]) == system_prompt(2)
 

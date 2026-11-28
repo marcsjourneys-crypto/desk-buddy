@@ -146,7 +146,10 @@ def test_a_corrupt_file_falls_back_to_defaults_with_a_banner(tmp_path):
     assert store.current() == Personality()
 
 
-def test_bad_values_in_the_file_are_skipped(tmp_path):
+@pytest.mark.parametrize("emotion", [42, "Furious1", "a" * 21, "x", "", None, "Happy"])
+def test_bad_values_in_the_file_are_skipped(tmp_path, emotion):
+    # A malformed emotion is refused at load; a well-formed name that isn't in the
+    # library (a deleted expression) is not: it's spoken with neutral (below).
     path = tmp_path / "personality.json"
     path.write_text(
         json.dumps(
@@ -154,7 +157,7 @@ def test_bad_values_in_the_file_are_skipped(tmp_path):
                 "character": "You are {bad}",
                 "lines": {
                     "greeting": {"text": "Hello.", "emotion": "happy"},
-                    "farewell": {"text": "Bye.", "emotion": "furious"},
+                    "farewell": {"text": "Bye.", "emotion": emotion},
                     "nope": {"text": "x", "emotion": "happy"},
                 },
             }
@@ -166,7 +169,7 @@ def test_bad_values_in_the_file_are_skipped(tmp_path):
     assert p.character == DEFAULT_CHARACTER
     assert p.line("greeting").text == "Hello."
     assert p.line("farewell") == DEFAULT_LINES["farewell"]
-    assert store.error
+    assert store.error and "farewell" in store.error
 
 
 def test_the_view_shows_values_defaults_and_what_is_custom(store):
@@ -194,14 +197,14 @@ def test_the_view_shows_values_defaults_and_what_is_custom(store):
 
 
 class Names:
-    """The library's names as a test changes them: usable ones, and every one."""
+    """The library's usable names, as a test changes them."""
 
-    def __init__(self, usable, known=()):
-        self.usable, self.known = list(usable), list(known)
+    def __init__(self, usable):
+        self.usable = list(usable)
 
 
 def library_store(path, names):
-    return PersonalityStore(path, names=lambda: names.usable, known=lambda: names.known)
+    return PersonalityStore(path, names=lambda: names.usable)
 
 
 def test_the_view_lists_the_usable_names(tmp_path):
@@ -221,7 +224,7 @@ def test_a_line_can_use_a_usable_custom_expression(tmp_path):
 
 
 def test_saving_a_line_with_an_unusable_emotion_is_refused(tmp_path):
-    names = Names(["neutral", "smug"], known=[*EMOTIONS, "smug"])
+    names = Names(["neutral", "smug"])
     store = library_store(tmp_path / "p.json", names)
     p, errors = store.update({"lines": {"greeting": {"text": "Hi.", "emotion": "happy"}}})
     assert p is None
@@ -230,7 +233,7 @@ def test_saving_a_line_with_an_unusable_emotion_is_refused(tmp_path):
 
 
 def test_a_line_whose_emotion_is_no_longer_usable_is_spoken_with_neutral(tmp_path):
-    names = Names([*EMOTIONS, "smug"], known=[*EMOTIONS, "smug"])
+    names = Names([*EMOTIONS, "smug"])
     store = library_store(tmp_path / "p.json", names)
     store.update({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}})
     names.usable = list(EMOTIONS)  # smug turned off on the Eyes tab
@@ -253,11 +256,23 @@ def test_an_unusable_emotion_in_the_file_is_not_an_error_at_load(tmp_path):
         ),
         encoding="utf-8",
     )
-    names = Names(["neutral", "happy"], known=[*EMOTIONS, "smug"])
+    names = Names(["neutral", "happy"])
     store = library_store(path, names)
     assert store.error is None
     assert store.current().line("greeting") == ("neutral", "Heh.")
     assert store.current().line("pondering") == ("neutral", "Hmm.")
+
+
+def test_a_deleted_expression_in_the_file_quietly_speaks_neutral(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(
+        json.dumps({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}}),
+        encoding="utf-8",
+    )
+    store = PersonalityStore(path)  # smug is in no list: not usable, not even a built-in
+    assert store.error is None
+    assert store.current().line("greeting") == ("neutral", "Heh.")
+    assert store.view()["lines"]["greeting"]["custom"] is True
 
 
 def test_a_built_in_lines_default_emotion_falls_back_to_neutral_when_unusable(tmp_path):
@@ -268,7 +283,7 @@ def test_a_built_in_lines_default_emotion_falls_back_to_neutral_when_unusable(tm
 
 
 def test_changing_only_the_text_of_a_line_whose_emotion_is_off_saves_neutral(tmp_path):
-    names = Names([*EMOTIONS, "smug"], known=[*EMOTIONS, "smug"])
+    names = Names([*EMOTIONS, "smug"])
     store = library_store(tmp_path / "p.json", names)
     store.update({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}})
     names.usable = list(EMOTIONS)
@@ -281,7 +296,7 @@ def test_a_failing_names_callback_falls_back_to_the_seven(tmp_path):
     def broken():
         raise RuntimeError("boom")
 
-    store = PersonalityStore(tmp_path / "p.json", names=broken, known=broken)
+    store = PersonalityStore(tmp_path / "p.json", names=broken)
     assert store.view()["emotions"] == list(EMOTIONS)
     assert store.current().line("greeting") == GREETING
 

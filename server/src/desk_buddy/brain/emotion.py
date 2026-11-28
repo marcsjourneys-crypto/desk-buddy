@@ -14,8 +14,9 @@ DEFAULT_EMOTION = "neutral"
 
 MAX_NAME = 20  # an expression's name: 2 to 20 lowercase letters (expressions._NAME)
 _NAME = re.compile(rf"[a-z]{{2,{MAX_NAME}}}")
-# Any tag-shaped word at the reply's start: stripped even when it isn't a known name.
-_ANY_LEAD = re.compile(rf"\[[a-z]{{2,{MAX_NAME}}}\]")
+# Any tag-shaped word at the reply's start, in any case: stripped even when it isn't a
+# known name.
+_ANY_LEAD = re.compile(rf"\[[A-Za-z]{{2,{MAX_NAME}}}\]")
 # A reply's start that could still turn into a tag (known or not) as more text arrives.
 _LEAD_PREFIX = re.compile(rf"\[[A-Za-z]{{0,{MAX_NAME}}}")
 
@@ -35,7 +36,7 @@ class EmotionParser:
     `names` are the known tags (the library's usable expressions; the seven built-ins by
     default). The leading tag (after optional whitespace) sets `emotion` and is removed
     together with the whitespace after it; known tags match in any case. Any other
-    tag-shaped word there (2 to 20 lowercase letters in brackets, such as "[angry]") is
+    tag-shaped word there (2 to 20 letters in brackets, any case, such as "[Angry]") is
     removed too and means DEFAULT_EMOTION; no tag means DEFAULT_EMOTION and the text
     passes through. Known tags later in the reply are removed so they are never spoken;
     other bracketed text such as "[1]" or "[angry]" is kept. Text that could still turn

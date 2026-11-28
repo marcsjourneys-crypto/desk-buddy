@@ -147,7 +147,6 @@ def test_an_unknown_lead_tag_split_across_deltas_is_stripped():
     [
         "[a] One letter.",
         "[abcdefghijklmnopqrstu] Twenty-one letters.",
-        "[Angry] Not lowercase.",
         "[no way] Two words.",
         "[42] A number.",
     ],
@@ -155,6 +154,12 @@ def test_an_unknown_lead_tag_split_across_deltas_is_stripped():
 def test_lead_brackets_that_are_not_tag_shaped_are_kept(text):
     assert run([text]) == (DEFAULT_EMOTION, text)
     assert run(list(text)) == (DEFAULT_EMOTION, text)
+
+
+@pytest.mark.parametrize("tag", ["[Angry]", "[ANGRY]", "[sMuG]"])
+def test_a_mixed_case_unknown_lead_tag_is_stripped(tag):
+    assert run([f"{tag} Grr."]) == (DEFAULT_EMOTION, "Grr.")
+    assert run(list(f"{tag} Grr.")) == (DEFAULT_EMOTION, "Grr.")
 
 
 def test_an_unknown_tag_after_the_lead_is_kept():

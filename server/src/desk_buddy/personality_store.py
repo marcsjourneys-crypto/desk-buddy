@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS
+from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS, MAX_NAME
 from desk_buddy.brain.personality import (
     ABOUT_FIELDS,
     DEFAULT_CHARACTER,
@@ -57,6 +58,7 @@ COUNTRY_CODES = frozenset(
     VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
     """.split()
 )
+_EMOTION_NAME = re.compile(rf"[a-z]{{2,{MAX_NAME}}}")  # an expression's name
 COUNTRY_ALIASES = MappingProxyType({"UK": "GB"})  # common, but not the ISO code
 # Characters a single-line field may not hold: they break a line or flip text direction.
 LINE_BREAKERS = frozenset("\x85  ‪‫‬‭‮⁦⁧⁨⁩")
@@ -81,9 +83,12 @@ def _check_character(value: Any) -> str:
     return text
 
 
-def _check_line(name: str, value: Any, base: Line, allowed: Sequence[str] = EMOTIONS) -> Line:
+def _check_line(
+    name: str, value: Any, base: Line, allowed: Sequence[str] | None = EMOTIONS
+) -> Line:
     """A line from the dashboard or the file. `allowed` are the emotions it may use: the
-    usable expressions when saving, any expression in the library when loading."""
+    usable expressions when saving; None (loading) takes any well-formed name, so a line
+    whose expression was turned off or deleted since is kept, and spoken with neutral."""
     if name not in DEFAULT_LINES:
         raise ValueError(f"There is no line called {name!r}.")
     if not isinstance(value, Mapping):
@@ -97,7 +102,10 @@ def _check_line(name: str, value: Any, base: Line, allowed: Sequence[str] = EMOT
         raise ValueError(f"A line can be at most {MAX_LINE} characters.")
     if any(ord(c) < 32 for c in text):
         raise ValueError("A line must be one line of text.")
-    if not isinstance(emotion, str) or emotion not in allowed:
+    if allowed is None:
+        if not isinstance(emotion, str) or not _EMOTION_NAME.fullmatch(emotion):
+            raise ValueError(f"The emotion must be 2 to {MAX_NAME} lowercase letters.")
+    elif not isinstance(emotion, str) or emotion not in allowed:
         raise ValueError(f"The emotion must be one of {', '.join(allowed)}.")
     return Line(emotion, text)
 
@@ -151,21 +159,19 @@ class PersonalityStore:
     """The saved overrides and the personality they make. Thread-safe.
 
     `names` gives the emotions a line may use now (the expression library's usable
-    names); `known` every name in the library, usable or not. A line is saved only with a
-    usable emotion; one read from the file may name any known expression (or a built-in),
-    and a line whose emotion isn't usable now is spoken with neutral. Both are read on
-    every call, outside the store's lock; the seven built-ins by default."""
+    names; the seven built-ins by default), read on every call, outside the store's lock.
+    A line is saved only with a usable emotion; one read from the file may name any
+    well-formed emotion, and a line whose emotion isn't usable now (turned off, or
+    deleted) is quietly spoken with neutral."""
 
     def __init__(
         self,
         path: Path | None = None,
         *,
         names: Callable[[], Iterable[str]] = lambda: EMOTIONS,
-        known: Callable[[], Iterable[str]] = lambda: EMOTIONS,
     ) -> None:
         self.path = path or personality_path()
         self._names = names
-        self._known = known
         self._lock = threading.Lock()
         self._character: str | None = None  # None: the default
         self._lines: dict[str, Line] = {}
@@ -330,16 +336,12 @@ class PersonalityStore:
                 problems.append(f"character: {exc}")
         lines = raw.get("lines") or {}
         if isinstance(lines, dict):
-            # Any expression in the library: one turned off since is spoken with neutral.
-            known = tuple(
-                dict.fromkeys(
-                    (*EMOTIONS, *self._usable(), *_read_names(self._known, "expressions"))
-                )
-            )
             for name, line in lines.items():
                 try:
                     base = DEFAULT_LINES.get(name) or Line("neutral", "")
-                    self._lines[name] = _check_line(str(name), line, base, known)
+                    # Any well-formed emotion: one turned off or deleted since is spoken
+                    # with neutral, never a banner.
+                    self._lines[name] = _check_line(str(name), line, base, None)
                 except ValueError as exc:
                     problems.append(f"{name}: {exc}")
         about = raw.get("about") or {}

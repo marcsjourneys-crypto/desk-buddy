@@ -368,16 +368,19 @@ def test_a_turn_uses_the_emotion_names_read_at_its_start():
 
 
 class ChangingNamesChat(FakeChat):
-    """Takes smug out of the library halfway through the reply."""
+    """Takes smug out of the library halfway through its first reply (once only)."""
 
     def __init__(self, names: list[str]):
         super().__init__(deltas=())
         self.names = names
+        self.changed = False
 
     async def stream_reply(self, history, text: str):
         self.prompts.append(text)
         yield "[sm"
-        self.names.remove("smug")
+        if not self.changed:
+            self.changed = True
+            self.names.remove("smug")
         yield "ug] Heh. [smug] Ha."
 
 
@@ -388,8 +391,8 @@ def test_a_change_to_the_names_mid_turn_does_not_affect_it():
     asyncio.run(talk(orch))
     assert parts["emotions"] == ["smug"]
     assert parts["speaker"].played == ["Heh.", "Ha."]
-    # The next turn reads the names again: smug is now an unknown lead tag.
-    chat.names = ["smug"]  # so the next reply's remove() has something to remove
+    # The next turn reads the names again: smug is now an unknown lead tag (stripped),
+    # and the mid-reply [smug] is kept, by design: only known tags are removed there.
     asyncio.run(talk(orch))
     assert parts["emotions"] == ["smug", "neutral"]
     assert " ".join(parts["speaker"].played[2:]) == "Heh. [smug] Ha."
