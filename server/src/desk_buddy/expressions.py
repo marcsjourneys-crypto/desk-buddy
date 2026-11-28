@@ -264,7 +264,7 @@ def check_look(raw: Any, where: str = "look") -> tuple[Look | None, list[str]]:
         elif key == "anim":
             errors.append(f"{where} anim: only an animation has these.")
         else:
-            errors.append(f"{where} {key}: unknown key.")
+            errors.extend(_unknown({key: None}, (), where))
 
     color = raw.get("color")
     if "color" not in raw:
@@ -596,15 +596,25 @@ def expressions_path() -> Path:
 
 
 class ExpressionStore:
-    """The saved library. Thread-safe. `on_change` callbacks get (old, new) after every
-    save that changed it, outside the lock; one that raises is logged and skipped."""
+    """The saved library. Thread-safe.
+
+    `on_change` callbacks get (old, new) after every save that changed it, in change
+    order, outside the store's lock but on the writer's thread and while the notify lock
+    is held. One that raises is logged and skipped. The rules for a callback:
+    - be quick and never block; never wait on another thread or the event loop (to reach
+      the loop, use loop.call_soon_threadsafe and return);
+    - it may read the store but never change it: a write from inside a callback raises
+      RuntimeError;
+    - never take a lock that is also held around calls to the store's writers (update,
+      reset, reset_all), or the two can deadlock.
+    """
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or expressions_path()
         self._lock = threading.Lock()
         # Taken before _lock and held while the callbacks run, so they keep change order.
-        # Reentrant, so a callback may change the store again.
-        self._notify = threading.RLock()
+        self._notify = threading.Lock()
+        self._local = threading.local()  # .notifying: this thread is running the callbacks
         self._library = default_library()
         self._invalid: list[dict[str, Any]] = []
         self.error: str | None = None
@@ -654,7 +664,9 @@ class ExpressionStore:
         """Makes the new library from the current one and saves it in one critical
         section, so no concurrent change is lost. The callbacks then run outside the
         store's lock but under the notify lock, taken first, so they see the changes in
-        the order they were made."""
+        the order they were made. A callback can't change the store (RuntimeError)."""
+        if getattr(self._local, "notifying", False):
+            raise RuntimeError("change the expression store from inside on_change")
         with self._notify:
             with self._lock:
                 old = self._library
@@ -664,11 +676,15 @@ class ExpressionStore:
                 self._invalid = []
                 self.error = None
             if old != lib:
-                for callback in list(self.on_change):
-                    try:
-                        callback(old, lib)
-                    except Exception:
-                        log.exception("Expressions: a change listener failed")
+                self._local.notifying = True
+                try:
+                    for callback in list(self.on_change):
+                        try:
+                            callback(old, lib)
+                        except Exception:
+                            log.exception("Expressions: a change listener failed")
+                finally:
+                    self._local.notifying = False
         return lib
 
     def _read(self) -> None:

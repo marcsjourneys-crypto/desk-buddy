@@ -315,6 +315,31 @@ def test_looks_reach_the_fake_robot_through_a_real_server():
     asyncio.run(run())
 
 
+def test_an_older_robot_gets_no_looks_through_a_real_server():
+    async def run():
+        switch = DeviceSwitch(object(), object())
+        app = create_app(
+            token=TOKEN, switch=switch, events=asyncio.Queue(), current_state=lambda: "idle"
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN, looks=False)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert switch.robot.looks == 0
+            assert switch.send_look(HAPPY) is False
+            assert switch.send_sleep_look(ASLEEP) is False
+            switch.send_state(State.SPEAKING)  # always delivered: a marker after the looks
+            frames = await robot.recv_until("state")
+            assert frames == [{"type": "state", "name": "speaking"}]
+            assert robot.last_look is None and robot.last_sleep_look is None
+            await robot.close()
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    asyncio.run(run())
+
+
 def test_main_without_token_is_a_clear_error(monkeypatch, capsys):
     monkeypatch.setattr(fake_robot, "load_settings", lambda: Settings(anthropic_api_key="k"))
     assert fake_robot.main() == 2

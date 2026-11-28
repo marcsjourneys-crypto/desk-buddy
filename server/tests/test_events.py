@@ -100,6 +100,19 @@ def test_long_text_is_bounded():
     assert len(bus.recent()[0]["text"]) <= MAX_TEXT + 3
 
 
+def test_objects_and_lists_are_kept_but_bounded():
+    bus = EventBus()
+    look = {"kind": "shape", "left": {"radius": 70, "gaze": [1, 2]}, "right": None}
+    bus.publish("look", keep=True, look=look)
+    assert bus.recent()[0]["look"] == look
+    deep = {"a": {"b": {"c": {"d": {"e": 1}}}}}
+    bus.publish("x", v=deep, many=list(range(100)), long=["y" * 10_000])
+    event = bus.recent()[1]
+    assert event["v"] == {"a": {"b": {"c": {"d": "{'e': 1}"}}}}  # past 4 levels: text
+    assert event["many"] == list(range(50))
+    assert len(event["long"][0]) <= MAX_TEXT + 3
+
+
 def test_publish_after_the_loop_closed_is_harmless():
     bus = EventBus()
 

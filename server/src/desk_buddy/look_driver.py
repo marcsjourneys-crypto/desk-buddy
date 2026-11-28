@@ -1,0 +1,314 @@
+"""The current look (M9): what the eyes show, worked out on the server and sent to the robot.
+
+LookDriver holds CARL's state, the last reply's emotion and the expression library, and
+works out the look with expressions.resolve(). It sends `look` to a robot that announced
+`"looks": 1` only when the look changes, and publishes a `look` event (not kept in the
+history) for the dashboard's eyes. A save that changes the asleep look sends `sleep_look`.
+The welcome looks (sleep_look, then look) go out from server.py through welcome_looks().
+
+The preview (the Eyes tab's "Show on robot") shows a look for a while: only while CARL is
+idle with a looks robot connected, at most 10 a second (a later one within 100 ms waits
+and only the newest is sent when the 100 ms are up), for at most 60 s after the last one.
+It ends, and the real look is sent again, when the state leaves idle, the robot goes or is
+replaced, stop_preview() is called, the 60 s run out or a dashboard page closes. While it
+runs, state, emotion and library changes update the real look silently.
+
+Threads: every method is thread-safe (one lock), quick, and never raises. The store's
+on_change callback runs on the writer's thread under the store's notify lock, so it takes
+no lock and sends nothing: it only hands the work to call_later(0, ...), which must be
+thread-safe (loop_call_later() makes one for the event loop). The driver never calls the
+store's writers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
+
+from desk_buddy.events import NULL_BUS
+from desk_buddy.expressions import (
+    ExpressionStore,
+    Library,
+    Look,
+    check_look,
+    default_library,
+    resolve,
+)
+
+log = logging.getLogger(__name__)
+
+PREVIEW_INTERVAL = 0.1  # seconds between previews sent: at most 10 a second
+PREVIEW_SECONDS = 60.0  # a preview ends this long after the last one
+NO_ROBOT = "Connect the robot to show a look on it."
+BUSY = "CARL is busy; try again when CARL is idle."
+FAILED = "Couldn't show the look."
+
+CallLater = Callable[[float, Callable[[], None]], Any]  # thread-safe; the result is unused
+
+
+class LookSwitch(Protocol):
+    def send_look(self, look: Look) -> bool: ...
+    def send_sleep_look(self, look: Look) -> bool: ...
+
+
+def loop_call_later(loop: asyncio.AbstractEventLoop) -> CallLater:
+    """A thread-safe call_later for the driver: fn runs on `loop` after `delay` seconds
+    (at the loop's next turn for 0). Never raises; after the loop has closed it does
+    nothing. Timers can't be cancelled: the driver ignores the stale ones."""
+
+    def call_later(delay: float, fn: Callable[[], None]) -> None:
+        def start() -> None:
+            if delay > 0:
+                loop.call_later(delay, fn)
+            else:
+                fn()
+
+        try:
+            loop.call_soon_threadsafe(start)
+        except RuntimeError:  # the loop has closed (shutdown)
+            log.debug("Looks: a timer after the loop closed was dropped")
+
+    return call_later
+
+
+def _never_raises(fallback: Any = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(method)
+        def safe(self: LookDriver, *args: Any) -> Any:
+            try:
+                return method(self, *args)
+            except Exception:
+                log.exception("Looks: %s failed", method.__name__)
+                return fallback() if callable(fallback) else fallback
+
+        return safe
+
+    return wrap
+
+
+def _default_welcome() -> tuple[Look, Look]:
+    lib = default_library()
+    return lib.look(lib.states["asleep"]), resolve(lib, "idle", None, True)
+
+
+class LookDriver:
+    def __init__(
+        self,
+        store: ExpressionStore,
+        switch: LookSwitch,
+        bus: Any = NULL_BUS,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        call_later: CallLater,
+    ) -> None:
+        self._store = store
+        self._switch = switch
+        self._bus = bus
+        self._clock = clock
+        self._call_later = call_later
+        self._lock = threading.Lock()
+        self._lib: Library = store.current()
+        self._state = "idle"
+        self._emotion: str | None = None
+        self._robot = False  # a robot that takes looks is attached
+        self._welcomed: tuple[Look, Look] | None = None  # (asleep, look) in its welcome
+        self._sent: Look | None = None  # the last look the robot was sent
+        self._sleep_sent: Look | None = None  # ...and the last asleep look
+        self._published: Look | None = None  # the last look the pages were told about
+        # The preview: a session number (bumped at every start and end, so old timers
+        # do nothing), the look shown, the newest one waiting for its 100 ms, and when.
+        self._session = 0
+        self._preview: Look | None = None
+        self._waiting: Look | None = None
+        self._flush_due = False  # a timer will send _waiting
+        self._last_preview = 0.0
+        self._deadline = 0.0
+        store.on_change.append(self._on_store_change)
+
+    # --- inputs ---
+
+    @_never_raises()
+    def on_state(self, state: Any) -> None:
+        """The loop's state (a State or its text), next to switch.send_state."""
+        name = str(getattr(state, "value", state))
+        with self._lock:
+            self._state = name
+            if self._preview is not None and name != "idle":
+                self._end_preview()
+            else:
+                self._refresh()
+
+    @_never_raises()
+    def on_emotion(self, name: str) -> None:
+        """The reply's emotion, next to switch.send_emotion."""
+        with self._lock:
+            self._emotion = name
+            self._refresh()
+
+    @_never_raises()
+    def on_robot(self, connected: bool, looks: bool) -> None:
+        """A robot was attached (call it right after switch.attach, with whether its hello
+        announced looks) or went away. Either ends a preview."""
+        with self._lock:
+            welcomed, self._welcomed = self._welcomed, None
+            self._robot = bool(connected and looks)
+            if self._robot and welcomed is not None:
+                self._sleep_sent, self._sent = welcomed
+            else:
+                self._sleep_sent = self._sent = None
+            if self._preview is not None:
+                self._end_preview()
+            else:
+                self._refresh()
+
+    @_never_raises(_default_welcome)
+    def welcome_looks(self) -> tuple[Look, Look]:
+        """(the asleep look, the look to show now) for a robot's welcome: create_app's
+        `looks` hook. The next on_robot(True, ...) counts them as sent."""
+        with self._lock:
+            welcomed = (self._asleep(), self._real())
+            self._welcomed = welcomed
+            return welcomed
+
+    def _on_store_change(self, old: Library, new: Library) -> None:
+        """On the writer's thread, under the store's notify lock: no lock, no sending."""
+        try:
+            self._call_later(0, functools.partial(self._library_changed, new))
+        except Exception:
+            log.exception("Looks: couldn't follow a library change")
+
+    @_never_raises()
+    def _library_changed(self, new: Library) -> None:
+        with self._lock:
+            self._lib = new
+            self._refresh()
+
+    # --- the preview ---
+
+    @property
+    def robot_looks(self) -> bool:
+        """Whether a robot that takes looks is attached."""
+        with self._lock:
+            return self._robot
+
+    @property
+    def previewing(self) -> bool:
+        with self._lock:
+            return self._preview is not None
+
+    def preview(self, look: Look | Mapping[str, Any]) -> tuple[bool, str | None]:
+        """Show `look` on the robot for now: (True, None), or (False, why not)."""
+        try:
+            if not isinstance(look, Look):
+                checked, errors = check_look(look)
+                if checked is None:
+                    return False, " ".join(errors)
+                look = checked
+            with self._lock:
+                if not self._robot:
+                    return False, NO_ROBOT
+                if self._state != "idle":
+                    return False, BUSY
+                now = self._clock()
+                if self._preview is None:  # a new preview
+                    self._session += 1
+                    self._last_preview = -math.inf  # the first is sent at once
+                    self._schedule(PREVIEW_SECONDS, self._cap, self._session)
+                self._deadline = now + PREVIEW_SECONDS
+                since = now - self._last_preview
+                if since >= PREVIEW_INTERVAL:
+                    self._preview, self._waiting = look, None
+                    self._last_preview = now
+                    self._refresh()
+                else:  # sent within the last 100 ms: only the newest waits
+                    self._waiting = look
+                    if not self._flush_due:
+                        self._flush_due = True
+                        self._schedule(PREVIEW_INTERVAL - since, self._flush, self._session)
+            return True, None
+        except Exception:
+            log.exception("Looks: preview failed")
+            return False, FAILED
+
+    @_never_raises()
+    def stop_preview(self) -> None:
+        with self._lock:
+            if self._preview is not None:
+                self._end_preview()
+
+    @_never_raises()
+    def on_page_closed(self) -> None:
+        """A dashboard page's event socket closed: its preview can't be stopped by it."""
+        self.stop_preview()
+
+    @_never_raises()
+    def _flush(self, session: int) -> None:
+        with self._lock:
+            if session != self._session or self._preview is None:
+                return
+            self._flush_due = False
+            if self._waiting is not None:
+                self._preview, self._waiting = self._waiting, None
+                self._last_preview = self._clock()
+                self._refresh()
+
+    @_never_raises()
+    def _cap(self, session: int) -> None:
+        with self._lock:
+            if session != self._session or self._preview is None:
+                return
+            left = self._deadline - self._clock()
+            if left > 0:  # a later preview moved the end
+                self._schedule(left, self._cap, session)
+            else:
+                self._end_preview()
+
+    # --- internals (called with the lock held) ---
+
+    def _schedule(self, delay: float, fn: Callable[[int], None], session: int) -> None:
+        self._call_later(max(0.0, delay), functools.partial(fn, session))
+
+    def _end_preview(self) -> None:
+        self._session += 1
+        self._preview = self._waiting = None
+        self._flush_due = False
+        self._refresh()
+
+    def _asleep(self) -> Look:
+        return self._lib.look(self._lib.states["asleep"])
+
+    def _real(self) -> Look:
+        return resolve(self._lib, self._state, self._emotion, True)
+
+    def _refresh(self) -> None:
+        """Send and publish what changed: the asleep look, then the look shown."""
+        shown = self._preview if self._preview is not None else self._real()
+        if self._robot:
+            asleep = self._asleep()
+            if asleep != self._sleep_sent and self._send(self._switch.send_sleep_look, asleep):
+                self._sleep_sent = asleep
+            if shown != self._sent and self._send(self._switch.send_look, shown):
+                self._sent = shown
+        if shown != self._published:
+            self._published = shown
+            try:
+                self._bus.publish(
+                    "look", keep=False, look=shown.to_json(), preview=self._preview is not None
+                )
+            except Exception:
+                log.exception("Looks: couldn't publish the look")
+
+    @staticmethod
+    def _send(send: Callable[[Look], bool], look: Look) -> bool:
+        try:
+            send(look)
+            return True
+        except Exception:
+            log.exception("Looks: couldn't send a look")
+            return False

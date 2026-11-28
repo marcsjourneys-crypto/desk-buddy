@@ -196,16 +196,16 @@ class RobotLink:
 
     def send_look(self, look: Look | Mapping[str, Any]) -> bool:
         """Show this look now. False (nothing sent) for a robot that didn't announce
-        looks: it keeps its own state and emotion looks. Raises ValueError for a bad
-        look, before anything is sent."""
-        if self.looks < 1:
+        looks (it keeps its own state and emotion looks) or a closed link. Raises
+        ValueError for a bad look, before anything is sent."""
+        if self.looks < 1 or self.closed:
             return False
         self.send(protocol.look(look))
         return True
 
     def send_sleep_look(self, look: Look | Mapping[str, Any]) -> bool:
         """The look to show with no link (the robot saves it). As send_look()."""
-        if self.looks < 1:
+        if self.looks < 1 or self.closed:
             return False
         self.send(protocol.sleep_look(look))
         return True

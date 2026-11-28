@@ -381,3 +381,15 @@ def test_a_bad_look_raises_before_anything_is_sent():
 
     asyncio.run(run())
     assert ws.sent == []
+
+
+def test_a_closed_link_says_it_sent_no_look():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), looks=1)
+        await link.close()
+        return link.send_look(HAPPY), link.send_sleep_look(ASLEEP)
+
+    assert asyncio.run(run()) == (False, False)
+    assert ws.sent == []

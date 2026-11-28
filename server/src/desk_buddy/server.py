@@ -17,6 +17,7 @@ import uvicorn
 from fastapi import FastAPI, WebSocket
 
 from desk_buddy.events import NULL_BUS
+from desk_buddy.expressions import Look
 from desk_buddy.link import protocol
 from desk_buddy.link.protocol import ProtocolError
 from desk_buddy.link.robot import RobotLink
@@ -160,6 +161,7 @@ def create_app(
     bus: Any = NULL_BUS,
     on_wake: Callable[[float], None] = lambda score: None,
     wake_config: Callable[[], WakeConfig | None] = lambda: None,
+    looks: Callable[[], tuple[Look, Look]] | None = None,
 ) -> FastAPI:
     """on_connect runs on the event loop each time a robot is attached (CARL greets it).
     Connects and disconnects are published on `bus` for the dashboard.
@@ -167,7 +169,10 @@ def create_app(
     on_wake(score) runs on the event loop for each `wake` that passes the rate limit, in
     order with the button events it puts on `events` (the loop subscribes here).
     wake_config() is asked at each connect: (enabled, threshold) is sent to the robot right
-    after `welcome`; None sends nothing, so the robot keeps its own NVS settings."""
+    after `welcome`; None sends nothing, so the robot keeps its own NVS settings.
+    looks(), if given, is asked at each connect too: (the asleep look, the look to show)
+    goes out after wake_config as `sleep_look` then `look`, before `state`, to a robot
+    that announced looks (LookDriver.welcome_looks)."""
     app = FastAPI(title="Desk Buddy", docs_url=None, redoc_url=None, openapi_url=None)
     expected = token.encode()
     throttle = _AuthThrottle(clock)
@@ -221,6 +226,7 @@ def create_app(
         # orchestrator can reach the robot ahead of them.
         link.send(protocol.welcome())
         _send_wake_config(link, wake_config)
+        _send_looks(link, looks)
         link.send(protocol.state(current_state()))
         sender = asyncio.create_task(link.run_sender())
         old = switch.attach(link)
@@ -266,6 +272,23 @@ def _send_wake_config(link: RobotLink, wake_config: Callable[[], WakeConfig | No
             link.send_wake_config(*config)
     except Exception:
         log.exception("Couldn't send the wake word settings to the robot")
+
+
+def _send_looks(link: RobotLink, looks: Callable[[], tuple[Look, Look]] | None) -> None:
+    """Never fatal: a broken hook or a bad look only skips the message (both if the hook
+    fails; a bad asleep look still lets the look through)."""
+    if looks is None or link.looks < 1:
+        return
+    try:
+        asleep, look = looks()
+    except Exception:
+        log.exception("Couldn't work out the robot's looks")
+        return
+    for send, value in ((link.send_sleep_look, asleep), (link.send_look, look)):
+        try:
+            send(value)
+        except Exception:
+            log.exception("Couldn't send a look to the robot")
 
 
 async def _close(ws: WebSocket, code: int) -> None:

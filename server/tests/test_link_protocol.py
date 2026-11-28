@@ -175,6 +175,12 @@ def test_hello_looks(value, looks):
     assert type(msg.data["looks"]) is int
 
 
+def test_a_hello_with_an_enormous_looks_number_is_refused():
+    # Past Python's 4300-digit limit json raises ValueError, which must be a ProtocolError.
+    with pytest.raises(ProtocolError):
+        parse('{"type": "hello", "token": "t", "looks": 1' + "0" * 5000 + "}")
+
+
 def shape_json(**over):
     look = {
         "kind": "shape",

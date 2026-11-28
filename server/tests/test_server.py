@@ -8,6 +8,7 @@ import time
 import pytest
 
 import desk_buddy.server as server_module
+from desk_buddy import expressions
 from desk_buddy.audio import BYTES_PER_SECOND
 from desk_buddy.brain.memory import Conversation
 from desk_buddy.fake_robot import FakeRobot
@@ -995,6 +996,80 @@ def test_a_bad_wake_config_is_skipped_not_fatal(config, caplog):
 
     asyncio.run(run())
     assert "Couldn't send the wake word settings to the robot" in caplog.messages
+
+
+LOOK_LIB = expressions.default_library()
+ASLEEP_LOOK = LOOK_LIB.look("asleep")
+HAPPY_LOOK = LOOK_LIB.look("happy")
+
+
+def test_the_welcome_order_is_welcome_wake_config_sleep_look_look_state():
+    async def run():
+        async with running_with(
+            wake_config=lambda: (True, 0.97), looks=lambda: (ASLEEP_LOOK, HAPPY_LOOK)
+        ) as (url, _, _):
+            robot = FakeRobot(url, TOKEN)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [
+        {"type": "welcome"},
+        {"type": "wake_config", "enabled": True, "threshold": 0.97},
+        {"type": "sleep_look", **ASLEEP_LOOK.to_json()},
+        {"type": "look", **HAPPY_LOOK.to_json()},
+        {"type": "state", "name": "idle"},
+    ]
+
+
+def test_an_older_robot_gets_no_welcome_looks_and_the_hook_is_not_asked():
+    asked = []
+
+    def looks():
+        asked.append(True)
+        return ASLEEP_LOOK, HAPPY_LOOK
+
+    async def run():
+        async with running_with(looks=looks) as (url, _, _):
+            robot = FakeRobot(url, TOKEN, looks=False)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [{"type": "welcome"}, {"type": "state", "name": "idle"}]
+    assert asked == []
+
+
+def test_a_broken_looks_hook_is_skipped_not_fatal(caplog):
+    async def run():
+        async with running_with(looks=lambda: 1 / 0) as (url, _, _):
+            robot = FakeRobot(url, TOKEN)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [{"type": "welcome"}, {"type": "state", "name": "idle"}]
+    assert "Couldn't work out the robot's looks" in caplog.messages
+
+
+def test_a_bad_welcome_look_skips_only_that_message(caplog):
+    async def run():
+        async with running_with(looks=lambda: ({"kind": "shape"}, HAPPY_LOOK)) as (url, _, _):
+            robot = FakeRobot(url, TOKEN)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [
+        {"type": "welcome"},
+        {"type": "look", **HAPPY_LOOK.to_json()},
+        {"type": "state", "name": "idle"},
+    ]
+    assert "Couldn't send a look to the robot" in caplog.messages
 
 
 def test_wake_config_can_be_sent_to_a_connected_robot():

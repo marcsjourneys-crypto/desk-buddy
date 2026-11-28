@@ -57,8 +57,9 @@ class DeviceSwitch:
             self.robot.send(protocol.emotion(name))
 
     def send_look(self, look: Look | Mapping[str, Any]) -> bool:
-        """To the attached robot (which sends it only if it announced looks). False if
-        nothing was sent. Raises ValueError for a bad look."""
+        """To the attached robot, which sends it only if it announced looks and its link
+        isn't closed. False if nothing was sent (no robot, an older robot or a closed
+        link). Raises ValueError for a bad look."""
         robot = self.robot
         return robot.send_look(look) if robot is not None else False
 

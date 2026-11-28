@@ -230,6 +230,12 @@ def test_unknown_keys_are_refused_at_every_level():
     assert refused("shape") == ["look: must be an object."]
 
 
+def test_an_unsafe_unknown_key_is_never_shown():
+    for key in ("<b>evil</b>", "Glow", "x" * 21, "a\nb"):
+        assert refused({**shape(), key: 1}) == ["look: an unknown key."]
+        assert refused({**anim(), key: 1}) == ["look: an unknown key."]
+
+
 def test_missing_keys_are_refused():
     raw = shape()
     del raw["ms"]
@@ -872,6 +878,41 @@ def test_a_failing_callback_never_breaks_a_save(store, caplog):
     lib, errors = store.update(library_json(entry("smug")))
     assert errors == []
     assert calls == [lib]
+
+
+def test_a_callback_can_read_but_never_change_the_store(store, caplog):
+    seen, refusals = [], []
+
+    def nested(old, new):
+        seen.append(store.current())  # reading is fine
+        for write in (
+            lambda: store.update(library_json(entry("bored"))),
+            lambda: store.reset("happy"),
+            store.reset_all,
+        ):
+            try:
+                write()
+            except RuntimeError as exc:
+                refusals.append(str(exc))
+
+    store.on_change.append(nested)
+    lib, _ = store.update(library_json(entry("smug")))
+    assert seen == [lib]
+    assert refusals == ["change the expression store from inside on_change"] * 3
+    assert store.current() == lib
+    # The flag is cleared afterwards: the next write works and notifies again.
+    store.on_change.clear()
+    assert store.reset_all() == default_library()
+
+
+def test_a_raising_callback_still_clears_the_notifying_flag(store):
+    def bad(old, new):
+        raise RuntimeError("boom")
+
+    store.on_change.append(bad)
+    store.update(library_json(entry("smug")))
+    store.on_change.clear()
+    assert store.reset_all() == default_library()  # no RuntimeError: the flag was cleared
 
 
 # --- resolve ---

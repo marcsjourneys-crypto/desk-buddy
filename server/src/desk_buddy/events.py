@@ -22,18 +22,28 @@ log = logging.getLogger(__name__)
 HISTORY = 100
 QUEUE_SIZE = 200
 MAX_TEXT = 2000  # characters of any one text field
+MAX_DEPTH = 4  # levels of nested objects and lists (a look has 3)
+MAX_ITEMS = 50  # entries of any one object or list
 
 
 def _now() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def _bounded(value: Any) -> Any:
+def _bounded(value: Any, depth: int = 0) -> Any:
+    """A JSON-safe copy: text cut to MAX_TEXT; objects and lists (a look) kept as such up
+    to MAX_DEPTH levels and MAX_ITEMS entries each; anything else as text."""
     if isinstance(value, str) and len(value) > MAX_TEXT:
         return value[:MAX_TEXT] + "..."
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    return _bounded(str(value))
+    if depth < MAX_DEPTH:
+        if isinstance(value, dict):
+            items = list(value.items())[:MAX_ITEMS]
+            return {str(k): _bounded(v, depth + 1) for k, v in items}
+        if isinstance(value, (list, tuple)):
+            return [_bounded(v, depth + 1) for v in value[:MAX_ITEMS]]
+    return _bounded(str(value), depth)
 
 
 class EventBus:
