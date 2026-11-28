@@ -82,9 +82,13 @@ DETAIL_DEFAULTS: Mapping[str, float] = MappingProxyType(
 _DIGITS = 4  # numbers are rounded so a look stays well under 1 KB on the wire
 _NAME = re.compile(r"[a-z]{2,20}")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
-_HINT_REFUSED = frozenset("{}<>")
-# Cc, Cf and Cs, plus line and paragraph separators: what plain_line drops or breaks on.
-_HINT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_HINT_REFUSED = frozenset("{}<>[]")  # [ ] so a hint can't look like a tag
+# Cc, Cf and Cs, plus line and paragraph separators (what plain_line drops or breaks on),
+# private-use and unassigned characters.
+_HINT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_MAX_INT = 2**53  # larger ints aren't exact as floats (and math.isfinite would overflow)
+_SAFE_KEY = re.compile(r"[a-z_]{1,20}")  # a key shown in an error as it is
+MAX_FILE = 64 * 1024
 
 SPRITE_CENTER = 100  # eyes.cpp kSpriteCenter: the 200 px sprite
 SEGMENTS = 16  # eyes.cpp kSegments
@@ -164,7 +168,12 @@ def _animation(kind: str) -> Look:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A real number, never raising: no bool, an int only up to 2**53, a float only finite."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= _MAX_INT
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _range_error(where: str, key: str) -> str:
@@ -190,7 +199,19 @@ def _check_number(
 
 
 def _unknown(raw: Mapping[str, Any], allowed: Sequence[str], where: str) -> list[str]:
-    return [f"{where} {key}: unknown key." for key in raw if key not in allowed]
+    """One sentence per unknown key; a key is shown only if it's plainly safe to show."""
+    return [
+        f"{where} {key}: unknown key."
+        if isinstance(key, str) and _SAFE_KEY.fullmatch(key)
+        else f"{where}: an unknown key."
+        for key in raw
+        if key not in allowed
+    ]
+
+
+def _shown(name: Any) -> str:
+    """A name for error text and logs: as it is only if it's a valid name."""
+    return name if isinstance(name, str) and _NAME.fullmatch(name) else "an invalid name"
 
 
 def _check_params(raw: Any, where: str, errors: list[str]) -> Params | None:
@@ -311,7 +332,11 @@ class Expression:
 @dataclass(frozen=True)
 class Library:
     expressions: tuple[Expression, ...]
-    states: Mapping[str, str]  # each of STATES -> an expression's name
+    states: Mapping[str, str]  # each of STATES -> an expression's name; read-only
+
+    def __post_init__(self) -> None:
+        # A copy behind a read-only view (mappingproxies compare by their contents).
+        object.__setattr__(self, "states", MappingProxyType(dict(self.states)))
 
     def get(self, name: Any) -> Expression | None:
         for e in self.expressions:
@@ -442,7 +467,9 @@ def _check_states(raw: Any, names: set[str]) -> tuple[dict[str, str], list[str]]
         if state not in raw:
             errors.append(f"states {state}: missing.")
         elif not isinstance(raw[state], str) or raw[state] not in names:
-            errors.append(f"states {state}: {state} uses {raw[state]}, which isn't in the library.")
+            errors.append(
+                f"states {state}: {state} uses {_shown(raw[state])}, which isn't in the library."
+            )
         else:
             states[state] = raw[state]
     return states, errors
@@ -554,6 +581,16 @@ def lid_points(params: Params, bulge: float) -> list[tuple[float, float]]:
 # --- the store ---
 
 
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json's object_pairs_hook: a key given twice makes the file corrupt."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("a repeated key")  # never the key itself: it's unchecked
+        result[key] = value
+    return result
+
+
 def expressions_path() -> Path:
     return app_data_dir() / "expressions.json"
 
@@ -565,6 +602,9 @@ class ExpressionStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or expressions_path()
         self._lock = threading.Lock()
+        # Taken before _lock and held while the callbacks run, so they keep change order.
+        # Reentrant, so a callback may change the store again.
+        self._notify = threading.RLock()
         self._library = default_library()
         self._invalid: list[dict[str, Any]] = []
         self.error: str | None = None
@@ -593,49 +633,64 @@ class ExpressionStore:
         lib, errors = check_library(raw)
         if lib is None:
             return None, errors
-        self._replace(lib)
-        return lib, []
+        return self._replace(lambda _old: lib), []
 
     def reset(self, name: str) -> Library:
         """One built-in back to its default (KeyError for any other name)."""
         default = _BUILTIN[name]  # KeyError for an unknown or own expression
-        with self._lock:
-            old = self._library
-            lib = Library(
+        return self._replace(
+            lambda old: Library(
                 tuple(default if e.name == name else e for e in old.expressions), old.states
             )
-        self._replace(lib)
-        return lib
+        )
 
     def reset_all(self) -> Library:
         """The whole library back to the built-ins and the default states."""
-        lib = default_library()
-        self._replace(lib)
-        return lib
+        return self._replace(lambda _old: default_library())
 
     # --- internals ---
 
-    def _replace(self, lib: Library) -> None:
-        with self._lock:
-            old = self._library
-            write_json_atomic(self.path, lib.to_json())
-            self._library = lib
-            self._invalid = []
-            self.error = None
-        if old == lib:
-            return
-        for callback in list(self.on_change):
-            try:
-                callback(old, lib)
-            except Exception:
-                log.exception("Expressions: a change listener failed")
+    def _replace(self, make: Callable[[Library], Library]) -> Library:
+        """Makes the new library from the current one and saves it in one critical
+        section, so no concurrent change is lost. The callbacks then run outside the
+        store's lock but under the notify lock, taken first, so they see the changes in
+        the order they were made."""
+        with self._notify:
+            with self._lock:
+                old = self._library
+                lib = make(old)
+                write_json_atomic(self.path, lib.to_json())
+                self._library = lib
+                self._invalid = []
+                self.error = None
+            if old != lib:
+                for callback in list(self.on_change):
+                    try:
+                        callback(old, lib)
+                    except Exception:
+                        log.exception("Expressions: a change listener failed")
+        return lib
 
     def _read(self) -> None:
+        """Nothing in the file may stop startup: any failure warns and keeps the defaults."""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            with self.path.open("rb") as f:
+                data = f.read(MAX_FILE + 1)
         except FileNotFoundError:
             return
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            self._warn(
+                f"{self.path.name} couldn't be read ({type(exc).__name__}); using the defaults"
+            )
+            return
+        if len(data) > MAX_FILE:
+            self._warn(
+                f"{self.path.name} is too big (over {MAX_FILE // 1024} KB); using the defaults"
+            )
+            return
+        try:
+            raw = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeats)
+        except (ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
             self._warn(
                 f"{self.path.name} couldn't be read ({type(exc).__name__}); using the defaults"
             )
@@ -643,12 +698,27 @@ class ExpressionStore:
         if not isinstance(raw, dict) or not isinstance(raw.get("expressions"), list):
             self._warn(f"{self.path.name} isn't an expression library; using the defaults")
             return
+        try:
+            library, invalid = self._load(raw)
+        except Exception as exc:
+            self._warn(
+                f"{self.path.name} couldn't be checked ({type(exc).__name__}); using the defaults"
+            )
+            return
+        self._library, self._invalid = library, invalid
+        if invalid:
+            skipped = "; ".join(p for item in invalid for p in item["errors"])
+            log.warning("Expressions: %s: skipped %s", self.path.name, skipped)
+
+    @staticmethod
+    def _load(raw: dict[str, Any]) -> tuple[Library, list[dict[str, Any]]]:
+        """The file's library, skipping what fails its checks (listed as invalid)."""
         invalid: list[dict[str, Any]] = []
         entries: dict[str, Expression] = {}
         for i, item in enumerate(raw["expressions"], 1):
             e, problems = _check_expression(item, i)
             name = item.get("name") if isinstance(item, dict) else None
-            label = name if isinstance(name, str) and name else f"expression {i}"
+            label = name if isinstance(name, str) and _NAME.fullmatch(name) else f"expression {i}"
             if e is not None and e.name in entries:
                 e, problems = None, [f"{e.name} name: used twice."]
             elif e is not None and e.name not in _BUILTIN:
@@ -666,11 +736,7 @@ class ExpressionStore:
             states.setdefault(state, DEFAULT_STATES[state])
         if problems:
             invalid.append({"name": "states", "errors": problems})
-        self._library = Library(_ordered(list(entries.values())), states)
-        self._invalid = invalid
-        if invalid:
-            skipped = "; ".join(p for item in invalid for p in item["errors"])
-            log.warning("Expressions: %s: skipped %s", self.path.name, skipped)
+        return Library(_ordered(list(entries.values())), states), invalid
 
     def _warn(self, message: str) -> None:
         self.error = message

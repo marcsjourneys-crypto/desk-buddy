@@ -203,6 +203,14 @@ def test_numbers_must_be_real_numbers(bad):
     refused(anim(detail=bad))
 
 
+@pytest.mark.parametrize(
+    "huge", [10**400, -(10**400), 2**53 + 1], ids=["10**400", "-10**400", "2**53+1"]
+)
+def test_a_huge_int_is_refused_not_raised(huge):
+    assert refused(shape(left=params(radius=huge))) == ["look left radius: must be a number."]
+    assert refused(shape(ms=huge)) == ["look ms: must be a number."]
+
+
 def test_blinks_must_be_a_real_bool():
     for bad in (1, 0, "true", None):
         assert refused(shape(blinks=bad)) == ["look blinks: must be true or false."]
@@ -473,9 +481,16 @@ def test_hints():
 
 @pytest.mark.parametrize(
     "char",
-    ["{", "}", "<", ">", "\n", "\r", "\t", "\x00", "\x7f", "\x85", " ", " ", "​",
-     "‎", "‮", "⁦", "﻿", "\ud800"],
-)  # fmt: skip
+    [
+        *"{}<>[]",
+        *map(chr, (0x0A, 0x0D, 0x09, 0x00, 0x7F, 0x85)),  # Cc
+        *map(chr, (0x2028, 0x2029)),  # Zl, Zp
+        *map(chr, (0x200B, 0x200E, 0x202E, 0x2066, 0xFEFF)),  # Cf
+        chr(0xD800),  # Cs
+        chr(0xE000),  # Co, private use
+        chr(0x0378),  # Cn, unassigned
+    ],
+)
 def test_hint_characters_refused(char):
     errors = lib_refused(library_json(entry("smug", hint=f"a{char}b")))
     assert len(errors) == 1
@@ -502,10 +517,31 @@ def test_states():
     assert lib_refused(raw) == ["states idle: missing."]
     raw = library_json(states={"speaking": "happy"})
     assert lib_refused(raw) == ["states speaking: unknown key."]
-    assert lib_refused(library_json(states={"idle": 3})) == [
-        "states idle: idle uses 3, which isn't in the library."
-    ]
+    for bad in (3, "Bad\nname", "x" * 500, ["neutral"]):
+        assert lib_refused(library_json(states={"idle": bad})) == [
+            "states idle: idle uses an invalid name, which isn't in the library."
+        ]
     assert lib_refused({**library_json(), "states": []}) == ["states: must be an object."]
+
+
+def test_raw_values_never_reach_error_text():
+    evil = "\x1b[31mevil\n" + "x" * 300
+    errors = lib_refused({**library_json(entry("smug", {**shape(), evil: 1})), evil: 2})
+    errors += lib_refused(library_json({"name": evil, "hint": "", "usable": True}))
+    errors += lib_refused(library_json(states={evil: "neutral"}))
+    assert errors
+    assert all("evil" not in e and "\x1b" not in e for e in errors), errors
+
+
+def test_library_states_are_read_only():
+    lib = default_library()
+    with pytest.raises(TypeError):
+        lib.states["idle"] = "happy"  # type: ignore[index]
+    assert lib == default_library()
+    assert lib.to_json()["states"] == dict(DEFAULT_STATES)
+    checked = lib_ok(library_json(entry("smug"), states={"idle": "smug"}))
+    with pytest.raises(TypeError):
+        checked.states["idle"] = "neutral"  # type: ignore[index]
 
 
 def test_a_state_may_use_an_unusable_expression():
@@ -626,6 +662,107 @@ def test_a_file_that_isnt_a_library(path, content):
     store = ExpressionStore(path)
     assert store.current() == default_library()
     assert store.error
+
+
+def write_raw(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_a_file_with_a_400_digit_radius_is_skipped_not_raised(path):
+    raw = library_json(entry("smug"))
+    text = json.dumps(raw).replace('"radius": 70', '"radius": ' + "9" * 400, 1)
+    write_raw(path, text)
+    store = ExpressionStore(path)
+    assert store.current().get("neutral") == default_library().get("neutral")
+    assert store.current().get("smug") is not None
+    assert [i["name"] for i in store.view()["invalid"]] == ["neutral"]
+
+
+@pytest.mark.parametrize("depth", [60_000, 100_000])
+def test_a_deeply_nested_file_is_corrupt(path, depth):
+    write_raw(path, "[" * depth)
+    store = ExpressionStore(path)
+    assert store.current() == default_library()
+    assert store.error
+
+
+def test_a_file_over_64kb_is_corrupt(path):
+    raw = library_json(entry("smug", hint=""))
+    raw["padding"] = "x" * (64 * 1024)
+    write_raw(path, json.dumps(raw))
+    store = ExpressionStore(path)
+    assert store.current() == default_library()
+    assert store.error and "too big" in store.error
+
+
+def test_a_file_with_repeated_keys_is_corrupt(path):
+    text = json.dumps(library_json(entry("smug")))
+    write_raw(path, text[:-1] + ', "states": {}}')
+    store = ExpressionStore(path)
+    assert store.current() == default_library()
+    assert store.error
+
+
+def test_any_failure_while_checking_the_file_uses_the_defaults(path, monkeypatch):
+    write_raw(path, json.dumps(library_json(entry("smug"))))
+
+    def boom(*_):
+        raise RuntimeError("unforeseen")
+
+    monkeypatch.setattr(ex, "_check_expression", boom)
+    store = ExpressionStore(path)
+    assert store.current() == default_library()
+    assert store.error
+
+
+def test_invalid_labels_in_the_file_are_never_logged(path, caplog):
+    evil = "\x1b[31mevil\n"
+    raw = library_json({"name": evil, "hint": "", "usable": True, "look": shape()})
+    raw["states"]["idle"] = evil
+    write_raw(path, json.dumps(raw))
+    with caplog.at_level(logging.WARNING):
+        store = ExpressionStore(path)
+    assert [i["name"] for i in store.view()["invalid"]] == ["expression 11", "states"]
+    text = json.dumps(store.view()) + " ".join(r.getMessage() for r in caplog.records)
+    assert "evil" not in text
+
+
+def test_concurrent_resets_are_never_lost(store, monkeypatch):
+    import threading
+    import time
+
+    real = ex.write_json_atomic
+
+    def slow(path, data):
+        time.sleep(0.002)
+        real(path, data)
+
+    monkeypatch.setattr(ex, "write_json_atomic", slow)
+    calls = []
+    store.on_change.append(lambda old, new: calls.append((old, new)))
+    for _ in range(3):
+        raw = library_json()
+        for e in raw["expressions"]:
+            if e["look"]["kind"] == "shape":
+                e["look"]["ms"] = 1999
+            e["hint"] = "tuned"
+        store.update(raw)
+        barrier = threading.Barrier(len(BUILTIN_NAMES))
+
+        def reset(name, barrier=barrier):
+            barrier.wait()
+            store.reset(name)
+
+        threads = [threading.Thread(target=reset, args=(n,)) for n in BUILTIN_NAMES]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert store.current() == default_library()
+    # the callbacks came in change order: each one starts where the last one ended
+    for (_, before), (after, _) in zip(calls, calls[1:], strict=False):
+        assert after == before
 
 
 def test_an_invalid_entry_is_skipped_and_logged_once(path, caplog):
