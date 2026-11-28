@@ -428,6 +428,40 @@ def read_keys(
     return values
 
 
+# --- a recipe skill's checks ---
+
+
+def checked_recipe(skill: Skill, manifest: Manifest) -> tuple[Any, str | None]:
+    """(the parsed recipe, None), or (None, the first problem). The files are read once
+    and the recipe parsed from exactly those bytes, only if they are the ones the skill
+    was checked (scanned, approved or tried) with: a file changed after that check can't
+    slip into a run or an approval."""
+    if skill.fingerprint is None:
+        return None, "it has no fingerprint"
+    try:
+        fingerprint, files = snapshot(skill.folder)
+    except ValueError as exc:
+        return None, str(exc)
+    except OSError:
+        return None, "it can't be read"
+    if fingerprint != skill.fingerprint:
+        return None, "its files changed since it was checked"
+    problems = recipes.check_folder(skill.folder)
+    if problems:
+        return None, problems[0]
+    data = files.get(recipes.RECIPE_FILE)
+    if data is None:
+        return None, f"{recipes.RECIPE_FILE} is missing"
+    try:
+        raw = recipes.load_recipe(data)
+    except recipes.RecipeError as exc:
+        return None, str(exc)
+    problems = recipes.check_recipe(raw, manifest)
+    if problems:
+        return None, problems[0]
+    return raw, None
+
+
 # --- the runner ---
 
 
@@ -569,13 +603,32 @@ class SkillRunner:
             return self._pages_result(slug, out)
         return SkillResult(True, self._result_text(slug, out), "ok")
 
+    def run_draft(self, skill: Skill, inputs: Mapping[str, Any]) -> SkillResult:
+        """The skill builder's Try it: run `skill` (a draft, its fingerprint the one it was
+        scanned with) only if its manifest says it's a recipe. Anything else is refused
+        before any check or process: this path never reaches Popen, uv or Python."""
+        manifest = skill.manifest
+        if manifest is None or not manifest.recipe:
+            self._log.warning("Skills: draft %s not run: it isn't a recipe skill", skill.slug)
+            return SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
+        if self._stopped:
+            return SkillResult(False, "CARL is shutting down; nothing was run.", REFUSED_BUSY)
+        if not self._lock.acquire(blocking=False):
+            return SkillResult(
+                False, "Another skill is still running; nothing was run.", REFUSED_BUSY
+            )
+        try:
+            return self._run_recipe(skill, manifest, inputs)
+        finally:
+            self._lock.release()
+
     def _run_recipe(
         self, skill: Skill, manifest: Manifest, inputs: Mapping[str, Any]
     ) -> SkillResult:
         """A recipe skill: checked, then run by CARL's interpreter on this thread (no
         process, never uv or the base Python). Called holding the runner's lock."""
         slug = skill.slug
-        raw, problem = self._checked_recipe(skill, manifest)
+        raw, problem = checked_recipe(skill, manifest)
         if problem is not None:
             self._log.warning("Skills: %s not run: %s", slug, problem)
             return SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
@@ -593,36 +646,6 @@ class SkillRunner:
         )
         res = recipes.run_recipe(raw, manifest, inputs, keys, session, started=started)
         return self._recipe_result(slug, manifest, res)
-
-    def _checked_recipe(self, skill: Skill, manifest: Manifest) -> tuple[Any, str | None]:
-        """(the parsed recipe, None), or (None, the first problem). The files are read
-        once and the recipe parsed from exactly those bytes, only if they are the ones
-        the skill was checked (approved, or tried) with: a file changed after that check
-        can't slip into the run."""
-        if skill.fingerprint is None:
-            return None, "it has no fingerprint"
-        try:
-            fingerprint, files = snapshot(skill.folder)
-        except ValueError as exc:
-            return None, str(exc)
-        except OSError:
-            return None, "it can't be read"
-        if fingerprint != skill.fingerprint:
-            return None, "its files changed since it was checked"
-        problems = recipes.check_folder(skill.folder)
-        if problems:
-            return None, problems[0]
-        data = files.get(recipes.RECIPE_FILE)
-        if data is None:
-            return None, f"{recipes.RECIPE_FILE} is missing"
-        try:
-            raw = recipes.load_recipe(data)
-        except recipes.RecipeError as exc:
-            return None, str(exc)
-        problems = recipes.check_recipe(raw, manifest)
-        if problems:
-            return None, problems[0]
-        return raw, None
 
     def _recipe_result(self, slug: str, manifest: Manifest, res: Any) -> SkillResult:
         """A RecipeResult as a SkillResult, shaped like any other skill's. A failure's
@@ -728,8 +751,8 @@ def parse_pages_output(out: bytes) -> tuple[str, list[dict[str, str]]]:
 
 
 def check_pages_value(raw: Any) -> tuple[str, list[dict[str, str]]]:
-    """A pages skill's output already parsed from JSON (stdout, or a built skill's
-    result): (text, pages) as given, or BadOutput (see parse_pages_output)."""
+    """A pages skill's output already parsed from JSON (stdout), or a recipe's pages put
+    in the same shape: (text, pages) as given, or BadOutput (see parse_pages_output)."""
     if not isinstance(raw, dict):
         raise BadOutput("not a JSON object")
     if set(raw) != OUTPUT_KEYS:

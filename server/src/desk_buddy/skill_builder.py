@@ -1,24 +1,27 @@
-"""The skill builder: a chat on the dashboard in which the smart model writes a built skill.
+"""The skill builder: a chat on the dashboard in which the smart model writes a recipe
+skill (data that CARL's own interpreter runs, never code).
 
-- One draft at a time, in `<app data>\\skill-drafts\\<slug>`: skill.json, main.py,
-  config.json and, once the user saves a key, .env. The chat lives in memory (gone after a
-  restart; the draft's files stay and the chat starts again from them).
+- One draft at a time, in `<app data>\\skill-drafts\\<slug>`: skill.json, recipe.json
+  and, once the user saves a key, .env. The chat lives in memory (gone after a restart;
+  the draft's files stay and the chat starts again from them).
 - The model gets one client tool, `save_draft`, plus Anthropic's web search and web fetch
-  (server tools). Every save is checked here (check_manifest with "built" forced true,
-  check_code, the config's size, the slug and the spoken names against SKILLS_DIR, apps
-  and bookmarks) and written atomically, keeping the draft's .env.
-- "Try it" runs the draft through the SkillRunner's built path (the sandbox and the fetch
-  broker). A failure goes back to the model as untrusted data with the last characters
-  of the sandboxed stderr; if it saves a fix, it's tried again (at most MAX_TRY_RUNS runs
-  a click). A success sets "tried"; every save clears it.
+  (server tools). Every save is checked here (check_manifest with "recipe" forced true,
+  check_recipe on the very bytes written, the slug and the spoken names against
+  SKILLS_DIR, apps and bookmarks) and written atomically, keeping the draft's .env (and
+  removing a main.py or config.json an older draft left).
+- "Try it" runs the draft through the SkillRunner's recipe-only entry (run_draft: nothing
+  but a recipe ever runs there). A failure goes back to the model as untrusted data: the
+  reason, where it stopped and, when a path was missing, an outline of the reply; if it
+  saves a fix, it's tried again (at most MAX_TRY_RUNS runs a click). A success sets
+  "tried"; every save clears it.
 - Install needs "tried" with the files unchanged since, copies the draft (with .env) into
-  SKILLS_DIR (replacing only a built skill of the same slug) and approves it through
+  SKILLS_DIR (replacing only a recipe skill of the same slug) and approves it through
   skills_setup.approve.
 - Keys: the user types them into the card; they go only into the draft's .env. Never into
   a message to the model, the log, a progress line or state(): the card says only
   whether a key is saved.
 
-Every public method blocks (API calls, sandbox runs, file copies): the dashboard calls
+Every public method blocks (API calls, recipe runs, file copies): the dashboard calls
 them on a worker thread. One operation at a time; a second one gets "busy".
 """
 
@@ -45,8 +48,16 @@ from desk_buddy.brain.memory import merge_consecutive
 from desk_buddy.config import Settings
 from desk_buddy.llm import smart_blocked
 from desk_buddy.personality_store import LINE_BREAKERS
-from desk_buddy.skill_broker import MAX_CONFIG_BYTES
-from desk_buddy.skill_check import CONFIG_FILE, check_code, check_files
+from desk_buddy.recipe import (
+    MAX_RECIPE_BYTES,
+    RECIPE_FILE,
+    Literal,
+    RecipeError,
+    check_folder,
+    check_recipe,
+    load_recipe,
+    parse_template,
+)
 from desk_buddy.skills_setup import NO_FOLDER, NO_UV, Outcome
 from desk_buddy.skills_setup import approve as approve_skill
 from desk_buddy.skills_store import (
@@ -66,6 +77,7 @@ from desk_buddy.skills_store import (
 )
 from desk_buddy.tools.skills import REFUSED_BUSY, parse_env, read_keys
 from desk_buddy.tools.untrusted import wrap
+from desk_buddy.tools.urls import plain_line
 
 log = logging.getLogger(__name__)
 
@@ -87,8 +99,10 @@ API_RETRIES = 1
 MAX_TRY_RUNS = 3  # runs per Try it click (the first, and two after fixes)
 MAX_MESSAGE = 2000  # characters of a user message
 MAX_KEY_VALUE = 200
-TRY_STDERR = 1000  # last characters of a failed run's stderr the model gets
+TRY_DETAIL = 1000  # characters of where a failed run stopped that the model gets
 TRY_TEXT = 1000  # characters of a run's result shown and sent to the model
+TRY_REPORT = 4000  # characters of a failed run's whole report (detail and outline)
+MAX_SUMMARY_SAY = 300  # characters of the card's "Says:" line
 MAX_PROBLEMS = 20  # lines of problems save_draft returns
 MAX_CHAT_PROBLEM = 300  # characters of the problems shown in the chat
 MAX_EXAMPLE_INPUTS_BYTES = 4096
@@ -103,7 +117,10 @@ WEB_OFF_HINT = (
 )
 _NOT_ENABLED = ("not enabled", "not available", "disabled")
 
-DRAFT_FILES = (MANIFEST, ENTRY, CONFIG_FILE, SECRETS_FILE)
+DRAFT_FILES = (MANIFEST, RECIPE_FILE, SECRETS_FILE)
+# What an older draft (Python, before recipes) may have left; a save removes them.
+LEFTOVER_FILES = (ENTRY, "config.json")
+DRAFT_FIELDS = frozenset({"slug", "manifest", "recipe", "example_inputs"})
 SAVED = "saved"
 BUSY = Outcome(409, {"error": "The builder is busy; try again when it's done."})
 NO_DRAFT = Outcome(404, {"error": "There's no draft yet: describe a skill first."})
@@ -115,7 +132,7 @@ STOPPING = "CARL is shutting down."
 SAVE_DRAFT_TOOL: dict[str, Any] = {
     "name": SAVE_DRAFT,
     "description": (
-        "Save the built skill's files as the current draft, replacing the previous "
+        "Save the recipe skill's files as the current draft, replacing the previous "
         "version. The server checks them and answers 'saved' or the problems to fix."
     ),
     "input_schema": {
@@ -126,16 +143,15 @@ SAVE_DRAFT_TOOL: dict[str, Any] = {
                 "description": "The folder name: 1-40 lowercase letters, digits and -.",
             },
             "manifest": {"type": "object", "description": "skill.json"},
-            "main_py": {"type": "string", "description": "main.py"},
-            "config": {"type": "object", "description": "config.json ({} if none)"},
+            "recipe": {"type": "object", "description": "recipe.json"},
             "example_inputs": {
                 "type": "object",
                 "description": "A value for each choice (and text, if any) for Try it.",
             },
         },
-        "required": ["slug", "manifest", "main_py", "config", "example_inputs"],
+        "required": ["slug", "manifest", "recipe", "example_inputs"],
     },
-    # Large inputs (the code) stream as they're written; every input is checked here.
+    # Large inputs (the recipe) stream as they're written; every input is checked here.
     "eager_input_streaming": True,
 }
 
@@ -233,8 +249,9 @@ class SkillBuilder:
     # --- availability and state ---
 
     def availability(self) -> str | None:
-        """None when the builder can be used, else why not, in plain words. Uses only
-        what's known about the sandbox (Try runs the self-test again)."""
+        """None when the builder can be used, else why not, in plain words. A recipe
+        needs no sandbox and no uv; only CARL's skill runner (made whenever skills are
+        on) must be there."""
         s = self._settings()
         model = s.active_smart_model
         if not model:
@@ -248,11 +265,8 @@ class SkillBuilder:
         if not s.computer_control:
             return "Turn on computer control (Settings) first: skills only run with it."
         if self._runner is None:
+            # No runner at all (CARL makes one only when uv is found): skills are off.
             return NO_UV
-        cached = getattr(self._runner, "built_status_cached", None)  # gone with the sandbox
-        status = cached() if cached is not None else None
-        if status is not None and not status.ok:
-            return f"Built skills can't run on this PC: {status.reason}."
         return None
 
     @property
@@ -312,6 +326,7 @@ class SkillBuilder:
             "spoken_names": list(m.spoken_names),
             "description": m.description,
             "sites": list(m.sites),
+            "summary": _summary(folder),
             "pages": m.pages,
             "keys": [
                 {
@@ -416,14 +431,13 @@ class SkillBuilder:
 
     def _files_message(self, folder: Path) -> str:
         parts = [f'The current draft (slug "{folder.name}"); keep this slug.']
-        for name in (MANIFEST, ENTRY, CONFIG_FILE):  # never .env
+        for name in (MANIFEST, RECIPE_FILE):  # never .env
             path = folder / name
             try:
                 content = path.read_bytes()[: 64 * 1024].decode("utf-8", errors="replace")
             except OSError:
                 continue
-            lang = "python" if name == ENTRY else "json"
-            parts.append(f"{name}:\n```{lang}\n{content.rstrip()}\n```")
+            parts.append(f"{name}:\n```json\n{content.rstrip()}\n```")
         return "\n\n".join(parts)
 
     def _converse(self) -> _Turn:
@@ -675,6 +689,9 @@ class SkillBuilder:
             _clean_temp_files(folder)
             for name, data in files.items():
                 _write_atomic(folder / name, data)
+            for name in LEFTOVER_FILES:  # an older (Python) draft's, never run again
+                if os.path.lexists(folder / name):
+                    (folder / name).unlink()
         except OSError as exc:
             log.warning("Builder: the draft couldn't be saved (%s)", type(exc).__name__)
             return [f"The draft couldn't be written ({type(exc).__name__}); try again."]
@@ -692,7 +709,7 @@ class SkillBuilder:
         if not isinstance(raw, Mapping):
             return ["The input must be an object."], {}, None, {}
         problems: list[str] = []
-        unknown = set(raw) - {"slug", "manifest", "main_py", "config", "example_inputs"}
+        unknown = set(raw) - DRAFT_FIELDS
         if unknown:
             problems.append(f"Unknown fields: {', '.join(sorted(map(str, unknown)))}.")
         slug = raw.get("slug")
@@ -714,8 +731,7 @@ class SkillBuilder:
         if not isinstance(raw_manifest, Mapping):
             problems.append("manifest: it must be an object (skill.json).")
         else:
-            # Until the builder writes recipes (the next step), its card is marked as a
-            # recipe skill; an old "built" from the model is dropped.
+            # Always a recipe skill; an old "built" from the model is dropped.
             forced = {k: v for k, v in raw_manifest.items() if k != "built"}
             forced["recipe"] = True
             manifest, errors = check_manifest(forced)
@@ -726,20 +742,13 @@ class SkillBuilder:
         if manifest is not None and slug is not None:
             problems.extend(self._name_clashes(slug, manifest))
 
-        code = raw.get("main_py")
-        if not isinstance(code, str) or not code.strip():
-            problems.append("main_py: it must be the code, as text.")
+        recipe_bytes = b""
+        raw_recipe = raw.get("recipe")
+        if not isinstance(raw_recipe, Mapping):
+            problems.append("recipe: it must be an object (recipe.json).")
         else:
-            problems.extend(f"main.py {p}" for p in check_code(code))
-
-        config = raw.get("config", {})
-        config_bytes = b""
-        if not isinstance(config, Mapping):
-            problems.append("config: it must be a JSON object ({} if none).")
-        else:
-            config_bytes = _json_bytes(config)
-            if len(config_bytes) > MAX_CONFIG_BYTES:
-                problems.append(f"config: it can be at most {MAX_CONFIG_BYTES} bytes.")
+            recipe_problems, recipe_bytes = _check_recipe_draft(raw_recipe, manifest)
+            problems.extend(recipe_problems)
 
         examples: dict[str, Any] = {}
         raw_examples = raw.get("example_inputs", {})
@@ -755,12 +764,7 @@ class SkillBuilder:
 
         if problems:
             return problems, {}, None, {}
-        assert isinstance(code, str)
-        files = {
-            MANIFEST: manifest_bytes,
-            ENTRY: code.encode("utf-8"),
-            CONFIG_FILE: config_bytes,
-        }
+        files = {MANIFEST: manifest_bytes, RECIPE_FILE: recipe_bytes}
         return [], files, slug, examples
 
     def _slug_clash(self, slug: str) -> list[str]:
@@ -770,7 +774,7 @@ class SkillBuilder:
         target = Path(skills_dir) / slug
         if not os.path.lexists(target):
             return []
-        if not _is_built_folder(target):
+        if not _is_recipe_folder(target):
             return [
                 f'slug: there is already a skill called "{slug}" that wasn\'t built here; '
                 "pick another slug."
@@ -778,7 +782,7 @@ class SkillBuilder:
         with self._mu:
             changing = self._changing
         if changing != slug:
-            return [f'slug: there is already a built skill called "{slug}"; pick another slug.']
+            return [f'slug: there is already a recipe skill called "{slug}"; pick another slug.']
         return []
 
     def _name_clashes(self, slug: str, manifest: Manifest) -> list[str]:
@@ -815,25 +819,14 @@ class SkillBuilder:
     # --- Try it ---
 
     def try_it(self, inputs: Any = None) -> Outcome:
-        """Run the draft in the sandbox with `inputs` (the card's). A failure goes to the
-        model, and a fix it saves is tried again (at most MAX_TRY_RUNS runs)."""
+        """Run the draft's recipe with `inputs` (the card's). A failure goes to the model,
+        and a fix it saves is tried again (at most MAX_TRY_RUNS runs)."""
         return self._operation(lambda: self._try(inputs))
 
     def _try(self, inputs: Any) -> Outcome:
         folder = self._folder()
         if folder is None or not folder.is_dir():
             return NO_DRAFT
-        sandbox = getattr(self._runner, "sandbox", None)  # gone: recipes need no sandbox
-        if sandbox is not None:
-            try:
-                status = sandbox().status(force=True)
-            except Exception as exc:
-                log.warning("Builder: the sandbox check failed (%s)", type(exc).__name__)
-                return Outcome(503, {"error": "The sandbox check failed, so nothing was run."})
-            if not status.ok:
-                return Outcome(
-                    503, {"error": f"Built skills can't run on this PC: {status.reason}."}
-                )
         wanted = inputs if isinstance(inputs, Mapping) else {}
         error: str | None = None
         last: dict[str, Any] | None = None  # this click's last run (a fix may follow it)
@@ -855,14 +848,19 @@ class SkillBuilder:
                 with self._mu:  # a fix changed the inputs: use its examples
                     checked = self._inputs_for(skill.manifest, self._example_inputs)
             self._progress("Trying it…")
-            result = self._runner.run(skill, run_inputs(checked))
+            # The recipe-only entry: a draft that isn't a recipe never runs.
+            result = self._runner.run_draft(skill, run_inputs(checked))
             if result.summary == REFUSED_BUSY:
                 return Outcome(409, {"error": "A skill is running right now; try again soon."})
             if result.ok:
                 self._tried(skill, result)
                 return Outcome(200, {"result": self._last_try})
             last = self._failed(result)
-            report = "(Try it result: " + wrap("skill-try", _failure_text(result)) + ")"
+            report = (
+                "(Try it result: "
+                + wrap("skill-try", _failure_text(result), limit=TRY_REPORT)
+                + ")"
+            )
             with self._mu:
                 out_of_room = self._turns >= MAX_USER_TURNS or self._tokens >= TOKEN_BUDGET
             if run == MAX_TRY_RUNS or out_of_room:
@@ -980,14 +978,18 @@ class SkillBuilder:
             return Outcome(
                 400, {"error": "Press Try it first: it must work before it's installed."}
             )
-        problems = check_files(folder)
+        if not skill.manifest.recipe:
+            return Outcome(
+                400, {"error": "The draft isn't a recipe skill, so it can't be installed."}
+            )
+        problems = check_folder(folder)
         if problems:
             return Outcome(400, {"error": f"The draft can't be installed: {problems[0]}."})
         slug = skill.slug
         skills_dir = Path(self._settings().skills_dir)
         target = skills_dir / slug
         if os.path.lexists(target):
-            if not _is_built_folder(target):
+            if not _is_recipe_folder(target):
                 return Outcome(
                     409,
                     {"error": f'There is already a skill called "{slug}" that wasn\'t built here.'},
@@ -995,11 +997,11 @@ class SkillBuilder:
             with self._mu:
                 changing = self._changing
             if changing != slug:
-                # As when it was saved: only the built skill being changed is replaced.
+                # As when it was saved: only the recipe skill being changed is replaced.
                 return Outcome(
                     409,
                     {
-                        "error": f'There is already a built skill called "{slug}". Ask the '
+                        "error": f'There is already a recipe skill called "{slug}". Ask the '
                         "builder to give this one another name."
                     },
                 )
@@ -1049,7 +1051,7 @@ class SkillBuilder:
         return Outcome(200, {"message": f"Installed {name}. CARL can use it now."})
 
     def change(self, slug: Any) -> Outcome:
-        """Start a draft from an installed built skill (with its .env)."""
+        """Start a draft from an installed recipe skill (with its .env)."""
         return self._operation(lambda: self._change(slug))
 
     def _change(self, slug: Any) -> Outcome:
@@ -1063,9 +1065,9 @@ class SkillBuilder:
         source = Path(self._settings().skills_dir) / slug
         if not source.is_dir() or is_link(source):
             return Outcome(404, {"error": "There's no such skill."})
-        if not _is_built_folder(source):
+        if not _is_recipe_folder(source):
             return Outcome(400, {"error": "Only skills built here can be changed here."})
-        problems = check_files(source)
+        problems = check_folder(source)
         if problems:
             return Outcome(400, {"error": f"That skill can't be changed here: {problems[0]}."})
         folder = self.drafts_dir / slug
@@ -1151,9 +1153,9 @@ class SkillBuilder:
                 continue
             if not is_link(folder):
                 self._slug = folder.name
-                # A change of an installed built skill stays a change after a restart.
+                # A change of an installed recipe skill stays a change after a restart.
                 skills_dir = self._settings().skills_dir
-                if skills_dir and _is_built_folder(Path(skills_dir) / folder.name):
+                if skills_dir and _is_recipe_folder(Path(skills_dir) / folder.name):
                     self._changing = folder.name
                 return
 
@@ -1337,9 +1339,78 @@ def _api_problem(exc: anthropic.APIError) -> str:
 
 
 def _failure_text(result: Any) -> str:
-    tail = (getattr(result, "detail", "") or "").replace("\r\n", "\n")[-TRY_STDERR:].strip()
-    text = f"failed: {result.summary}"
-    return f"{text}\nstderr (the end):\n{tail}" if tail else text
+    """A failed Try for the model (wrapped as untrusted by the caller): the reason, then
+    where it stopped (the detail, cut to TRY_DETAIL), then the outline of the reply that
+    lacked a path, when there is one. Both are already scrubbed of the skill's keys."""
+    detail = " ".join((getattr(result, "detail", "") or "").split())
+    if len(detail) > TRY_DETAIL:
+        detail = detail[:TRY_DETAIL].rstrip() + "…"
+    text = f"{result.summary}; {detail}" if detail else result.summary
+    shape = (getattr(result, "outline", "") or "").strip()
+    if shape:
+        text += f"\nAn outline of the reply it read:\n{shape}"
+    return text
+
+
+def _check_recipe_draft(
+    raw: Mapping[str, Any], manifest: Manifest | None
+) -> tuple[list[str], bytes]:
+    """The problems with a draft's recipe, and recipe.json's bytes as they'll be written.
+    The check runs on those bytes parsed back (load_recipe, as a run reads them), so
+    what's checked is exactly what's saved."""
+    data = _json_bytes(raw)
+    if len(data) > MAX_RECIPE_BYTES:
+        return [f"recipe: it can be at most {MAX_RECIPE_BYTES // 1024} KB."], b""
+    try:
+        parsed = load_recipe(data)
+    except RecipeError as exc:
+        return [f"recipe: {exc}."], b""
+    if manifest is None:
+        return [], data  # the manifest's problems come first; the recipe is checked then
+    return check_recipe(parsed, manifest), data
+
+
+def _summary(folder: Path) -> list[str]:
+    """The card's plain-words lines about what the draft's recipe does: "Looks up
+    <host>" for each fetch in order, "Says: ..." (each placeholder shown as …) and "Lists
+    the first N items". Never an address or a value; [] if the recipe can't be read."""
+    try:
+        with open(folder / RECIPE_FILE, "rb") as f:
+            raw = load_recipe(f.read(MAX_RECIPE_BYTES + 1))
+    except (OSError, RecipeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    lines: list[str] = []
+    fetches = raw.get("fetch")
+    for spec in fetches if isinstance(fetches, list) else []:
+        url = spec.get("url") if isinstance(spec, dict) else None
+        host = _host(url.split("{", 1)[0]) if isinstance(url, str) else ""
+        if host:
+            lines.append(f"Looks up {host}")
+    say = raw.get("say")
+    if isinstance(say, str):
+        shown = _shown(say)
+        if shown:
+            lines.append(f"Says: {shown}")
+    listed = raw.get("list")
+    first = listed.get("first") if isinstance(listed, dict) else None
+    if isinstance(first, int) and not isinstance(first, bool) and first > 0:
+        lines.append(f"Lists the first {first} item{'s' if first != 1 else ''}")
+    return lines
+
+
+def _shown(template: str) -> str:
+    """A template as plain words, with every placeholder (and key) shown as …."""
+    try:
+        parts = parse_template(template)
+    except RecipeError:
+        return ""
+    text = "".join(p.text if isinstance(p, Literal) else "…" for p in parts)
+    text = plain_line(text)
+    if len(text) > MAX_SUMMARY_SAY:
+        text = text[:MAX_SUMMARY_SAY].rstrip() + "…"
+    return text
 
 
 def _unwrap(text: str) -> str:
@@ -1352,9 +1423,9 @@ def _json_bytes(value: Any) -> bytes:
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _is_built_folder(folder: Path) -> bool:
-    """Whether a skill folder was built here: its skill.json says "recipe": true (read
-    raw, so a broken recipe skill still counts). Links never count."""
+def _is_recipe_folder(folder: Path) -> bool:
+    """Whether a skill folder is a recipe skill (built here): its skill.json says
+    "recipe": true (read raw, so a broken recipe skill still counts). Links never count."""
     try:
         if not os.path.lexists(folder) or is_link(folder) or not folder.is_dir():
             return False
@@ -1387,7 +1458,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 def _copy_in(draft: Path, skills_dir: Path, slug: str) -> None:
     """Copy the draft's files into SKILLS_DIR/<slug>: into a hidden sibling first, then
-    swapped in (an existing built skill is moved aside and removed after the swap, or
+    swapped in (an existing recipe skill is moved aside and removed after the swap, or
     put back if the swap fails)."""
     target = skills_dir / slug
     staging = skills_dir / f".{slug}.installing"

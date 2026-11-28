@@ -1334,8 +1334,16 @@
       fact("You say:", card.spoken_names.join(", ")),
       fact("What it does:", card.description),
       fact("Reaches:", card.sites.join(", ")),
-      el("p", { class: "card-fact cant", text: CANT }),
     );
+    // What the recipe does, in plain lines from the server: text only, one per line.
+    const summary = Array.isArray(card.summary) ? card.summary : [];
+    if (summary.length) {
+      parts.push(
+        el("p", { class: "card-label", text: "How it works:" }),
+        el("ul", { class: "card-summary" }, ...summary.map((line) => el("li", { text: line }))),
+      );
+    }
+    parts.push(el("p", { class: "card-fact cant", text: CANT }));
     if (card.text_note) parts.push(el("p", { class: "card-fact", text: card.text_note }));
     for (const key of card.keys) parts.push(keyRow(key, builderBusy()));
     parts.push(tryInputs(card, locked));

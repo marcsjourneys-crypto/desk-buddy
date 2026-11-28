@@ -272,12 +272,42 @@ def test_a_skill_with_no_fingerprint_is_refused(tmp_path):
 )
 def test_a_bad_recipe_or_folder_is_not_allowed(tmp_path, caplog, kw, problem):
     fetcher = weather_fetcher()
+    popen = FakePopen()
     skill = inspect_skill(write_recipe_skill(tmp_path / "skills", **kw))
     caplog.set_level(logging.WARNING)
-    result = make_runner(tmp_path, fetcher).run(skill, {})
+    result = make_runner(tmp_path, fetcher, popen).run(skill, {})
     assert (result.ok, result.summary) == (False, NOT_ALLOWED)
     assert result.text == "That skill isn't available."
     assert fetcher.sent == [] and problem in caplog.text
+    assert popen.calls == []  # a main.py beside a recipe never runs either
+
+
+def test_run_draft_runs_a_recipe(tmp_path):
+    popen = FakePopen()
+    fetcher = weather_fetcher()
+    skill = recipe_skill(tmp_path / "skills", env=f"{KEY_NAME}={PLANTED}\n")
+    result = make_runner(tmp_path, fetcher, popen).run_draft(skill, {})
+    assert result.ok and result.text == wrap("skill:weather", "It is 21 degrees.")
+    assert popen.calls == [] and len(fetcher.sent) == 1
+
+
+def test_run_draft_never_runs_anything_but_a_recipe(tmp_path, caplog):
+    from test_skill_runner import FakeProc, make_skill
+
+    popen = FakePopen(FakeProc(out=b"pwned"))
+    fetcher = SiteFetcher()
+    runner = make_runner(tmp_path, fetcher, popen)
+    hand = make_skill(tmp_path / "skills" / "hello-time")  # a valid hand-written skill
+    assert hand.manifest is not None and not hand.manifest.recipe
+    caplog.set_level(logging.WARNING)
+    result = runner.run_draft(hand, {})
+    assert (result.ok, result.summary) == (False, NOT_ALLOWED)
+    assert popen.calls == [] and fetcher.sent == []
+    assert "isn't a recipe skill" in caplog.text
+    from dataclasses import replace
+
+    assert runner.run_draft(replace(hand, manifest=None), {}).summary == NOT_ALLOWED
+    assert popen.calls == []
 
 
 def test_a_subfolder_is_not_allowed(tmp_path):
@@ -593,9 +623,54 @@ def test_approve_refuses_a_missing_recipe(tmp_path):
     root = tmp_path / "skills"
     folder = write_recipe_skill(root)
     (folder / "recipe.json").unlink()
+    skill = inspect_skill(folder)
+    assert skill.status == "invalid"
+    assert [(e.field, e.reason) for e in skill.errors] == [
+        ("recipe.json", "A recipe skill needs a recipe.json.")
+    ]
     outcome, store, _ = approve(tmp_path, root, "weather")
-    assert outcome.status == 400 and "recipe.json is missing" in outcome.body["error"]
+    assert outcome.status == 400 and "needs a recipe.json" in outcome.body["error"]
     assert store.approvals() == {}
+
+
+def test_approve_never_asks_about_a_project_for_a_recipe_skill(tmp_path, monkeypatch):
+    def no(*args, **kwargs):
+        raise AssertionError("never for a recipe skill")
+
+    monkeypatch.setattr(skills_setup, "has_project", no)
+    monkeypatch.setattr(skills_setup, "outside_project", no)
+    root = tmp_path / "skills"
+    write_recipe_skill(root)
+    outcome, store, sync = approve(tmp_path, root, "weather")
+    assert outcome.status == 200, outcome.body
+    assert "weather" in store.approvals() and sync.calls == []
+
+
+def test_approve_checks_the_recipe_with_the_fingerprint_it_saves(tmp_path, monkeypatch):
+    root = tmp_path / "skills"
+    write_recipe_skill(root)
+    checked = []
+    real = skills_setup.checked_recipe
+
+    def spy(skill, manifest):
+        checked.append(skill.fingerprint)
+        return real(skill, manifest)
+
+    monkeypatch.setattr(skills_setup, "checked_recipe", spy)
+    outcome, store, _ = approve(tmp_path, root, "weather")
+    assert outcome.status == 200
+    assert checked and checked[-1] == store.approvals()["weather"]
+
+
+def test_a_recipe_changed_after_its_scan_is_never_approved(tmp_path):
+    """recipe_problem reads one snapshot and needs the scan's fingerprint: a recipe.json
+    swapped for a bad one after the scan can't be checked as the good one."""
+    root = tmp_path / "skills"
+    folder = write_recipe_skill(root)
+    skill = inspect_skill(folder)
+    assert skills_setup.recipe_problem(skill) is None
+    (folder / "recipe.json").write_text(json.dumps(dict(RECIPE, say="other")), encoding="utf-8")
+    assert skills_setup.recipe_problem(skill) == "its files changed since it was checked"
 
 
 def test_a_leftover_built_skill_is_invalid_with_the_rebuild_message(tmp_path):

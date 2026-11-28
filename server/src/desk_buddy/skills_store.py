@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 
 MANIFEST = "skill.json"
 ENTRY = "main.py"
+RECIPE_ENTRY = "recipe.json"  # a recipe skill's (recipe.RECIPE_FILE)
 MAX_APPROVED = 20  # enabled skills
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_FILES = 200  # fingerprinted files per skill
@@ -751,9 +752,12 @@ def inspect_skill(folder: Path) -> Skill:
     else:
         manifest, problems = parse_manifest(data)
         errors.extend(problems)
-    # A recipe skill has no main.py: its folder (recipe.json and nothing else) is
-    # recipe.check_folder's, at approval and before every run.
-    if not (manifest is not None and manifest.recipe) and not (folder / ENTRY).is_file():
+    # A recipe skill has a recipe.json instead of a main.py; the rest of its folder
+    # (nothing else in it) is recipe.check_folder's, at approval and before every run.
+    if manifest is not None and manifest.recipe:
+        if not (folder / RECIPE_ENTRY).is_file():
+            errors.append(SkillError(RECIPE_ENTRY, "A recipe skill needs a recipe.json."))
+    elif not (folder / ENTRY).is_file():
         errors.append(SkillError(ENTRY, "The skill needs a main.py."))
     fp = None
     try:

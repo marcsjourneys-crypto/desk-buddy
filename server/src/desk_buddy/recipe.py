@@ -42,10 +42,10 @@ from desk_buddy.skill_fetch import (
     FetchRefused,
     decode_body,
 )
-from desk_buddy.skills_store import MANIFEST, SECRETS_FILE, Manifest, is_link
+from desk_buddy.skills_store import MANIFEST, RECIPE_ENTRY, SECRETS_FILE, Manifest, is_link
 from desk_buddy.tools.urls import check_url, plain_line
 
-RECIPE_FILE = "recipe.json"
+RECIPE_FILE = RECIPE_ENTRY  # "recipe.json"
 ALLOWED_FILES = frozenset({MANIFEST, RECIPE_FILE, SECRETS_FILE})
 REQUIRED_FILES = (MANIFEST, RECIPE_FILE)
 

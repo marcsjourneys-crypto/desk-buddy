@@ -1,13 +1,15 @@
-"""The skill builder end to end against the real smart model and the real AppContainer
-sandbox: a weather skill is built (Open-Meteo), tried, installed and run once through
-SkillRunner; and a skill that would send something is refused without a draft. It calls
-the Anthropic API (roughly 5-50 cents a run), so run it only when the user asks:
+"""The skill builder end to end against the real smart model and the real web: a weather
+recipe skill is built (Open-Meteo), tried, installed and run once through SkillRunner;
+and a skill that would send something is refused without a draft. It calls the
+Anthropic API (roughly 5-50 cents a run) and fetches from the sites on the card, so run
+it only when the user asks:
 
     uv run pytest -m integration tests/integration/test_skill_builder_live.py -s
 
 Only the API key and the smart model come from CARL's settings (the key is never printed
-or logged here). Everything else is temporary: the app folder (drafts, approvals), the
-skills folder and an AppContainer profile (DeskBuddy.BuilderTest), removed at the end."""
+or logged here). Everything else is temporary: the app folder (drafts, approvals) and
+the skills folder. No sandbox and no uv are needed: a recipe is run by CARL's own
+interpreter, and approving one never runs `uv sync`."""
 
 import json
 import re
@@ -16,7 +18,7 @@ import sys
 import pytest
 
 from desk_buddy.config import ConfigError, Settings, load_settings
-from desk_buddy.sandbox import Sandbox
+from desk_buddy.recipe import RECIPE_FILE, check_recipe, load_recipe
 from desk_buddy.skill_builder import SkillBuilder, check_inputs, run_inputs
 from desk_buddy.skills_store import MANIFEST, SkillsStore
 from desk_buddy.tools.skills import SkillRunner
@@ -26,7 +28,6 @@ pytestmark = [
     pytest.mark.skipif(sys.platform != "win32", reason="Windows only"),
 ]
 
-TEST_PROFILE = "DeskBuddy.BuilderTest"
 REQUEST = "Tell me the current temperature in Paris in one sentence"
 ANSWER = "Celsius, just the temperature"
 MAX_SENDS = 3
@@ -47,17 +48,8 @@ def _real_settings() -> Settings:
     return real
 
 
-@pytest.fixture(scope="module")
-def box(tmp_path_factory):
-    sandbox = Sandbox(profile=TEST_PROFILE, app_dir=tmp_path_factory.mktemp("builder-sandbox"))
-    try:
-        yield sandbox
-    finally:
-        sandbox.remove()
-
-
 @pytest.fixture
-def setup(box, tmp_path):
+def setup(tmp_path):
     real = _real_settings()
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
@@ -70,12 +62,8 @@ def setup(box, tmp_path):
         computer_control=True,
         skills_dir=str(skills_dir),
     )
-    # No uv is needed: built skills never use it, and approving one without a project
-    # runs no `uv sync`.
-    runner = SkillRunner("unused-uv.exe", app_dir, sandbox=box)
-    status = runner.built_status()
-    if not status.ok:
-        pytest.skip(f"the sandbox isn't available here: {status.reason}")
+    # uv is never started for a recipe skill (neither to run it nor to approve it).
+    runner = SkillRunner("unused-uv.exe", app_dir)
     store = SkillsStore(approvals_file=app_dir / "skills.json")
     progress: list[str] = []
     builder = SkillBuilder(
@@ -104,7 +92,7 @@ def _send(builder: SkillBuilder, text: str) -> str:
     return reply
 
 
-def test_build_try_install_and_run_a_weather_skill(setup):
+def test_build_try_install_and_run_a_weather_recipe(setup):
     builder, store, runner, skills_dir, progress = setup
     try:
         # --- the chat: answer one follow-up question if the builder asks ---
@@ -122,12 +110,20 @@ def test_build_try_install_and_run_a_weather_skill(setup):
         assert any("open-meteo" in host for host in card["sites"]), card["sites"]
         assert len(card["keys"]) <= 2
         assert card["tried"] is False
+        assert any(line.startswith("Looks up ") for line in card["summary"]), card["summary"]
+        assert any(line.startswith("Says: ") for line in card["summary"]), card["summary"]
         slug = card["slug"]
-        manifest = json.loads((builder.drafts_dir / slug / MANIFEST).read_text(encoding="utf-8"))
-        assert manifest["built"] is True
+        folder = builder.drafts_dir / slug
+        manifest = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+        assert manifest["recipe"] is True and "built" not in manifest
         assert manifest.get("needs_yes", False) is False
         assert 1 <= manifest.get("timeout_seconds", 30) <= 120
+        assert sorted(p.name for p in folder.iterdir() if p.name != ".env") == [
+            RECIPE_FILE,
+            MANIFEST,
+        ]
         print(f"card: {card['name']} {card['spoken_names']} reaches {card['sites']}")
+        print(f"summary: {card['summary']}")
 
         # --- Try it (the builder may fix it in between) ---
         result = None
@@ -150,7 +146,8 @@ def test_build_try_install_and_run_a_weather_skill(setup):
         assert outcome.status == 200, outcome.body
         installed = skills_dir / slug
         assert installed.is_dir()
-        assert json.loads((installed / MANIFEST).read_text(encoding="utf-8"))["built"] is True
+        installed_manifest = json.loads((installed / MANIFEST).read_text(encoding="utf-8"))
+        assert installed_manifest["recipe"] is True
         assert slug in store.approvals()
         assert builder.state()["draft"] is None
         assert not (builder.drafts_dir / slug).exists()
@@ -159,6 +156,8 @@ def test_build_try_install_and_run_a_weather_skill(setup):
         skill = store.check(skills_dir, slug)
         assert skill is not None and skill.valid, skill and skill.errors
         assert skill.fingerprint == store.approvals()[slug]
+        recipe = load_recipe((installed / RECIPE_FILE).read_bytes())
+        assert check_recipe(recipe, skill.manifest) == []
         ran = runner.run(skill, run_inputs(check_inputs(skill.manifest, examples)))
         print(f"run: {ran.summary}: {ran.text}")
         assert ran.ok, ran.summary

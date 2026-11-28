@@ -404,7 +404,7 @@ def create_dashboard(
         return no_builder() if builder is None else body
 
     async def build(op: str, fn: Callable[[SkillBuilder], skills_setup.Outcome]) -> Response:
-        """Run one builder operation on a worker thread (API calls and sandbox runs take
+        """Run one builder operation on a worker thread (API calls and recipe runs take
         a while; the voice loop never waits), then tell the page it's done. A failure is
         logged by its type only: nothing a request carried (a key) reaches the log."""
         if builder is None:

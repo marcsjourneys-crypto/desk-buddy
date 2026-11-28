@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from desk_buddy import recipe as recipes
 from desk_buddy.apps_store import check_name
 from desk_buddy.skills_store import (
     APPROVED,
@@ -30,6 +29,7 @@ from desk_buddy.tools.skills import (
     LOCK_FILE,
     SkillRunner,
     SyncResult,
+    checked_recipe,
     has_project,
     outside_project,
     run_sync,
@@ -150,12 +150,13 @@ def _approve(
     present = frozenset(s.slug for s in scan.skills)
     if skill.status == INVALID:
         return _invalid(skill)
-    if skill.manifest is not None and skill.manifest.recipe:
+    is_recipe = skill.manifest is not None and skill.manifest.recipe
+    if is_recipe:
         # A recipe skill is never set up (no uv sync): CARL's interpreter runs it, and
         # only if its folder and recipe pass the checks a run makes.
-        problem = recipe_problem(skill)
-        if problem is not None:
-            return Outcome(400, {"error": f"This recipe skill can't be turned on: {problem}."})
+        refused = _recipe_refused(skill)
+        if refused is not None:
+            return refused
     if skill.status == APPROVED and skill.fingerprint is not None:
         # Its files match the approval, so there's nothing to set up; saving it again
         # bumps the version so CARL rescans (say, after its files were restored).
@@ -165,7 +166,7 @@ def _approve(
     counted = [k for k in store.approvals() if k in present]
     if slug not in counted and len(counted) >= MAX_APPROVED:
         return Outcome(400, {"error": f"At most {MAX_APPROVED} skills can be on. Turn one off."})
-    if has_project(skill.folder):
+    if not is_recipe and has_project(skill.folder):
         reason = outside_project(skill.folder)
         if reason is not None:
             return Outcome(400, {"error": reason})
@@ -191,6 +192,14 @@ def _approve(
         return Outcome(404, {"error": "The skill's folder is gone."})
     if now.status == INVALID or now.fingerprint is None:
         return _invalid(now)
+    if now.manifest is not None and now.manifest.recipe:
+        # Checked again on this scan, from the bytes its fingerprint covers: that is the
+        # fingerprint approved, so what was checked is what's turned on.
+        refused = _recipe_refused(now)
+        if refused is not None:
+            return refused
+    elif is_recipe:
+        return Outcome(409, {"error": "The skill changed while it was being turned on."})
     try:
         store.approve(slug, now.fingerprint, present)
     except ValueError as exc:
@@ -223,18 +232,20 @@ def disable(
 
 def recipe_problem(skill: Skill) -> str | None:
     """The first problem with a recipe skill's folder (check_folder) or its recipe.json
-    (load_recipe, check_recipe), or None."""
-    problems = recipes.check_folder(skill.folder)
-    if not problems and skill.manifest is not None:
-        try:
-            with open(skill.folder / recipes.RECIPE_FILE, "rb") as f:
-                data = f.read(recipes.MAX_RECIPE_BYTES + 1)
-            problems = recipes.check_recipe(recipes.load_recipe(data), skill.manifest)
-        except recipes.RecipeError as exc:
-            problems = [str(exc)]
-        except OSError:
-            problems = [f"{recipes.RECIPE_FILE} can't be read"]
-    return problems[0].rstrip(".") if problems else None
+    (load_recipe, check_recipe), or None. Checked from one snapshot of its files, which
+    must still have the fingerprint `skill` was scanned with (the one an approval
+    saves), exactly as a run checks it."""
+    if skill.manifest is None:
+        return "its skill.json isn't valid"
+    _raw, problem = checked_recipe(skill, skill.manifest)
+    return problem.rstrip(".") if problem is not None else None
+
+
+def _recipe_refused(skill: Skill) -> Outcome | None:
+    problem = recipe_problem(skill)
+    if problem is None:
+        return None
+    return Outcome(400, {"error": f"This recipe skill can't be turned on: {problem}."})
 
 
 def _invalid(skill: Skill) -> Outcome:

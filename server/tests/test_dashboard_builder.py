@@ -2,7 +2,7 @@
 checks on every route (GET too), body limits, a 503 without a builder, each route calling
 the builder with the right arguments on a worker thread, progress lines as `builder`
 events, and a key that never comes back (a planted-secret test with the real builder, a
-fake Anthropic client and a fake runner: nothing reaches the API or a sandbox)."""
+fake Anthropic client and a fake runner: nothing reaches the API or the network)."""
 
 import asyncio
 import json
@@ -385,6 +385,8 @@ def test_a_saved_key_appears_in_no_response_event_or_log(tmp_path, caplog):
     key_status, key_answer = bodies[0][1], bodies[0][2]
     assert (key_status, key_answer) == (200, {"message": "saved"})
     card = bodies[1][2]["card"]
+    assert card["summary"][0] == "Looks up api.open-meteo.com"  # plain lines, no address
+    assert all("/v1/forecast" not in line for line in card["summary"])
     assert [(k["name"], k["saved"]) for k in card["keys"]] == [
         ("WEATHER_KEY", True),
         ("OTHER_KEY", False),
