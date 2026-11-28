@@ -40,7 +40,7 @@ from desk_buddy import skills_setup
 from desk_buddy.apps_store import AppsStore, ListError
 from desk_buddy.config import ConfigError, Settings
 from desk_buddy.events import EventBus
-from desk_buddy.expressions import ExpressionStore, check_look
+from desk_buddy.expressions import BUILTIN_NAMES, ExpressionStore, check_look
 from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.server import RunningServer, ServerStartError, start_server
@@ -277,11 +277,15 @@ def create_dashboard(
             current = None
         return {**view, "robot_looks": robot_looks, "current": current}
 
-    async def expressions_answer() -> Response:
+    async def expressions_answer(*, saved: bool = False) -> Response:
+        """The fresh view. If it can't be built: after a save (`saved`), a 200 that says
+        the save went through (the page reloads the view later); otherwise a 503."""
         try:
             return JSONResponse(await asyncio.to_thread(expressions_view))
         except Exception as exc:
             log.warning("Dashboard: couldn't read the expressions (%s)", type(exc).__name__)
+            if saved:
+                return JSONResponse({"ok": True, "saved": True})
             return JSONResponse(
                 {"error": f"Couldn't read the expressions ({type(exc).__name__})."},
                 status_code=503,
@@ -308,7 +312,7 @@ def create_dashboard(
         if errors:
             return JSONResponse({"errors": errors}, status_code=400)
         log.info("Dashboard: expressions changed")
-        return await expressions_answer()
+        return await expressions_answer(saved=True)
 
     @app.delete("/api/expressions")
     async def reset_expressions(request: Request) -> Response:
@@ -320,21 +324,21 @@ def create_dashboard(
         except OSError as exc:
             return _store_failed(exc)
         log.info("Dashboard: expressions reset")
-        return await expressions_answer()
+        return await expressions_answer(saved=True)
 
     @app.delete("/api/expressions/{name}")
     async def reset_expression(name: str, request: Request) -> Response:
         await _read_capped(request)
         if expressions is None or look_driver is None:
             return no_expressions()
+        if name not in BUILTIN_NAMES:  # only a built-in has a default to go back to
+            return JSONResponse({"error": "No such built-in expression."}, status_code=404)
         try:
             await asyncio.to_thread(expressions.reset, name)
-        except KeyError:
-            return JSONResponse({"error": "No such built-in expression."}, status_code=404)
         except OSError as exc:
             return _store_failed(exc)
         log.info("Dashboard: expression %s reset", name)  # a built-in's name: plain letters
-        return await expressions_answer()
+        return await expressions_answer(saved=True)
 
     @app.post("/api/expressions/preview")
     async def preview_look(request: Request) -> Response:

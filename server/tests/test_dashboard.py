@@ -1419,3 +1419,110 @@ def test_a_corrupt_expressions_file_shows_in_the_view_and_the_status(tmp_path):
         dashboard_port=8766,
     )
     assert plain["expressions_error"] is None
+
+
+def test_an_oversized_expressions_put_is_a_413_and_nothing_is_written(tmp_path):
+    import http.client
+
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+
+            def send():
+                # The guard answers on the length alone, before any body is read.
+                conn = http.client.HTTPConnection("127.0.0.1", d.port, timeout=5)
+                conn.putrequest("PUT", "/api/expressions", skip_accept_encoding=True)
+                conn.putheader("Origin", d.origin)
+                conn.putheader("X-CARL-Token", TOKEN)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(64 * 1024 + 1))
+                conn.endheaders()
+                try:
+                    return conn.getresponse().status
+                finally:
+                    conn.close()
+
+            return await asyncio.to_thread(send)
+
+    assert asyncio.run(run()) == 413
+    assert not (tmp_path / "expressions.json").exists()
+    assert store.current() == default_library()
+
+
+def test_a_chunked_oversized_expressions_put_is_a_413_and_nothing_is_written(tmp_path):
+    import http.client
+
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+
+            def send():
+                conn = http.client.HTTPConnection("127.0.0.1", d.port, timeout=5)
+                big = b'{"x": "' + b"a" * (200 * 1024) + b'"}'
+                conn.request(
+                    "PUT",
+                    "/api/expressions",
+                    body=iter([big]),  # chunked: no Content-Length
+                    headers={"Origin": d.origin, "X-CARL-Token": TOKEN},
+                    encode_chunked=True,
+                )
+                try:
+                    return conn.getresponse().status
+                finally:
+                    conn.close()
+
+            return await asyncio.to_thread(send)
+
+    assert asyncio.run(run()) == 413
+    assert not (tmp_path / "expressions.json").exists()
+
+
+@pytest.mark.parametrize("name", ["..%2Fx", "a" * 300, "SAD", "smug"])
+def test_resetting_anything_but_a_built_in_is_a_404_and_writes_nothing(tmp_path, name):
+    store, _, driver = looks_parts(tmp_path)
+    resets = []
+    real_reset = store.reset
+    store.reset = lambda n: resets.append(n) or real_reset(n)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            return await call(
+                "DELETE", d.base + f"/api/expressions/{name}", headers=change_headers(d)
+            )
+
+    status, _, _ = asyncio.run(run())
+    assert status == 404
+    assert resets == []  # refused before the store is asked
+    assert not (tmp_path / "expressions.json").exists()
+
+
+def test_a_view_that_fails_after_a_save_still_says_it_was_saved(tmp_path, caplog):
+    store, _, driver = looks_parts(tmp_path)
+
+    def broken_view():
+        raise RuntimeError("boom")
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            store.view = broken_view
+            results = [
+                await call(
+                    "PUT",
+                    d.base + "/api/expressions",
+                    body=with_smug(default_library().to_json()),
+                    headers=change_headers(d),
+                ),
+                await call("DELETE", d.base + "/api/expressions/happy", headers=change_headers(d)),
+                await call("DELETE", d.base + "/api/expressions", headers=change_headers(d)),
+            ]
+            get = await call("GET", d.base + "/api/expressions")
+            return results, get
+
+    results, get = asyncio.run(run())
+    for status, _, body in results:
+        assert (status, json.loads(body)) == (200, {"ok": True, "saved": True})
+    assert get[0] == 503  # a plain read that fails is still a 503
+    assert (tmp_path / "expressions.json").exists()
+    assert "couldn't read the expressions" in caplog.text
