@@ -259,9 +259,22 @@ cases.ended_only_while_on_and_no_stop_of_ours_is_outstanding = async () => {
   await h.answer(1); // the stop's answer
   assert.strictEqual(h.p.ended(notPreview), false); // a short grace after it
   await h.run(600);
+  assert.deepStrictEqual(h.paths(), ["preview 0", "stop", "preview 0"]); // the restart's
+  assert.strictEqual(h.p.ended(notPreview), false); // ...still on its way
+  await h.answer(2);
   assert.strictEqual(h.p.ended(notPreview), true);
   h.p.off(false);
   assert.strictEqual(h.p.ended(notPreview), false); // off: nothing to end
+};
+
+cases.not_ended_while_a_starting_preview_is_unanswered = async () => {
+  const h = harness();
+  h.p.start();
+  await flush();
+  assert.deepStrictEqual(h.paths(), ["preview 0"]); // sent, not answered yet
+  assert.strictEqual(h.p.ended({ preview: false }), false);
+  await h.answer(0);
+  assert.strictEqual(h.p.ended({ preview: false }), true); // answered: now it would be
 };
 
 cases.a_refused_preview_is_reported_only_while_on = async () => {

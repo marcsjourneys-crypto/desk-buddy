@@ -615,7 +615,7 @@ def test_a_refused_or_ended_preview_turns_the_switch_off():
     ended = _fn("eyesLookEvent")
     assert "preview.ended(event)" in ended and 'previewOff("Preview ended.", false)' in ended
     # Ended: not a preview, while on, and no stop of ours outstanding.
-    assert "event.preview === false && s.on && s.stops === 0" in TAB
+    assert "event.preview === false && s.on && s.stops === 0 && !s.busy" in TAB
     assert "PREVIEW_QUIET_MS" not in JS
     assert "eyesLookEvent(event)" in JS.split('case "look":', 1)[1].split("break;", 1)[0]
 

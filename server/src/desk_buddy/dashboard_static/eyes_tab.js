@@ -91,8 +91,8 @@
   // - off(ordered, now) stops: `ordered` queues a stop behind any preview on its way,
   //   `now` sends one at once (keepalive, for a page going away). Every stop bumps the
   //   generation, so a preview queued before it is never sent.
-  // - ended(event): a look event that isn't a preview, while on and with no stop of
-  //   ours outstanding, means the server ended the preview.
+  // - ended(event): a look event that isn't a preview, while on, with no stop of ours
+  //   outstanding and no preview on its way, means the server ended the preview.
   function createPreview(deps) {
     const s = {
       on: false,
@@ -188,7 +188,9 @@
     }
 
     function ended(event) {
-      return Boolean(event) && event.preview === false && s.on && s.stops === 0;
+      // Not while a preview is on its way: the look event of the moment before it (a
+      // starting preview's own, not yet shown) mustn't turn the switch off.
+      return Boolean(event) && event.preview === false && s.on && s.stops === 0 && !s.busy;
     }
 
     return {
