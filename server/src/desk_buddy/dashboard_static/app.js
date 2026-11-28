@@ -449,6 +449,7 @@
         chip(robotText, robot.connected),
         chip(`v${s.version}`, true),
       );
+      setBanner("expressions", s.expressions_error || null); // a corrupt expressions file
       if (s.state && eye.online) setState(s.state);
     } catch (_) {
       // offline: the socket's retry brings it back

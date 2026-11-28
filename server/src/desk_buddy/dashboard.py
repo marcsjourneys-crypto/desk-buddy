@@ -40,6 +40,8 @@ from desk_buddy import skills_setup
 from desk_buddy.apps_store import AppsStore, ListError
 from desk_buddy.config import ConfigError, Settings
 from desk_buddy.events import EventBus
+from desk_buddy.expressions import ExpressionStore, check_look
+from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.server import RunningServer, ServerStartError, start_server
 from desk_buddy.settings_store import LiveSettings, SettingsStore
@@ -69,9 +71,11 @@ def build_status(
     state: str,
     dashboard_port: int,
     computer_control: bool | None = None,
+    expressions_error: str | None = None,
 ) -> dict[str, Any]:
     """What the page's status bar shows. Whether things are on, never their secrets.
-    `computer_control` is what's in force now (turning it off applies at once)."""
+    `computer_control` is what's in force now (turning it off applies at once).
+    `expressions_error`: why the expressions file couldn't be used (a banner on any tab)."""
     names = set(tools)
     if computer_control is None:
         computer_control = settings.computer_control
@@ -88,6 +92,7 @@ def build_status(
             "fw_version": getattr(robot, "fw_version", None) or None,
         },
         "dashboard": f"http://{HOST}:{dashboard_port}",
+        "expressions_error": expressions_error,
     }
 
 
@@ -110,6 +115,8 @@ def create_dashboard(
     control: Callable[[str], None] | None = None,
     talk_max_hold: float = TALK_MAX_HOLD,
     call_later: Callable[[float, Callable[[], None]], Any] | None = None,
+    expressions: ExpressionStore | None = None,
+    look_driver: LookDriver | None = None,
 ) -> FastAPI:
     """The dashboard app. Without `apps`, there is no Apps API; without `skills`, no
     Skills API. `skill_runner` is None when uv wasn't found (skills can't be approved);
@@ -121,7 +128,9 @@ def create_dashboard(
     "down" and "up"), on the event loop; without it the controls answer 503. A talk held
     longer than `talk_max_hold` seconds is released by the server, and so is one held
     when an event socket closes (the tab went away). `call_later` schedules that cap (the
-    running loop's by default; a fake in tests)."""
+    running loop's by default; a fake in tests). Without both `expressions` (the
+    expression library) and `look_driver` (what the eyes show, and the preview), the
+    Eyes API answers 503; a closing event socket ends the look driver's preview."""
     app = FastAPI(title="CARL dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{HOST}:{port}", f"localhost:{port}"}
     origins = {f"http://{h}" for h in hosts}
@@ -245,6 +254,110 @@ def create_dashboard(
             return _store_failed(exc)
         log.info("Dashboard: personality %s reset", item)
         return JSONResponse(await asyncio.to_thread(personality_view))
+
+    # --- the expression library and the eyes (M9) ---
+
+    def no_expressions() -> JSONResponse:
+        return JSONResponse({"error": "The expression library isn't available."}, status_code=503)
+
+    def expressions_view() -> dict[str, Any]:
+        """The library's view, whether a robot that takes looks is connected, and the
+        look shown now. The driver's parts never fail the view: a safe default instead."""
+        assert expressions is not None and look_driver is not None
+        view = expressions.view()
+        try:
+            robot_looks = bool(look_driver.robot_looks)
+        except Exception:
+            log.exception("Dashboard: couldn't read whether the robot takes looks")
+            robot_looks = False
+        try:
+            current = look_driver.current_look
+        except Exception:
+            log.exception("Dashboard: couldn't read the current look")
+            current = None
+        return {**view, "robot_looks": robot_looks, "current": current}
+
+    async def expressions_answer() -> Response:
+        try:
+            return JSONResponse(await asyncio.to_thread(expressions_view))
+        except Exception as exc:
+            log.warning("Dashboard: couldn't read the expressions (%s)", type(exc).__name__)
+            return JSONResponse(
+                {"error": f"Couldn't read the expressions ({type(exc).__name__})."},
+                status_code=503,
+            )
+
+    @app.get("/api/expressions")
+    async def get_expressions() -> Response:
+        # Our Host only, like /api/personality: the library holds no secret.
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        return await expressions_answer()
+
+    @app.put("/api/expressions")
+    async def put_expressions(request: Request) -> Response:
+        body = await _json_object(request)
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        if isinstance(body, Response):
+            return body
+        try:
+            _, errors = await asyncio.to_thread(expressions.update, body)
+        except OSError as exc:
+            return _store_failed(exc)
+        if errors:
+            return JSONResponse({"errors": errors}, status_code=400)
+        log.info("Dashboard: expressions changed")
+        return await expressions_answer()
+
+    @app.delete("/api/expressions")
+    async def reset_expressions(request: Request) -> Response:
+        await _read_capped(request)  # no body is needed; read it, so it closes cleanly
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        try:
+            await asyncio.to_thread(expressions.reset_all)
+        except OSError as exc:
+            return _store_failed(exc)
+        log.info("Dashboard: expressions reset")
+        return await expressions_answer()
+
+    @app.delete("/api/expressions/{name}")
+    async def reset_expression(name: str, request: Request) -> Response:
+        await _read_capped(request)
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        try:
+            await asyncio.to_thread(expressions.reset, name)
+        except KeyError:
+            return JSONResponse({"error": "No such built-in expression."}, status_code=404)
+        except OSError as exc:
+            return _store_failed(exc)
+        log.info("Dashboard: expression %s reset", name)  # a built-in's name: plain letters
+        return await expressions_answer()
+
+    @app.post("/api/expressions/preview")
+    async def preview_look(request: Request) -> Response:
+        body = await _json_object(request)
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        if isinstance(body, Response):
+            return body
+        look, errors = check_look(body.get("look"))
+        if look is None:
+            return JSONResponse({"errors": errors}, status_code=400)
+        ok, why = await asyncio.to_thread(look_driver.preview, look)
+        if not ok:
+            return JSONResponse({"error": why or "Couldn't show the look."}, status_code=409)
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/expressions/preview/stop")
+    async def stop_preview(request: Request) -> Response:
+        await _read_capped(request)
+        if expressions is None or look_driver is None:
+            return no_expressions()
+        await asyncio.to_thread(look_driver.stop_preview)
+        return JSONResponse({"ok": True})
 
     # --- apps and bookmarks ---
 
@@ -586,6 +699,11 @@ def create_dashboard(
         finally:
             if hold:  # the tab went away holding Talk: its release may never come
                 release_held("the page went away")
+            if look_driver is not None:  # nor can it stop its preview any more
+                try:
+                    look_driver.on_page_closed()  # quick: takes the driver's lock only
+                except Exception:
+                    log.exception("Dashboard: the look driver's page-closed hook failed")
             bus.unsubscribe(queue)
             receiver.cancel()
             if getter is not None:

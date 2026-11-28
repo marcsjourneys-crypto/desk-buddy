@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from desk_buddy import expressions
 from desk_buddy.apps_store import AppsStore
 from desk_buddy.audio import AudioDeviceError, Microphone, Speaker, check_audio_devices
 from desk_buddy.brain.memory import Conversation
@@ -28,8 +29,10 @@ from desk_buddy.config import (
 )
 from desk_buddy.dashboard import build_status, create_dashboard, start_dashboard
 from desk_buddy.events import EventBus
+from desk_buddy.expressions import ExpressionStore
 from desk_buddy.link.switch import DeviceSwitch, Robot
 from desk_buddy.llm import create_chat, prompt_for, web_search_blocked
+from desk_buddy.look_driver import LookDriver, loop_call_later
 from desk_buddy.loop import HandsFree, Orchestrator, State
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.ptt import KeyWatcher, parse_key
@@ -118,7 +121,13 @@ async def _run(settings: Settings) -> None:
         speaker = Speaker()
         stack.callback(speaker.close)
         bus = EventBus()  # live events for the dashboard; never blocks the voice loop
-        personality = PersonalityStore()  # edited on the dashboard; defaults otherwise
+        # The eyes' expressions (the Eyes tab); their usable names are the emotion tags.
+        expression_store = ExpressionStore()
+        # Edited on the dashboard; defaults otherwise. A canned line may use any usable
+        # expression of the library as it is now.
+        personality = PersonalityStore(
+            names=lambda: expressions.usable_names(expression_store.current())
+        )
         apps = AppsStore()  # the apps and websites CARL may open, from the Apps tab
         skills = SkillsStore()  # which of the user's skills are approved (Apps tab)
         skill_runner = _skill_runner(settings)
@@ -135,11 +144,18 @@ async def _run(settings: Settings) -> None:
             apps_ducker=_apps_ducker(settings),
             skills=skills,
             skill_runner=skill_runner,
+            # Read at each question (Brain.before_question): one snapshot per question.
+            hints=lambda: expressions.hints(expression_store.current()),
         )
         stack.callback(brain.close)  # runs after the farewell, which restores the music
         conversation = Conversation(settings.history_turns)
         # A connected robot takes over the mic, speaker and button; else the PC's are used.
         switch = DeviceSwitch(mic, speaker)
+        main_loop = asyncio.get_running_loop()
+        # What the eyes show, worked out here and sent to a robot that takes looks.
+        look_driver = LookDriver(
+            expression_store, switch, bus, call_later=loop_call_later(main_loop)
+        )
         live = LiveSettings(settings)
 
         def on_question() -> None:
@@ -149,8 +165,15 @@ async def _run(settings: Settings) -> None:
             brain.guard.new_question()
 
         def on_state(state: State) -> None:
+            # The look first, then the state: the robot gets the new look before the
+            # state message (each never blocks or raises).
+            look_driver.on_state(state)
             switch.send_state(state)
             brain.on_state(state)  # ducking; never blocks or raises
+
+        def on_emotion(name: str) -> None:
+            look_driver.on_emotion(name)
+            switch.send_emotion(name)
 
         orchestrator = Orchestrator(
             mic=switch.mic,
@@ -160,8 +183,11 @@ async def _run(settings: Settings) -> None:
             speaker=switch.player,
             conversation=conversation,
             on_state=on_state,
-            on_emotion=switch.send_emotion,
+            on_emotion=on_emotion,
             on_question=on_question,
+            # The tags each reply may use: the same snapshot as the prompt's, taken by
+            # on_question (Brain.before_question) before the turn reads it.
+            emotions=lambda: [name for name, _ in brain.hints],
             bus=bus,
             personality=personality.current,
             confirmations=brain.confirmations,
@@ -176,7 +202,6 @@ async def _run(settings: Settings) -> None:
         live.on_now(lambda old, new: _set_speed(synthesizer, new.tts_speed))
         live.on_now(brain.on_settings_now)  # computer control off: at once
         live.on_now(lambda old, new: send_wake_config(switch, old, new))  # to the robot now
-        main_loop = asyncio.get_running_loop()
         live.on_now(lambda old, new: stop_when_wake_word_off(main_loop, orchestrator, old, new))
 
         events: asyncio.Queue[str] = asyncio.Queue()
@@ -196,6 +221,9 @@ async def _run(settings: Settings) -> None:
                 on_wake=lambda score: _on_wake(on_key, events, score),
                 # Sent after each welcome; a blank threshold leaves the robot's own.
                 wake_config=lambda: (live.latest.wake_word, live.latest.wake_threshold),
+                # The welcome's looks (sleep_look, then look), and robots coming and going.
+                looks=look_driver.welcome_looks,
+                on_robot=look_driver.on_robot,
             )
             try:
                 server = await start_server(app, settings.server_host, settings.server_port)
@@ -247,9 +275,15 @@ async def _run(settings: Settings) -> None:
                 state=orchestrator.state.value,
                 dashboard_port=settings.dashboard_port,
                 computer_control=brain.guard.enabled,  # what's in force right now
+                expressions_error=expression_store.error,  # a corrupt file: a banner
             ),
+            # The library as saved now (not the question's snapshot), so an edit on the
+            # Eyes tab shows in the preview at once.
             preview=lambda: prompt_for(
-                live.current, brain.tools, personality.current(), hints=brain.hints
+                live.current,
+                brain.tools,
+                personality.current(),
+                hints=expressions.hints(expression_store.current()),
             ),
             apps=apps,
             skills=skills,
@@ -257,6 +291,8 @@ async def _run(settings: Settings) -> None:
             setup_lock=setup_lock,
             builder=builder,
             control=dashboard_control(on_key, events),
+            expressions=expression_store,
+            look_driver=look_driver,
         )
         dashboard = await start_dashboard(dashboard_app, settings.dashboard_port)
         if dashboard is not None:  # never fatal: CARL runs without it

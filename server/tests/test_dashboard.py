@@ -19,6 +19,8 @@ from desk_buddy.apps_store import AppsStore
 from desk_buddy.config import Settings
 from desk_buddy.dashboard import build_status, create_dashboard, start_dashboard
 from desk_buddy.events import EventBus
+from desk_buddy.expressions import ExpressionStore, default_library
+from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
 from desk_buddy.settings_store import LiveSettings, SettingsStore
 
@@ -995,3 +997,425 @@ def test_the_event_socket_closing_with_no_hold_sends_nothing(tmp_path):
 
     asyncio.run(run())
     assert calls == ["down", "up"]
+
+
+# --- the expression library (M9) ---
+
+
+class LookSwitch:
+    """The driver's switch: records what it was asked to send, and delivers it."""
+
+    def __init__(self):
+        self.sent = []
+
+    def send_look(self, look):
+        self.sent.append(("look", look))
+        return True
+
+    def send_sleep_look(self, look):
+        self.sent.append(("sleep_look", look))
+        return True
+
+
+def looks_parts(tmp_path):
+    """A real store and driver: library changes followed at once, other timers kept."""
+    store = ExpressionStore(tmp_path / "expressions.json")
+    switch = LookSwitch()
+    timers = []
+
+    def call_later(delay, fn):
+        if delay == 0:
+            fn()
+        else:
+            timers.append((delay, fn))
+
+    driver = LookDriver(store, switch, call_later=call_later)
+    return store, switch, driver
+
+
+def with_smug(library, *, idle=None):
+    """The library plus an own expression, smug (optionally the idle state's look)."""
+    lib = json.loads(json.dumps(library))
+    look = dict(lib["expressions"][0]["look"], color="#ff8800")
+    lib["expressions"].append({"name": "smug", "hint": "being smug", "usable": True, "look": look})
+    if idle:
+        lib["states"]["idle"] = idle
+    return lib
+
+
+def test_expressions_get_needs_our_host_only_and_shows_the_robot_and_the_look(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            status, _, body = await call("GET", d.base + "/api/expressions")  # no token
+            assert status == 200, body
+            view = json.loads(body)
+            assert view["library"] == default_library().to_json()
+            assert view["builtins"][0] == "neutral" and view["limit"] == 24
+            assert view["error"] is None and view["invalid"] == []
+            assert view["robot_looks"] is False
+            assert view["current"] == {
+                "look": default_library().look("neutral").to_json(),
+                "preview": False,
+            }
+            driver.on_robot(True, True)
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            assert json.loads(body)["robot_looks"] is True
+            status, _, _ = await call(
+                "GET", d.base + "/api/expressions", headers={"Host": f"evil.example:{d.port}"}
+            )
+            assert status == 403
+
+    asyncio.run(run())
+
+
+def test_expressions_get_survives_a_failing_driver(tmp_path):
+    store = ExpressionStore(tmp_path / "expressions.json")
+
+    class Broken:
+        @property
+        def robot_looks(self):
+            raise RuntimeError("boom")
+
+        @property
+        def current_look(self):
+            raise RuntimeError("boom")
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=Broken()) as d:
+            status, _, body = await call("GET", d.base + "/api/expressions")
+            assert status == 200, body
+            view = json.loads(body)
+            assert (view["robot_looks"], view["current"]) == (False, None)
+            assert view["library"] == default_library().to_json()
+
+    asyncio.run(run())
+
+
+def test_expressions_put_then_get_round_trip(tmp_path):
+    store, switch, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            lib = with_smug(json.loads(body)["library"], idle="smug")
+            status, _, body = await call(
+                "PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d)
+            )
+            assert status == 200, body
+            put_view = json.loads(body)
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            return lib, put_view, json.loads(body)
+
+    lib, put_view, got = asyncio.run(run())
+    assert put_view == got  # the PUT answers with the fresh GET body
+    assert got["library"] == lib
+    assert got["current"]["look"]["color"] == "#ff8800"  # idle now shows smug
+    assert store.current().get("smug").hint == "being smug"
+    assert json.loads((tmp_path / "expressions.json").read_text(encoding="utf-8")) == lib
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"expressions": [], "states": {}},
+        {"expressions": "all", "states": {}},
+        {"library": {}},
+    ],
+)
+def test_a_bad_library_is_a_400_with_its_errors(tmp_path, body):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            return await call(
+                "PUT", d.base + "/api/expressions", body=body, headers=change_headers(d)
+            )
+
+    status, _, text = asyncio.run(run())
+    errors = json.loads(text)["errors"]
+    assert status == 400 and errors and all(isinstance(e, str) for e in errors)
+    assert not (tmp_path / "expressions.json").exists()
+    assert store.current() == default_library()
+
+
+def test_a_body_that_isnt_a_json_object_is_a_400(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            return [
+                (await call(method, d.base + path, body=["x"], headers=change_headers(d)))[0]
+                for method, path in (
+                    ("PUT", "/api/expressions"),
+                    ("POST", "/api/expressions/preview"),
+                )
+            ]
+
+    assert asyncio.run(run()) == [400, 400]
+
+
+def test_deleting_an_expression_a_state_uses_is_refused(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            lib = with_smug(default_library().to_json(), idle="smug")
+            status, _, _ = await call(
+                "PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d)
+            )
+            assert status == 200
+            lib["expressions"] = [e for e in lib["expressions"] if e["name"] != "smug"]
+            return await call(
+                "PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d)
+            )
+
+    status, _, text = asyncio.run(run())
+    assert status == 400
+    assert json.loads(text)["errors"] == [
+        "states idle: idle uses smug, which isn't in the library."
+    ]
+    assert store.current().get("smug") is not None
+
+
+def test_reset_one_built_in_or_everything(tmp_path):
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            lib = with_smug(default_library().to_json())
+            lib["expressions"][1]["hint"] = "very good news"  # happy
+            status, _, _ = await call(
+                "PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d)
+            )
+            assert status == 200
+            status, _, body = await call(
+                "DELETE", d.base + "/api/expressions/happy", headers=change_headers(d)
+            )
+            assert status == 200, body
+            names = [e["name"] for e in json.loads(body)["library"]["expressions"]]
+            assert "smug" in names and "robot_looks" in json.loads(body)
+            assert store.current().get("happy").hint == "good news, jokes, warmth"
+            for name in ("nope", "smug"):  # unknown, and an own one (not a built-in)
+                status, _, body = await call(
+                    "DELETE", d.base + f"/api/expressions/{name}", headers=change_headers(d)
+                )
+                assert status == 404 and "error" in json.loads(body)
+            status, _, body = await call(
+                "DELETE", d.base + "/api/expressions", headers=change_headers(d)
+            )
+            assert status == 200, body
+            assert json.loads(body)["library"] == default_library().to_json()
+
+    asyncio.run(run())
+    assert store.current() == default_library()
+
+
+def test_preview_refused_bad_shown_and_stopped(tmp_path):
+    store, switch, driver = looks_parts(tmp_path)
+    look = dict(default_library().look("neutral").to_json(), color="#00ff00")
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            url = d.base + "/api/expressions/preview"
+            status, _, body = await call(
+                "POST", url, body={"look": look}, headers=change_headers(d)
+            )
+            assert status == 409
+            assert json.loads(body) == {"error": "Connect the robot to show a look on it."}
+            driver.on_robot(True, True)
+            for bad in ({"look": {"kind": "wink"}}, {"look": None}, {}):
+                status, _, body = await call("POST", url, body=bad, headers=change_headers(d))
+                assert status == 400 and json.loads(body)["errors"], bad
+            status, _, body = await call(
+                "POST", url, body={"look": look}, headers=change_headers(d)
+            )
+            assert (status, json.loads(body)) == (200, {"ok": True})
+            assert driver.previewing
+            assert switch.sent[-1][0] == "look" and switch.sent[-1][1].color == "#00ff00"
+            driver.on_state("thinking")  # busy now: refused
+            status, _, body = await call(
+                "POST", url, body={"look": look}, headers=change_headers(d)
+            )
+            assert status == 409 and "busy" in json.loads(body)["error"]
+            driver.on_state("idle")
+            status, _, _ = await call("POST", url, body={"look": look}, headers=change_headers(d))
+            assert status == 200 and driver.previewing
+            status, _, body = await call("POST", url + "/stop", headers=change_headers(d))
+            assert (status, json.loads(body)) == (200, {"ok": True})
+            assert not driver.previewing
+            assert switch.sent[-1][1] == default_library().look("neutral")
+
+    asyncio.run(run())
+
+
+def test_a_closing_page_socket_ends_the_preview(tmp_path):
+    store, switch, driver = looks_parts(tmp_path)
+    driver.on_robot(True, True)
+    look = dict(default_library().look("neutral").to_json(), color="#00ff00")
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin):
+                status, _, _ = await call(
+                    "POST",
+                    d.base + "/api/expressions/preview",
+                    body={"look": look},
+                    headers=change_headers(d),
+                )
+                assert status == 200 and driver.previewing
+            async with asyncio.timeout(2):
+                while driver.previewing:
+                    await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert switch.sent[-1][1] == default_library().look("neutral")
+
+
+def test_a_failing_page_closed_hook_never_breaks_the_socket(tmp_path, caplog):
+    store = ExpressionStore(tmp_path / "expressions.json")
+    closed = []
+
+    class Broken:
+        robot_looks = False
+        current_look = None
+
+        def on_page_closed(self):
+            closed.append(True)
+            raise RuntimeError("boom")
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=Broken()) as d:
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin):
+                pass
+            async with asyncio.timeout(2):
+                while not closed:
+                    await asyncio.sleep(0.01)
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
+                d.bus.publish("state", name="idle")
+                assert json.loads(await asyncio.wait_for(ws.recv(), 2))["type"] == "state"
+
+    asyncio.run(run())
+    assert "the look driver's page-closed hook failed" in caplog.text
+
+
+EXPRESSION_CHANGES = (
+    ("PUT", "/api/expressions", default_library().to_json()),
+    ("DELETE", "/api/expressions/happy", None),
+    ("DELETE", "/api/expressions", None),
+    ("POST", "/api/expressions/preview", {"look": default_library().look("neutral").to_json()}),
+    ("POST", "/api/expressions/preview/stop", None),
+)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-CARL-Token": TOKEN},  # no Origin
+        {"Origin": "ORIGIN"},  # no token
+        {"Origin": "ORIGIN", "X-CARL-Token": "wrong"},
+        {"Origin": "http://evil.example", "X-CARL-Token": TOKEN},
+        {"Origin": "ORIGIN", "X-CARL-Token": TOKEN, "Host": "evil.example:HOSTPORT"},
+    ],
+)
+def test_expression_changes_need_our_host_origin_and_token(tmp_path, headers):
+    store, switch, driver = looks_parts(tmp_path)
+    driver.on_robot(True, True)
+    sent_before = list(switch.sent)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            sent = {
+                k: (d.origin if v == "ORIGIN" else v.replace("HOSTPORT", str(d.port)))
+                for k, v in headers.items()
+            }
+            return [
+                (await call(method, d.base + path, body=body, headers=sent))[0]
+                for method, path, body in EXPRESSION_CHANGES
+            ]
+
+    assert asyncio.run(run()) == [403] * len(EXPRESSION_CHANGES)
+    assert not (tmp_path / "expressions.json").exists()
+    assert switch.sent == sent_before and not driver.previewing
+
+
+@pytest.mark.parametrize("which", ["neither", "no store", "no driver"])
+def test_without_a_store_or_driver_every_expressions_endpoint_is_a_503(tmp_path, which):
+    store, _, driver = looks_parts(tmp_path)
+    extra = {
+        "neither": {},
+        "no store": {"look_driver": driver},
+        "no driver": {"expressions": store},
+    }[which]
+
+    async def run():
+        async with running(tmp_path, **extra) as d:
+            results = [(await call("GET", d.base + "/api/expressions"))[0]]
+            for method, path, body in EXPRESSION_CHANGES:
+                results.append(
+                    (await call(method, d.base + path, body=body, headers=change_headers(d)))[0]
+                )
+            return results
+
+    assert asyncio.run(run()) == [503] * (len(EXPRESSION_CHANGES) + 1)
+
+
+def test_a_failed_expressions_save_is_a_json_error(tmp_path, monkeypatch):
+    import desk_buddy.expressions as expressions
+
+    def disk_full(path, data):
+        raise OSError("disk full")
+
+    store, _, driver = looks_parts(tmp_path)
+    monkeypatch.setattr(expressions, "write_json_atomic", disk_full)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            return [
+                await call(
+                    "PUT",
+                    d.base + "/api/expressions",
+                    body=with_smug(default_library().to_json()),
+                    headers=change_headers(d),
+                ),
+                await call("DELETE", d.base + "/api/expressions/happy", headers=change_headers(d)),
+                await call("DELETE", d.base + "/api/expressions", headers=change_headers(d)),
+            ]
+
+    for status, _, body in asyncio.run(run()):
+        assert status == 503
+        assert "Couldn't save" in json.loads(body)["error"]
+
+
+def test_a_corrupt_expressions_file_shows_in_the_view_and_the_status(tmp_path):
+    (tmp_path / "expressions.json").write_text("{nope", encoding="utf-8")
+    store, _, driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=driver) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            return json.loads(body)
+
+    view = asyncio.run(run())
+    assert "expressions.json" in view["error"]
+    status = build_status(
+        Settings(anthropic_api_key="k"),
+        voice="sapi",
+        tools=(),
+        robot=None,
+        state="idle",
+        dashboard_port=8766,
+        expressions_error=store.error,
+    )
+    assert status["expressions_error"] == store.error
+    plain = build_status(
+        Settings(anthropic_api_key="k"),
+        voice="sapi",
+        tools=(),
+        robot=None,
+        state="idle",
+        dashboard_port=8766,
+    )
+    assert plain["expressions_error"] is None

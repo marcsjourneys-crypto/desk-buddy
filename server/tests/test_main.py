@@ -711,6 +711,154 @@ def test_failing_hints_keep_the_last_ones(monkeypatch):
     assert brain.hints == (("neutral", ""),)
 
 
+# --- the expression library and the look driver (M9) ---
+
+
+@pytest.fixture
+def looks(monkeypatch):
+    """The look driver __main__ makes, the dashboard's arguments, and the order of the
+    state and emotion calls between the driver and the switch."""
+    made, order, dash = [], [], []
+
+    class SpyDriver(entry.LookDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+        def on_state(self, state):
+            order.append(("driver", state))
+            super().on_state(state)
+
+        def on_emotion(self, name):
+            order.append(("driver emotion", name))
+            super().on_emotion(name)
+
+    class SpySwitch(entry.DeviceSwitch):
+        def send_state(self, state):
+            order.append(("switch", state))
+            super().send_state(state)
+
+        def send_emotion(self, name):
+            order.append(("switch emotion", name))
+            super().send_emotion(name)
+
+    real_dashboard = entry.create_dashboard
+
+    def spy_dashboard(**kwargs):
+        dash.append(kwargs)
+        return real_dashboard(**kwargs)
+
+    monkeypatch.setattr(entry, "LookDriver", SpyDriver)
+    monkeypatch.setattr(entry, "DeviceSwitch", SpySwitch)
+    monkeypatch.setattr(entry, "create_dashboard", spy_dashboard)
+    return made, order, dash
+
+
+def smug_library():
+    from desk_buddy.expressions import default_library
+
+    lib = default_library().to_json()
+    look = dict(lib["expressions"][0]["look"], color="#ff8800")
+    lib["expressions"].append({"name": "smug", "hint": "being smug", "usable": True, "look": look})
+    return lib
+
+
+def write_expressions(tmp_path, text):
+    folder = tmp_path / "desk-buddy"
+    folder.mkdir(exist_ok=True)
+    (folder / "expressions.json").write_text(text, encoding="utf-8")
+
+
+def test_main_makes_one_store_and_driver_and_gives_them_to_the_dashboard(
+    fakes, calls, looks, tmp_path
+):
+    made, _, dash = looks
+    assert entry.main() == 0
+    (driver,) = made
+    store = driver._store
+    assert store.path == tmp_path / "desk-buddy" / "expressions.json"  # never the real one
+    assert isinstance(driver._switch, entry.DeviceSwitch)
+    assert driver._bus is orchestrator_kwargs(calls)["bus"]
+    (kwargs,) = dash
+    assert kwargs["expressions"] is store
+    assert kwargs["look_driver"] is driver
+
+
+def test_the_state_reaches_the_look_driver_before_the_robot(fakes, calls, looks):
+    made, order, _ = looks
+    entry.main()
+    kwargs = orchestrator_kwargs(calls)
+    order.clear()
+    kwargs["on_state"](entry.State.LISTENING)
+    assert order == [("driver", entry.State.LISTENING), ("switch", entry.State.LISTENING)]
+    order.clear()
+    kwargs["on_emotion"]("happy")
+    assert order == [("driver emotion", "happy"), ("switch emotion", "happy")]
+
+
+def test_create_app_gets_the_welcome_looks_and_the_robot_hook(monkeypatch, fakes, calls, looks):
+    made, _, _ = looks
+    monkeypatch.setattr(
+        entry, "load_settings", lambda: Settings(anthropic_api_key="k", robot_token=TOKEN)
+    )
+    entry.main()
+    (app_kwargs,) = [c[1] for c in calls if isinstance(c, tuple) and c[0] == "create_app"]
+    (driver,) = made
+    assert app_kwargs["looks"] == driver.welcome_looks
+    assert app_kwargs["on_robot"] == driver.on_robot
+
+
+def test_the_loops_emotions_are_the_brains_hints_snapshot(fakes, calls, looks, tmp_path):
+    write_expressions(tmp_path, json.dumps(smug_library()))
+    made, _, _ = looks
+    entry.main()
+    kwargs = orchestrator_kwargs(calls)
+    emotions = kwargs["emotions"]
+    assert list(emotions()) == [
+        "neutral",
+        "happy",
+        "sad",
+        "surprised",
+        "sleepy",
+        "thinking",
+        "curious",
+        "smug",
+    ]
+    made[0]._store.reset_all()  # a change between questions...
+    assert "smug" in emotions()  # ...waits for the next one
+    kwargs["on_question"]()  # Brain.before_question takes the new snapshot
+    assert "smug" not in emotions()
+
+
+def test_canned_lines_may_use_the_librarys_usable_names(fakes, calls, looks, tmp_path):
+    write_expressions(tmp_path, json.dumps(smug_library()))
+    entry.main()
+    personality = orchestrator_kwargs(calls)["personality"].__self__
+    assert "smug" in personality.view()["emotions"]
+
+
+def test_the_dashboards_prompt_preview_reads_the_live_hints(fakes, calls, looks):
+    made, _, dash = looks
+    entry.main()
+    made[0]._store.update(smug_library())  # saved on the Eyes tab, no question since
+    assert "smug" not in orchestrator_kwargs(calls)["emotions"]()
+    assert "[smug] being smug" in dash[0]["preview"]()
+
+
+def test_a_corrupt_expressions_file_shows_a_banner_in_the_status(fakes, calls, looks, tmp_path):
+    write_expressions(tmp_path, "{nope")
+    _, _, dash = looks
+    entry.main()
+    status = dash[0]["status"]()
+    assert "expressions.json" in status["expressions_error"]
+
+
+def test_no_banner_for_a_good_expressions_file(fakes, calls, looks):
+    _, _, dash = looks
+    entry.main()
+    assert dash[0]["status"]()["expressions_error"] is None
+
+
 def test_an_approval_change_rebuilds_the_tools_at_the_next_question_only(monkeypatch, tmp_path):
     from desk_buddy.skills_store import SkillsStore
 
