@@ -1,6 +1,6 @@
 # Robot ↔ server protocol
 
-Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), and for the wake word (2026-11-26). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
+Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), for the wake word (2026-11-26), and for looks in M9 (2026-11-28). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
 - the robot firmware (`firmware/src/net.cpp`);
 - the fake robot (`python -m desk_buddy.fake_robot`), a reference client in Python.
 
@@ -24,10 +24,12 @@ Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-2
    - `token`: the same value as `ROBOT_TOKEN` in the server's `.env` (at least 16 characters, at most 256). It is compared in constant time and never logged. The firmware also refuses tokens with spaces, quotes or backslashes.
    - `fw_version`: optional, any string. The server keeps the first 64 characters for its log.
    - `looks`: optional. `1` means the robot takes [`look` and `sleep_look`](#looks). Only a JSON integer counts: any integer of 1 or more means 1, and anything else (missing, `0`, `true`, `1.0`, `"1"`) means 0. It's never an error.
-3. The server replies `welcome`, then `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`), then the current `state`:
+3. The server replies, in this order: `welcome`; `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`); to a robot that said `"looks": 1` only, `sleep_look` (the asleep look) and `look` (the look to show now); then the current `state`:
    ```json
    {"type": "welcome"}
    {"type": "wake_config", "enabled": true, "threshold": 0.97}
+   {"type": "sleep_look", "kind": "shape", …}
+   {"type": "look", "kind": "shape", …}
    {"type": "state", "name": "idle"}
    ```
 4. Messages then flow both ways until either side closes.
@@ -79,7 +81,7 @@ A `wake` while CARL isn't idle is ignored, and the robot drops its pre-roll if `
 
 After a reply to a question that started with the wake word (or with a follow-up), the server sends `state listening` again as soon as the reply's audio ends (each sentence already ends with 0.25 s of silence), and the robot streams as usual: no new message is needed. If nobody speaks within 5 s (`FOLLOW_UP_SECONDS`), it goes back to `idle`; if speech starts, it is a new question, which may last up to 15 s. There are at most 5 follow-ups in a row; then only the wake word or the key starts a question. A reply that was cut off, failed, or refused gets no follow-up.
 
-**Privacy:** audio leaves the robot only after the phrase is heard, while the key is held, or during a follow-up window after a hands-free reply (5 s of listening, up to 15 s if speech starts, at most 3 times in a row).
+**Privacy:** audio leaves the robot only after the phrase is heard, while the key is held, or during a follow-up window after a hands-free reply (5 s of listening, up to 15 s if speech starts, at most 5 times in a row).
 
 ## Server → robot
 
@@ -87,7 +89,7 @@ After a reply to a question that started with the wake word (or with a follow-up
 |---|---|---|
 | `welcome` | `{"type": "welcome"}` | Hello accepted. |
 | `state` | `{"type": "state", "name": "listening"}` | One of `idle`, `listening`, `thinking`, `speaking`. `sleeping` is reserved. |
-| `emotion` | `{"type": "emotion", "name": "happy"}` | Sent once per reply, before `state speaking`. One of `neutral`, `happy`, `sad`, `surprised`, `sleepy`, `thinking`, `curious`. |
+| `emotion` | `{"type": "emotion", "name": "happy"}` | Sent once per reply, before `state speaking`. The name of a usable expression in the library: the built-ins `neutral`, `happy`, `sad`, `surprised`, `sleepy`, `thinking`, `curious`, or one the user added on the Eyes tab (2–20 lowercase letters). A robot without looks shows a name it doesn't know as it would `neutral`. |
 | `audio_start` | `{"type": "audio_start", "rate": 16000}` | One sentence of speech follows as binary frames. |
 | `audio_end` | `{"type": "audio_end"}` | The sentence's audio is complete; play out what is buffered. |
 | `audio_stop` | `{"type": "audio_stop"}` | Interrupted: drop everything buffered and stop playing now. |
@@ -98,7 +100,7 @@ After a reply to a question that started with the wake word (or with a follow-up
 | `volume` | `{"type": "volume", "level": 70}` | **Reserved.** |
 | `wake_config` | `{"type": "wake_config", "enabled": true, "threshold": 0.97}` | The wake word on or off, and optionally its detection threshold (a number from 0.5 to 0.99). Both fields are optional for the robot; the server always sends `enabled` and leaves `threshold` out when `WAKE_THRESHOLD` is blank, so the robot keeps whatever it has. A threshold the server sent earlier stays in force until the robot restarts: blanking `WAKE_THRESHOLD` brings back the robot's own (NVS) threshold only after a robot restart. Sent right after `welcome`, and again at once when either setting changes on the dashboard. It overrides the robot's own NVS settings until the robot restarts. With `WAKE_WORD` off the server also ignores any `wake` that still arrives. |
 
-The robot should ignore any message type it doesn't know, so new ones can be added without breaking old firmware.
+The robot ignores any message type it doesn't know, and any key it doesn't use in a message it does know, so new ones can be added without breaking old firmware.
 
 ### Looks
 
@@ -121,6 +123,10 @@ Since M9 the server holds CARL's expression library (the dashboard's Eyes tab) a
 - Every value is a real number (never a bool, NaN or infinity), rounded to 4 decimals; unknown keys are never sent. The largest legal message is about 500 bytes, well under the robot's 1 KB.
 
 **Compatibility.** An older robot (no `looks` in its hello) gets no `look` or `sleep_look` and keeps choosing its own looks from `state` and `emotion`. `state` and `emotion` are still sent to every robot, so the firmware keeps using them for everything that isn't a look (it streams its mic while the state is `listening`, for one).
+
+**When they're sent.** `look` goes out whenever the look the server works out changes (state, the reply's emotion, a saved library change, or a dashboard preview), and once after each `welcome`. `sleep_look` goes out after each `welcome` and when a save changes the asleep look.
+
+**What the robot does** (`firmware/src/net.cpp`, `eyes.cpp`, `settings.cpp`): after its first `look` it stops choosing looks from `state` and `emotion` until the link drops. A message that fails any check is dropped (the serial log says so once) and the eyes keep what they show. It saves `sleep_look` in NVS (only when it differs, at most once a minute) and shows it at boot and whenever the link is down; with none saved, its built-in sleep look.
 
 A typical turn, as the robot sees it:
 

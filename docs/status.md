@@ -4,15 +4,28 @@ Where the project stands, so work can resume after a break. Update this when a m
 
 ## Waiting for your check
 
-1. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"):
+1. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
+   1. Flash the new firmware (`pio run -t upload` from PowerShell, with the serial monitor closed) and run `pio test` on the board.
+   2. On the Eyes tab, tune happy with **Show on robot** on: the robot matches the page. Save.
+   3. Add `smug` with a hint, ask CARL something smug-worthy, and see the Live tab show `smug`.
+   4. Change the listening state's look and say "Hey CARL": the robot shows it.
+   5. Stop the server: the robot shows the asleep look you set. Then restart it.
+2. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"). **Partly done:** on 2026-11-28 the user built, tried and installed a 5-day forecast recipe, which covers building, Try and Install (steps 1 and 2). Still to check: asking it by voice, and steps 3 and 4.
    1. Ask for "the temperature where I am". The card lists the sites, the plain-words summary ("How it works") and what to say; **Try it** gives a sensible sentence.
    2. **Install** it (it's ticked with a "recipe" badge), then ask CARL by voice: it answers with the temperature.
    3. Build "the top 3 BBC world headlines", with pages: CARL reads 3 headlines, and "open number 2" asks for a yes, then opens it.
    4. **Change** the weather skill ("say it in Celsius"), Try it, Install: the new version answers.
-2. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
-3. **Morning brief**: tick it off (it already works in real use).
-4. **A TV evening** counting false wakes on the Live tab.
-5. **The servo sweep**, once the 5 V supply is wired.
+3. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
+4. **Morning brief**: tick it off (it already works in real use).
+5. **A TV evening** counting false wakes on the Live tab.
+6. **The servo sweep**, once the 5 V supply is wired.
+
+## 2026-11-28 — M9 expressions (user check pending)
+
+- **Built:** `docs/plans/2026-11-28-m9-expressions.md` (design in `…-m9-expressions-design.md`). An **Eyes** tab on the dashboard: tune CARL's eye looks (shapes and the three animations, a colour each, an optional different right eye), add expressions that become emotion tags with a hint for CARL, and pick the look for idle, listening, thinking and asleep. The page draws the eyes with the firmware's maths (`eyes.js`, also on the Live tab, replacing the SVG eye). The server works out the look (`expressions.py`, `look_driver.py`) and sends its numbers (`look`, `sleep_look`) to a robot that says `"looks": 1`; **Show on robot** previews edits live while CARL is idle. Saves carry a version, so two tabs can't overwrite each other. Why: `docs/decisions.md`.
+- **Firmware** `0.4.0-looks`: applies the server's looks, keeps the asleep look in NVS (shown with no link), and a serial `look` command. It builds (`pio run`); **the Unity tests haven't been run on the board yet** (step 1 of the check).
+- **Tests:** 3218 server tests pass (30 integration tests deselected).
+- **Not pushed yet.** Push only when the user asks.
 
 ## 2026-11-27 — Recipe skills replace the sandbox (user check pending)
 

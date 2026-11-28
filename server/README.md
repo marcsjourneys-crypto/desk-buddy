@@ -59,6 +59,17 @@ With the robot connected, say "Hey CARL" and then your question, no key needed. 
 - **Privacy:** the robot sends no audio until it hears the phrase or you press the key, except in a follow-up window after a hands-free reply (5 s of listening, up to 15 s if you speak, at most 5 in a row). Your words then go to the PC, which transcribes them locally; only the text goes to Anthropic, as with the key.
 - No robot connected: the PC mic stays push-to-talk only.
 
+## The Eyes tab
+
+CARL's eye looks live in an expression library on the dashboard's **Eyes** tab (saved in `%LOCALAPPDATA%\desk-buddy\expressions.json`). The page draws the eyes with the robot's own maths, so what you see is what the robot shows.
+
+- **Tune a look:** pick an expression on the left. Change its kind (a shape, or the thinking, surprised or excited animation), colour and sliders; tick **Right eye differs** for a second set (otherwise the right eye mirrors the left, tilt only). **Save** sends it to the robot at once; **Revert** drops your edits; **Reset to default** puts a built-in back. Unsaved edits are kept (marked with a dot) when you switch expressions or tabs.
+- **Add an expression:** **Add expression**, a name of 2–20 lowercase letters (like `smug`), and a one-line hint for CARL ("pleased with itself"). With **CARL may use it** ticked, the name becomes an emotion tag CARL can start a reply with, from the next question. The seven built-ins (neutral, happy, sad, surprised, sleepy, thinking, curious) can't be removed or renamed; **Delete** removes your own, unless a state uses it. At most 24 expressions.
+- **States:** pick the look for idle, listening, thinking and asleep. The robot keeps a copy of the asleep look and shows it whenever CARL isn't running.
+- **Show on robot** (needs the robot connected, with firmware `0.4.0-looks` or newer): your edits show on the robot's eyes as you move the sliders, while CARL is idle. It stops, and the real look comes back, when you switch it off, leave or hide the tab, after 60 s without an edit, or as soon as CARL starts listening ("Hey CARL" or the key always win).
+- **Two tabs:** if the library was saved in another tab since you opened this one, Save is refused and the page reloads the library.
+- An older robot firmware keeps its own built-in looks; the new expressions then only show on the page.
+
 ## Smarter answers
 
 CARL answers on Haiku (fast and cheap). For a hard question it uses a stronger model, Sonnet 5.5 by default:

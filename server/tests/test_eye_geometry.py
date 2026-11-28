@@ -5,9 +5,9 @@ own port is checked against the same numbers in its Unity tests.
 
 The fixture, `tests/fixtures/eye_geometry.json`, holds 6 sample looks, each with its 17
 points per lid (upper, lower) per eye (left, right). The right eye mirrors the left (only
-its tilt negated, as eyes.cpp draw() does) unless the look gives `right`, which is used as
-it is. To make
-it again after a deliberate change to the maths (inside `server/`):
+its tilt negated, as the firmware's eye::rightOf does for eyes.cpp apply()) unless the
+look gives `right`, which is used as it is. To make it again after a deliberate change to
+the maths (inside `server/`):
 
     uv run python -c "import json, sys; sys.path.insert(0, 'tests'); \
         import test_eye_geometry as t; print(json.dumps(t.make_fixture(), indent=1))" \
