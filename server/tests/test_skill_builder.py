@@ -482,7 +482,7 @@ def test_save_draft_refuses_a_slug_of_a_skill_not_built_here(tmp_path):
     (mine / "skill.json").write_text(json.dumps({"name": "Mine"}), encoding="utf-8")
     problems = rig.builder.save_draft(draft())
     assert any("isn't a recipe skill" in p for p in problems)
-    # Nor a built one, unless it's the one being changed.
+    # Nor a recipe one, unless it's the one being changed.
     (mine / "skill.json").write_text(json.dumps({"recipe": True}), encoding="utf-8")
     assert any("already a recipe skill" in p for p in rig.builder.save_draft(draft()))
 
@@ -1099,7 +1099,7 @@ def test_install_replaces_a_built_skill_only_when_changing_it(tmp_path):
     old = rig.skills_dir / "weather"
     old.mkdir()
     (old / "skill.json").write_text(json.dumps({"recipe": True, "name": "Old"}), encoding="utf-8")
-    # A new draft that happens to have the slug of a built skill installed since.
+    # A new draft that happens to have the slug of a recipe skill installed since.
     outcome = rig.builder.install()
     assert outcome.status == 409 and "already a recipe skill" in outcome.body["error"]
     assert json.loads((old / "skill.json").read_text(encoding="utf-8"))["name"] == "Old"
@@ -1137,7 +1137,7 @@ def test_install_reports_a_failed_approval(tmp_path):
     assert "Install again" in outcome.body["error"]
     assert calls and calls[0][0][3] == "weather" and "lock" in calls[0][1]
     assert (rig.drafts / "weather").exists()  # kept for another go
-    # Pressing Install again (now changing the installed built skill) turns it on.
+    # Pressing Install again (now changing the installed recipe skill) turns it on.
     rig.builder._approve = sb.approve_skill
     assert rig.builder.install().status == 200
     assert "weather" in rig.store.approvals()

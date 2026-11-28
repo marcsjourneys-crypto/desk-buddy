@@ -109,8 +109,28 @@ def loop_fetcher(**kw):
     return sf.Fetcher(resolver=loopback_resolver, ip_allowed=lambda ip: True, any_port=True, **kw)
 
 
+class Probe(sf.FetchSession):
+    """A FetchSession with `handle`, for these tests only: one fetch as a dict, either
+    {"error": reason} or what came back (decoded and scrubbed, as a caller passes it on)."""
+
+    def handle(self, message):
+        try:
+            got = self.fetch(message.get("fetch"), message.get("headers"))
+        except (sf.FetchRefused, sf.FetchFailed) as exc:
+            return {"error": exc.reason}
+        reply = {
+            "status": got.status,
+            "text": self.scrub(sf.decode_body(got.body, got.content_type)),
+            "content_type": got.content_type,
+            "url": self.scrub(got.url),
+        }
+        if got.truncated:
+            reply["truncated"] = True
+        return reply
+
+
 def session(fetcher=None, keys=None, m=None, logger=None, deadline=None):
-    return sf.FetchSession(
+    return Probe(
         "test-skill",
         m or manifest(),
         {KEY_NAME: KEY} if keys is None else keys,
@@ -323,11 +343,10 @@ def test_a_redirect_to_a_private_ip_is_refused(server):
 
 
 def test_keys_never_go_over_http(server):
-    ph = "{{" + KEY_NAME + "}}"
     for message in [
-        {"fetch": url(server, f"/echo?k={ph}")},
-        {"fetch": url(server, "/echo"), "headers": {"X-Api-Key": ph}},
-        {"fetch": url(server, "/echo"), "headers": {"Authorization": f"Bearer {ph}"}},
+        {"fetch": url(server, f"/echo?k={KEY}")},
+        {"fetch": url(server, "/echo"), "headers": {"X-Api-Key": KEY}},
+        {"fetch": url(server, "/echo"), "headers": {"Authorization": f"Bearer {KEY}"}},
     ]:
         assert session().handle(message) == {"error": "keys only go over https"}
 
@@ -526,11 +545,14 @@ class EchoFetcher(sf.Fetcher):
 PH = "{{" + KEY_NAME + "}}"
 
 
-def test_placeholders_in_the_url_and_headers(caplog):
+def test_a_key_in_the_url_and_headers_goes_and_is_scrubbed_from_the_reply(caplog):
     caplog.set_level(logging.DEBUG)
     fetcher = EchoFetcher()
     reply = session(fetcher).handle(
-        {"fetch": f"https://{SITE}/echo?key={PH}&q=1", "headers": {"Authorization": f"Bearer {PH}"}}
+        {
+            "fetch": f"https://{SITE}/echo?key={KEY}&q=1",
+            "headers": {"Authorization": f"Bearer {KEY}"},
+        }
     )
     sent_url, sent_headers = fetcher.sent[0]
     assert sent_url == f"https://{SITE}/echo?key={KEY}&q=1"
@@ -543,7 +565,7 @@ def test_placeholders_in_the_url_and_headers(caplog):
 def test_key_headers_stay_on_a_same_place_redirect_and_drop_elsewhere():
     fetcher = EchoFetcher({"/a": "/b", "/b": f"https://{OTHER}/c"})
     session(fetcher).handle(
-        {"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": PH, "Accept": "text/plain"}}
+        {"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": KEY, "Accept": "text/plain"}}
     )
     keys_sent = [h.get("X-Api-Key") for _, h in fetcher.sent]
     assert keys_sent == [KEY, KEY, None]
@@ -552,17 +574,17 @@ def test_key_headers_stay_on_a_same_place_redirect_and_drop_elsewhere():
 
 def test_a_redirect_to_http_drops_the_key_header():
     fetcher = EchoFetcher({"/a": f"http://{SITE}/b"})
-    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": PH}})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"X-Api-Key": KEY}})
     assert reply["status"] == 200
     assert [h.get("X-Api-Key") for _, h in fetcher.sent] == [KEY, None]
 
 
 def test_a_redirect_to_http_with_the_key_in_the_address_is_refused():
     fetcher = EchoFetcher({"/a": f"http://{SITE}/b?k={KEY}"})
-    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={PH}"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={KEY}"})
     assert reply == {"error": "redirected with a key to another place"}
     same_host = EchoFetcher({"/a": f"/b?k={KEY}"})  # same place: still https
-    assert session(same_host).handle({"fetch": f"https://{SITE}/a?k={PH}"})["status"] == 200
+    assert session(same_host).handle({"fetch": f"https://{SITE}/a?k={KEY}"})["status"] == 200
     assert len(same_host.sent) == 2
 
 
@@ -575,7 +597,7 @@ def test_a_keyless_redirect_to_http_is_allowed(caplog):
 
 def test_a_redirect_carrying_the_key_elsewhere_is_refused():
     fetcher = EchoFetcher({"/a": f"https://{OTHER}/steal?k={KEY}"})
-    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={PH}"})
+    reply = session(fetcher).handle({"fetch": f"https://{SITE}/a?k={KEY}"})
     assert reply == {"error": "redirected with a key to another place"}
     assert len(fetcher.sent) == 1
 
@@ -632,74 +654,38 @@ def test_scrub_catches_every_form_of_the_key():
         assert s.scrub(f"<{form}>") == f"<{PH}>", form
 
 
-def test_scrub_before_cut_leaves_no_partial_key():
-    s = session()
-    text = "x" * 95 + KEY
-    cut = s.cut(text, 100)
-    assert cut == ("x" * 95 + PH)[:100] and "sk-" not in cut
-    assert s.cut("x" * 10 + KEY, 100) == "x" * 10 + PH
-    assert s.cut("x" * 95 + KEY[:6], 101, cut_already=True) == "x" * 95
-
-
-def test_a_truncated_body_with_the_key_at_the_cut():
-    class Big(sf.Fetcher):
-        def fetch(self, url, headers, **kw):
-            body = ("z" * (sf.MAX_BODY - 5) + KEY[:9]).encode()
-            return sf.Fetched(200, "text/plain", body, True, url, SITE, False)
-
-    reply = session(Big()).handle({"fetch": f"https://{SITE}/"})
-    assert reply["truncated"] and reply["text"] == "z" * (sf.MAX_BODY - 5)
-
-
-def test_key_values_are_url_quoted():
-    key = "a/b?c=d&e#f@evil.example"
-    s = session(keys={KEY_NAME: key})
-    assert s._url(f"https://{SITE}/?k={{{{{KEY_NAME}}}}}") == (
-        f"https://{SITE}/?k=a%2Fb%3Fc%3Dd%26e%23f%40evil.example"
-    )
-
-
-def test_a_placeholder_cant_change_the_host():
-    s = session(keys={KEY_NAME: "evil.example"})
-    for template in [
-        "https://{{" + KEY_NAME + "}}/",
-        f"https://x.{SITE}{{{{{KEY_NAME}}}}}/",
-        "{{" + KEY_NAME + "}}://" + SITE + "/",
-    ]:
-        reply = s.handle({"fetch": template})
-        assert "error" in reply
-
-
-def test_undeclared_or_unset_keys(server):
-    assert session(keys={}).handle({"fetch": url(server, "/echo?k={{" + KEY_NAME + "}}")}) == {
-        "error": f"no key saved for {KEY_NAME}"
-    }
-    assert session(keys={"OTHER_KEY": "x" * 10}).handle(
-        {"fetch": url(server, "/echo?k={{OTHER_KEY}}")}
-    ) == {"error": "no key saved for OTHER_KEY"}
-    assert session().handle(
-        {"fetch": url(server, "/echo"), "headers": {"X-Api-Key": "{{NOPE_KEY}}"}}
-    ) == {"error": "no key saved for NOPE_KEY"}
+@pytest.mark.parametrize(
+    ("address", "headers"),
+    [
+        (f"https://{SITE}/?k={PH}", None),
+        (f"https://{SITE}/", {"X-Api-Key": PH}),
+        (f"https://{SITE}/", {"Authorization": "Bearer {{NOPE_KEY}}"}),
+        ("https://{{" + KEY_NAME + "}}/", None),
+    ],
+)
+def test_a_placeholder_left_in_a_request_is_refused(address, headers):
+    # recipe.py fills keys in itself; the session never fills a {{NAME}} in.
+    fetcher = EchoFetcher()
+    reply = session(fetcher).handle({"fetch": address, "headers": headers})
+    assert "error" in reply and fetcher.sent == []
 
 
 def test_a_key_with_a_line_break_cant_reach_a_header(server):
-    s = session(keys={KEY_NAME: "abc\r\nX-Evil: 1"})
-    reply = s.handle(
-        {"fetch": url(server, "/echo"), "headers": {"X-Api-Key": "{{" + KEY_NAME + "}}"}}
-    )
+    value = "abc\r\nX-Evil: 1"
+    s = session(keys={KEY_NAME: value})
+    reply = s.handle({"fetch": url(server, "/echo"), "headers": {"X-Api-Key": value}})
     assert reply == {"error": "a header value must be one line of plain text"}
 
 
 def test_the_key_never_reaches_logs_or_errors(server, caplog):
     caplog.set_level(logging.DEBUG)
-    ph = "{{" + KEY_NAME + "}}"
     s = session()
     replies = [
-        s.handle({"fetch": f"https://evil.example/?k={ph}"}),
-        s.handle({"fetch": url(server, f"/off-card?k={ph}")}),
-        s.handle({"fetch": url(server, "/echo"), "headers": {"X-Api-Key": ph * 30}}),
-        s.handle({"fetch": url(server, f"/nope?k={ph}")}),
-        s.handle({"fetch": f"http://{SITE}:1/?k={ph}"}),  # nothing listening
+        s.handle({"fetch": f"https://evil.example/?k={KEY}"}),
+        s.handle({"fetch": url(server, f"/off-card?k={KEY}")}),
+        s.handle({"fetch": url(server, "/echo"), "headers": {"X-Api-Key": KEY * 30}}),
+        s.handle({"fetch": url(server, f"/nope?k={KEY}")}),
+        s.handle({"fetch": f"http://{SITE}:1/?k={KEY}"}),  # over http: refused
     ]
     dumped = json.dumps(replies)
     assert KEY not in dumped and KEY not in caplog.text
@@ -711,23 +697,23 @@ def test_the_key_never_reaches_logs_or_errors(server, caplog):
 def test_a_key_only_goes_to_its_own_site():
     fetcher = EchoFetcher()
     s = session(fetcher)
-    assert s.handle({"fetch": f"https://{OTHER}/?k={PH}"}) == {
+    assert s.handle({"fetch": f"https://{OTHER}/?k={KEY}"}) == {
         "error": f"the key {KEY_NAME} only goes to {SITE}"
     }
-    assert s.handle({"fetch": f"https://{OTHER}/", "headers": {"X-Api-Key": PH}}) == {
+    assert s.handle({"fetch": f"https://{OTHER}/", "headers": {"X-Api-Key": KEY}}) == {
         "error": f"the key {KEY_NAME} only goes to {SITE}"
     }
     assert fetcher.sent == []
-    assert s.handle({"fetch": f"https://{SITE.upper()}./?k={PH}"})["status"] == 200
+    assert s.handle({"fetch": f"https://{SITE.upper()}./?k={KEY}"})["status"] == 200
 
 
 def test_a_key_header_is_dropped_on_a_redirect_to_another_card_site():
     fetcher = EchoFetcher({"/a": f"https://{OTHER}/b"})
-    session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"Authorization": PH}})
+    session(fetcher).handle({"fetch": f"https://{SITE}/a", "headers": {"Authorization": KEY}})
     assert [h.get("Authorization") for _, h in fetcher.sent] == [KEY, None]
 
 
-# --- FetchSession.fetch: the same rules, without the pipe's messages ---
+# --- FetchSession.fetch itself: what it returns and raises ---
 
 
 def test_fetch_returns_what_was_fetched(caplog):
@@ -784,7 +770,6 @@ def test_fetch_refuses_a_key_value_sent_to_another_site():
         (f"https://{OTHER}/?k={sf.quote(KEY, safe='')}", None),
         (f"https://{OTHER}/", {"X-Api-Key": KEY}),
         (f"https://{OTHER}/", {"Authorization": f"Bearer {KEY}"}),
-        (f"https://{OTHER}/?k={PH}", None),
     ]:
         with pytest.raises(sf.FetchRefused) as info:
             s.fetch(address, headers)
@@ -802,8 +787,7 @@ def test_fetch_refuses_a_key_over_http():
     for address, headers in [
         (f"http://{SITE}/?k={KEY}", None),
         (f"http://{SITE}/", {"X-Api-Key": KEY}),
-        (f"http://{SITE}/?k={PH}", None),
-        (f"http://{SITE}/", {"Authorization": f"Bearer {PH}"}),
+        (f"http://{SITE}/", {"Authorization": f"Bearer {KEY}"}),
     ]:
         with pytest.raises(sf.FetchRefused, match="keys only go over https"):
             s.fetch(address, headers)

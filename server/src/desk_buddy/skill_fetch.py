@@ -1,16 +1,16 @@
-"""The fetch rules: what a skill may GET from the web, and how CARL fetches it.
+"""The fetch rules: what a recipe skill may GET from the web, and how CARL fetches it.
 
-Everything here runs on CARL's side. `FetchSession` holds one run's fetches: GET only; at
-most MAX_FETCHES a run; the address at most MAX_FETCH_URL characters, http(s), no user
-name or password, `check_url` passes, and the host (one trailing dot stripped) is one of
-the card's `sites`; the name is resolved here and every address it resolves to must be
+`recipe.py` builds each request (with the skill's keys already filled in) and fetches it
+through a `FetchSession`, which holds one run's fetches and checks every one again: GET
+only; at most MAX_FETCHES a run; the address at most MAX_FETCH_URL characters, http(s), no
+user name or password, `check_url` passes, and the host (one trailing dot stripped) is one
+of the card's `sites`; the name is resolved here and every address it resolves to must be
 public, and the connection goes to that checked address (the host name kept for TLS and
 the Host header), so DNS rebinding can't move it; redirects are followed here (at most
-MAX_REDIRECTS), each checked the same way; request headers from an allowlist; `{{NAME}}`
-placeholders replaced by the skill's own keys (only names its card declares, each only in
-a request to the site its card entry names, and only over https), never allowed to change
-the scheme, host or port. Key values are scrubbed from what goes back. Only the content
-type of the response's headers is passed back.
+MAX_REDIRECTS), each checked the same way; request headers from an allowlist. A key's
+value goes only to the site its card entry names, only over https, and never on a
+redirect to another place. Key values are scrubbed (`FetchSession.scrub`) from anything
+the caller passes on. Only the content type of the response's headers is passed back.
 
 The log gets `Skills: <slug> fetched <host> -> <status>` (the host only: a path or query
 may carry a key) and refusals without the address; never fetched content or a key.
@@ -36,7 +36,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
 from desk_buddy.skills_store import Manifest
-from desk_buddy.tools.urls import check_url, is_public_host, plain_line
+from desk_buddy.tools.urls import check_url, is_public_host
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +47,6 @@ MAX_FETCH_URL = 2000
 MAX_REDIRECTS = 3
 MAX_HEADERS = 10
 MAX_HEADER_VALUE = 500
-MAX_CONTENT_TYPE = 200
 MIN_SCRUBBED_KEY = 4  # key values shorter than this aren't scrubbed (they'd mangle text)
 USER_AGENT = "CARL-42 desk robot (skill)"
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -63,6 +62,8 @@ DENIED_HEADER = re.compile(
     r"|x-original-url|x-rewrite-url",
     re.ASCII | re.IGNORECASE,
 )
+# A key's placeholder in a recipe; recipe.py fills them in before fetching, so one left in
+# a request is refused here.
 PLACEHOLDER = re.compile(r"\{\{([A-Za-z0-9_]{1,64})\}\}", re.ASCII)
 DEFAULT_PORTS = {"https": 443, "http": 80}
 
@@ -161,7 +162,7 @@ def _ascii(text: str) -> str:
 
 
 def check_target(url: Any, sites: Iterable[str], *, any_port: bool = False) -> Target:
-    """An address the broker may fetch: at most MAX_FETCH_URL characters, check_url
+    """An address a skill may fetch: at most MAX_FETCH_URL characters, check_url
     passes (http or https, a host, no user name or password, nothing invisible), the
     host is one of `sites`, and the port is the scheme's own (443 or 80). `any_port` is
     for tests only (a loopback test server). Raises FetchRefused."""
@@ -288,7 +289,7 @@ def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> Any:
         except BaseException as exc:  # handed back to the caller
             box["error"] = exc
 
-    thread = threading.Thread(target=run, daemon=True, name="broker-resolve")
+    thread = threading.Thread(target=run, daemon=True, name="fetch-resolve")
     thread.start()
     thread.join(max(0.0, timeout))
     if thread.is_alive():
@@ -299,7 +300,7 @@ def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> Any:
 
 
 class Fetcher:
-    """Performs one checked GET (and its redirects) for the broker.
+    """Performs one checked GET (and its redirects) for a FetchSession.
 
     `resolver`, `ip_allowed` and `any_port` exist for tests only (a loopback test
     server under a made-up public name); production uses the defaults: the system
@@ -474,15 +475,13 @@ def decode_body(body: bytes, content_type: str) -> str:
 class FetchSession:
     """The fetches of one run: the count, the request checks, the keys and the log.
 
-    Keys: a `{{NAME}}` placeholder is replaced (in the address, URL-quoted, or in a
-    header value) only for a name the card declares and the user saved, and only in a
-    request to the one site the card ties that key to. A key's value the caller already
-    filled in (in any form `key_forms` gives) is held to the same rules: refused in a
-    request to any other site, and counted as a key below. A request or
-    redirect that carries a key must use https; a header with a key is dropped when a
-    redirect leaves the scheme, host and port it was written for, and a redirect address
-    that carries a key to another place is refused. Every key value, in any form a site
-    might echo it, is scrubbed from what goes back to the skill."""
+    Keys: the caller (recipe.py) fills them in; a `{{NAME}}` placeholder left in a
+    request is refused. A key's value (in any form `key_forms` gives) is refused in a
+    request to any site but the one its card entry names. A request or redirect that
+    carries a key must use https; a header with a key is dropped when a redirect leaves
+    the scheme, host and port it was written for, and a redirect address that carries a
+    key to another place is refused. `scrub` puts every key value, in any form a site
+    might echo it, back as its placeholder; the caller scrubs whatever it passes on."""
 
     def __init__(
         self,
@@ -528,21 +527,6 @@ class FetchSession:
                 text = text.replace(value, placeholder)
         return text
 
-    def cut(self, text: str, limit: int, *, cut_already: bool = False) -> str:
-        """Scrubbed, then cut to `limit` characters; a cut (or text that was already
-        cut, like a long page) that ends in the start of a key's value loses that
-        start too."""
-        text = self.scrub(text)
-        if len(text) <= limit and not cut_already:
-            return text
-        text = text[:limit]
-        for value, _ in self._scrub:
-            for n in range(len(value) - 1, 0, -1):
-                if text.endswith(value[:n]):
-                    text = text[:-n]
-                    break
-        return text
-
     def has_key(self, text: str) -> bool:
         """Whether any form of any key's value is in `text`."""
         return any(value in text for value, _ in self._scrub)
@@ -582,40 +566,18 @@ class FetchSession:
         self._log.info("Skills: %s fetched %s -> %d", self.slug, got.host, got.status)
         return got
 
-    def handle(self, message: Mapping[str, Any]) -> dict[str, Any]:
-        """One fetch request from a sandboxed skill (the broker's pipe message): the
-        reply to send back, scrubbed."""
-        try:
-            got = self.fetch(message.get("fetch"), message.get("headers"))
-        except (FetchRefused, FetchFailed) as exc:
-            return {"error": exc.reason}
-        content_type = plain_line(got.content_type)[:MAX_CONTENT_TYPE]
-        text = decode_body(got.body, got.content_type)
-        reply: dict[str, Any] = {
-            "status": got.status,
-            "text": self.cut(text, MAX_BODY, cut_already=got.truncated),
-            "content_type": self.scrub(content_type),
-            "url": self.scrub(got.url),
-        }
-        if got.truncated:
-            reply["truncated"] = True
-        return reply
-
-    def _request(
-        self, template: Any, raw_headers: Any
-    ) -> tuple[str, bool, dict[str, str], set[str]]:
-        """The request with keys filled in: (url, whether it has a key, headers, names
-        of headers with a key, lowercased). A key's value already in the address or a
-        header (filled in by the caller) counts as a key too. Raises FetchRefused."""
-        if not isinstance(template, str) or not template:
+    def _request(self, url: Any, raw_headers: Any) -> tuple[str, bool, dict[str, str], set[str]]:
+        """The request, checked: (url, whether it has a key, headers, names of headers
+        with a key, lowercased). Raises FetchRefused."""
+        if not isinstance(url, str) or not url:
             raise FetchRefused("the address must be text")
         if raw_headers is None:
             raw_headers = {}
         if not isinstance(raw_headers, Mapping):
             raise FetchRefused("headers must be a dict of text names and text values")
-        url = self._url(template)
+        self._url(url)
         headers, secret = self._headers(raw_headers, _place(url)[1].removesuffix("."))
-        return url, url != template or self.has_key(url), headers, secret
+        return url, self.has_key(url), headers, secret
 
     def _only_to_its_site(self, text: str, host: str) -> None:
         """A key's value (in any form) only in a request to the site its card names."""
@@ -624,18 +586,14 @@ class FetchSession:
             if host != site and any(form in text for form in forms):
                 raise FetchRefused(f"the key {name} only goes to {site}")
 
-    def _url(self, template: str) -> str:
-        if len(template) > MAX_FETCH_URL:
+    def _url(self, url: str) -> None:
+        if len(url) > MAX_FETCH_URL:
             raise FetchRefused(f"the address is over {MAX_FETCH_URL} characters")
-        before = _place(template)
-        host = before[1].removesuffix(".")
-        self._only_to_its_site(template, host)
-        url = PLACEHOLDER.sub(lambda m: quote(self._key(m[1], host), safe=""), template)
-        if _place(url) != before:
-            raise FetchRefused("a key can't change the address's site")
+        self._only_to_its_site(url, _place(url)[1].removesuffix("."))
+        if PLACEHOLDER.search(url):
+            raise FetchRefused("a key's placeholder wasn't filled in")
         # raises FetchRefused (and again in the fetcher)
         check_target(url, self.sites, any_port=self._fetcher.any_port)
-        return url
 
     def _headers(self, raw: Mapping[Any, Any], host: str) -> tuple[dict[str, str], set[str]]:
         if len(raw) > MAX_HEADERS:
@@ -655,25 +613,14 @@ class FetchSession:
                 raise FetchRefused("a header value must be text")
             _check_header_value(value)
             self._only_to_its_site(value, host)
-            filled = PLACEHOLDER.sub(lambda m: self._key(m[1], host), value)
-            if filled != value or self.has_key(value):
+            if PLACEHOLDER.search(value):
+                raise FetchRefused("a key's placeholder wasn't filled in")
+            if self.has_key(value):
                 secret.add(name.lower())
-                _check_header_value(filled)
-            headers[name] = filled
+            headers[name] = value
         if "user-agent" not in seen:
             headers["User-Agent"] = USER_AGENT
         return headers, secret
-
-    def _key(self, name: str, host: str) -> str:
-        """The value for a placeholder in a request to `host`: only a declared, saved
-        key, and only for the one site its card entry names."""
-        value = self._keys.get(name)
-        if not value:
-            raise FetchRefused(f"no key saved for {name}")
-        site = self._key_sites[name]
-        if host != site:
-            raise FetchRefused(f"the key {name} only goes to {site}")
-        return value
 
 
 class _KeyRules:

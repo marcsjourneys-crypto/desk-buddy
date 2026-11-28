@@ -152,7 +152,8 @@ INPUTS_KEYS = frozenset({"choices", "text"})
 CHOICE_KEYS = frozenset({"options", "description", "default"})
 TEXT_KEYS = frozenset({"description", "max_length", "required"})
 KEY_SPEC_KEYS = frozenset({"name", "where", "site"})
-# The skill builder's old kind of skill (Python in a sandbox), replaced by recipes.
+# The skill builder's old kind of skill (model-written Python), replaced by recipes: a
+# manifest that still has the key is refused with its own message.
 BUILT_KEY = "built"
 BUILT_REPLACED = (
     '"built" skills were replaced by recipes; rebuild this skill in the Build a skill panel.'
@@ -331,7 +332,7 @@ def parse_manifest(data: bytes) -> tuple[Manifest | None, tuple[SkillError, ...]
 def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[SkillError, ...]]:
     p = _Problems()
     if BUILT_KEY in raw:
-        # The skill builder's old kind (Python run in a sandbox): its own message, and
+        # The skill builder's old kind (model-written Python): its own message, and
         # nothing else about it (its sites and keys would only add noise).
         p.add(BUILT_KEY, BUILT_REPLACED)
         return None, tuple(p.errors)
