@@ -41,7 +41,7 @@ Every number has a fixed range, checked by the server and again by the robot. Th
 | neutral | yes | `idle` |
 | happy | yes | `happy` |
 | sad | yes | `sad` |
-| surprised | yes | `surprised` |
+| surprised | yes | the surprised animation |
 | sleepy | yes | `sleep` |
 | thinking | yes | `skeptical` |
 | curious | yes | `up` |
