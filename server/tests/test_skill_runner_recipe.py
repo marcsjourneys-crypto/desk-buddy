@@ -282,6 +282,19 @@ def test_a_bad_recipe_or_folder_is_not_allowed(tmp_path, caplog, kw, problem):
     assert popen.calls == []  # a main.py beside a recipe never runs either
 
 
+def test_a_not_allowed_run_carries_its_first_problem_scrubbed(tmp_path):
+    # An unknown field named after the key's value: the problem quotes it.
+    recipe = dict(RECIPE, **{PLANTED: 1})
+    env = f"{KEY_NAME}={PLANTED}\n"
+    skill = inspect_skill(write_recipe_skill(tmp_path / "skills", recipe=recipe, env=env))
+    result = make_runner(tmp_path).run(skill, {})
+    assert result.summary == NOT_ALLOWED
+    assert "isn't a known field" in result.detail
+    assert PLANTED not in result.detail and "{{" + KEY_NAME + "}}" in result.detail
+    assert result.text == "That skill isn't available."  # Claude never gets the detail
+    assert PLANTED not in repr(result)
+
+
 def test_run_draft_runs_a_recipe(tmp_path):
     popen = FakePopen()
     fetcher = weather_fetcher()

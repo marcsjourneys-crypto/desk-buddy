@@ -629,9 +629,6 @@ class SkillRunner:
         process, never uv or the base Python). Called holding the runner's lock."""
         slug = skill.slug
         raw, problem = checked_recipe(skill, manifest)
-        if problem is not None:
-            self._log.warning("Skills: %s not run: %s", slug, problem)
-            return SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
         keys = read_keys(skill.folder, manifest, slug=slug, logger=self._log)
         # One start for both: the session's deadline is the run's, so no fetch (each gets
         # at most the time left) can take the run past it.
@@ -644,6 +641,12 @@ class SkillRunner:
             deadline=started + recipes.run_limit(manifest),
             logger=self._log,
         )
+        if problem is not None:
+            # The first problem rides along (scrubbed of keys) for the skill builder, so
+            # its model can fix the recipe; the tools never show it to Claude.
+            problem = session.scrub(problem)
+            self._log.warning("Skills: %s not run: %s", slug, problem)
+            return SkillResult(False, "That skill isn't available.", NOT_ALLOWED, detail=problem)
         res = recipes.run_recipe(raw, manifest, inputs, keys, session, started=started)
         return self._recipe_result(slug, manifest, res)
 

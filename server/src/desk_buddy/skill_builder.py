@@ -128,6 +128,7 @@ TOO_LONG = "The builder took too long; try again."
 CANT_HELP = "Sorry, I can't help with that request."
 OVER_BUDGET = "This draft has used its budget. Start over, or install it."
 STOPPING = "CARL is shutting down."
+UNSAVEABLE = "it has characters that can't be saved (like a lone surrogate); write plain text."
 
 SAVE_DRAFT_TOOL: dict[str, Any] = {
     "name": SAVE_DRAFT,
@@ -249,9 +250,9 @@ class SkillBuilder:
     # --- availability and state ---
 
     def availability(self) -> str | None:
-        """None when the builder can be used, else why not, in plain words. A recipe
-        needs no sandbox and no uv; only CARL's skill runner (made whenever skills are
-        on) must be there."""
+        """None when the builder can be used, else why not, in plain words. Recipes
+        never run uv, but CARL only makes its skill runner when uv.exe is found (CARL
+        runs under uv anyway), so without uv the builder is off like every skill."""
         s = self._settings()
         model = s.active_smart_model
         if not model:
@@ -326,7 +327,7 @@ class SkillBuilder:
             "spoken_names": list(m.spoken_names),
             "description": m.description,
             "sites": list(m.sites),
-            "summary": _summary(folder),
+            "summary": _summary(folder, m),
             "pages": m.pages,
             "keys": [
                 {
@@ -430,6 +431,9 @@ class SkillBuilder:
         return self._files_message(folder) + "\n\n" if folder is not None else ""
 
     def _files_message(self, folder: Path) -> str:
+        """The draft's skill.json and recipe.json for the model, each in an untrusted
+        block: files on disk (a skill being changed, or one edited by hand) are data,
+        never instructions."""
         parts = [f'The current draft (slug "{folder.name}"); keep this slug.']
         for name in (MANIFEST, RECIPE_FILE):  # never .env
             path = folder / name
@@ -437,7 +441,7 @@ class SkillBuilder:
                 content = path.read_bytes()[: 64 * 1024].decode("utf-8", errors="replace")
             except OSError:
                 continue
-            parts.append(f"{name}:\n```json\n{content.rstrip()}\n```")
+            parts.append(f"{name}:\n" + wrap("skill-file", content.rstrip()))
         return "\n\n".join(parts)
 
     def _converse(self) -> _Turn:
@@ -661,7 +665,16 @@ class SkillBuilder:
         name = _field(block, "name")
         if name != SAVE_DRAFT:
             return _result(tool_id, f"There's no tool called {name!r}.", error=True), False
-        problems = self.save_draft(_field(block, "input"))
+        try:
+            problems = self.save_draft(_field(block, "input"))
+        except Exception as exc:
+            # Every tool_use gets its tool_result, whatever happened, or the chat would
+            # be left with a dangling call that no later message could fix.
+            log.warning("Builder: save_draft failed unexpectedly (%s)", type(exc).__name__)
+            self._chat_add("note", "The draft couldn't be saved.")
+            return _result(
+                tool_id, "The server couldn't save this draft; try saving it again.", error=True
+            ), False
         if not problems:
             self._chat_add("note", "Saved a draft.")
             return _result(tool_id, SAVED), True
@@ -736,9 +749,14 @@ class SkillBuilder:
             forced["recipe"] = True
             manifest, errors = check_manifest(forced)
             problems.extend(f"manifest.{e.field}: {e.reason}" for e in errors)
-            manifest_bytes = _json_bytes(forced)
-            if len(manifest_bytes) > MAX_MANIFEST_BYTES:
-                problems.append(f"manifest: it can be at most {MAX_MANIFEST_BYTES} bytes.")
+            encoded = _json_bytes_or_none(forced)
+            if encoded is None:
+                problems.append(f"manifest: {UNSAVEABLE}")
+                manifest = None
+            else:
+                manifest_bytes = encoded
+                if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+                    problems.append(f"manifest: it can be at most {MAX_MANIFEST_BYTES} bytes.")
         if manifest is not None and slug is not None:
             problems.extend(self._name_clashes(slug, manifest))
 
@@ -754,7 +772,9 @@ class SkillBuilder:
         raw_examples = raw.get("example_inputs", {})
         if not isinstance(raw_examples, Mapping):
             problems.append("example_inputs: it must be an object.")
-        elif len(_json_bytes(raw_examples)) > MAX_EXAMPLE_INPUTS_BYTES:
+        elif (example_bytes := _json_bytes_or_none(raw_examples)) is None:
+            problems.append(f"example_inputs: {UNSAVEABLE}")
+        elif len(example_bytes) > MAX_EXAMPLE_INPUTS_BYTES:
             problems.append(f"example_inputs: at most {MAX_EXAMPLE_INPUTS_BYTES} bytes.")
         elif manifest is not None:
             try:
@@ -776,7 +796,7 @@ class SkillBuilder:
             return []
         if not _is_recipe_folder(target):
             return [
-                f'slug: there is already a skill called "{slug}" that wasn\'t built here; '
+                f'slug: there is already a skill called "{slug}" that isn\'t a recipe skill; '
                 "pick another slug."
             ]
         with self._mu:
@@ -992,7 +1012,10 @@ class SkillBuilder:
             if not _is_recipe_folder(target):
                 return Outcome(
                     409,
-                    {"error": f'There is already a skill called "{slug}" that wasn\'t built here.'},
+                    {
+                        "error": f'There is already a skill called "{slug}" that isn\'t a '
+                        "recipe skill."
+                    },
                 )
             with self._mu:
                 changing = self._changing
@@ -1066,7 +1089,7 @@ class SkillBuilder:
         if not source.is_dir() or is_link(source):
             return Outcome(404, {"error": "There's no such skill."})
         if not _is_recipe_folder(source):
-            return Outcome(400, {"error": "Only skills built here can be changed here."})
+            return Outcome(400, {"error": "Only recipe skills can be changed here."})
         problems = check_folder(source)
         if problems:
             return Outcome(400, {"error": f"That skill can't be changed here: {problems[0]}."})
@@ -1358,7 +1381,9 @@ def _check_recipe_draft(
     """The problems with a draft's recipe, and recipe.json's bytes as they'll be written.
     The check runs on those bytes parsed back (load_recipe, as a run reads them), so
     what's checked is exactly what's saved."""
-    data = _json_bytes(raw)
+    data = _json_bytes_or_none(raw)
+    if data is None:
+        return [f"recipe: {UNSAVEABLE}"], b""
     if len(data) > MAX_RECIPE_BYTES:
         return [f"recipe: it can be at most {MAX_RECIPE_BYTES // 1024} KB."], b""
     try:
@@ -1370,16 +1395,18 @@ def _check_recipe_draft(
     return check_recipe(parsed, manifest), data
 
 
-def _summary(folder: Path) -> list[str]:
+def _summary(folder: Path, manifest: Manifest) -> list[str]:
     """The card's plain-words lines about what the draft's recipe does: "Looks up
     <host>" for each fetch in order, "Says: ..." (each placeholder shown as …) and "Lists
-    the first N items". Never an address or a value; [] if the recipe can't be read."""
+    the first N items". Never an address or a value; [] unless the recipe can be read
+    and passes check_recipe for the card's manifest (so a draft edited by hand can't
+    show a host that isn't on the card)."""
     try:
         with open(folder / RECIPE_FILE, "rb") as f:
             raw = load_recipe(f.read(MAX_RECIPE_BYTES + 1))
     except (OSError, RecipeError):
         return []
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or check_recipe(raw, manifest):
         return []
     lines: list[str] = []
     fetches = raw.get("fetch")
@@ -1421,6 +1448,15 @@ def _unwrap(text: str) -> str:
 
 def _json_bytes(value: Any) -> bytes:
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _json_bytes_or_none(value: Any) -> bytes | None:
+    """_json_bytes, or None for a value that can't be saved as UTF-8 JSON (a lone
+    surrogate, nesting too deep, something that isn't JSON at all)."""
+    try:
+        return _json_bytes(value)
+    except (UnicodeEncodeError, TypeError, ValueError, RecursionError):
+        return None
 
 
 def _is_recipe_folder(folder: Path) -> bool:

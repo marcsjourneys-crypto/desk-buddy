@@ -481,7 +481,7 @@ def test_save_draft_refuses_a_slug_of_a_skill_not_built_here(tmp_path):
     mine.mkdir()
     (mine / "skill.json").write_text(json.dumps({"name": "Mine"}), encoding="utf-8")
     problems = rig.builder.save_draft(draft())
-    assert any("wasn't built here" in p for p in problems)
+    assert any("isn't a recipe skill" in p for p in problems)
     # Nor a built one, unless it's the one being changed.
     (mine / "skill.json").write_text(json.dumps({"recipe": True}), encoding="utf-8")
     assert any("already a recipe skill" in p for p in rig.builder.save_draft(draft()))
@@ -1082,7 +1082,7 @@ def test_install_refuses_a_skill_not_built_here(tmp_path):
     mine.mkdir()
     (mine / "skill.json").write_text(json.dumps({"name": "Mine"}), encoding="utf-8")
     outcome = rig.builder.install()
-    assert outcome.status == 409 and "wasn't built here" in outcome.body["error"]
+    assert outcome.status == 409 and "isn't a recipe skill" in outcome.body["error"]
     assert (mine / "skill.json").read_text(encoding="utf-8") == json.dumps({"name": "Mine"})
     assert rig.store.approvals() == {}
 
@@ -1199,6 +1199,10 @@ def test_change_copies_the_skill_and_opens_the_chat(tmp_path):
     first_text = "".join(b["text"] for b in first)
     assert "skill.json" in first_text and "recipe.json" in first_text
     assert "main.py" not in first_text and "Say it in Celsius" in first_text
+    # The files are data: each in an untrusted block, never a bare code fence.
+    assert first_text.count('<untrusted source="skill-file">') == 2
+    assert "```" not in first_text
+    assert "skill.json:\n<untrusted" in first_text and "recipe.json:\n<untrusted" in first_text
     assert sorted(p.name for p in draft_folder.iterdir()) == [".env", "recipe.json", "skill.json"]
     assert PLANTED not in rig.client.dumps[0]
     # The slug of the skill being changed is allowed (and required).
@@ -1462,3 +1466,93 @@ def test_a_new_draft_is_not_a_change_after_a_restart(tmp_path):
     rig = Rig(tmp_path)
     rig.save()
     assert rig.make().state()["changing"] is None
+
+
+# --- review fixes ---
+
+LONE = "\ud800"  # a lone surrogate: valid in a Python str, not encodable as UTF-8
+
+
+def test_a_lone_surrogate_is_a_problem_never_a_crash(tmp_path):
+    rig = Rig(tmp_path)
+    recipe = dict(example_recipe(), values={"latitude": 1, "longitude": 2, "place": LONE})
+    problems = rig.builder.save_draft(draft(recipe=recipe))
+    assert problems == [f"recipe: {sb.UNSAVEABLE}"]
+    problems = rig.builder.save_draft(draft(manifest_changes={"name": f"Weather{LONE}"}))
+    assert f"manifest: {sb.UNSAVEABLE}" in problems
+    problems = rig.builder.save_draft(draft(example_inputs={"units": LONE}))
+    assert f"example_inputs: {sb.UNSAVEABLE}" in problems
+    assert not (rig.drafts / "weather").exists()
+
+
+def test_a_lone_surrogate_in_a_save_leaves_the_chat_usable(tmp_path):
+    rig = Rig(tmp_path)
+    recipe = dict(example_recipe(), values={"latitude": 1, "longitude": 2, "place": LONE})
+    rig.add(
+        FakeStream([tool_use(draft(recipe=recipe))], "tool_use"),
+        FakeStream([text("I'll fix that.")]),
+    )
+    assert rig.builder.send("weather").status == 200
+    result = rig.client.calls[1]["messages"][-1]["content"][0]
+    assert result["tool_use_id"] == "t1" and result["is_error"] is True
+    assert "can't be saved" in result["content"]
+    rig.add(FakeStream([text("ok")]))
+    assert rig.builder.send("again").status == 200
+
+
+def test_an_unexpected_save_failure_still_answers_the_tool_call(tmp_path, monkeypatch, caplog):
+    rig = Rig(tmp_path)
+
+    def boom(raw):
+        raise RuntimeError(f"secret detail {PLANTED}")
+
+    monkeypatch.setattr(rig.builder, "save_draft", boom)
+    rig.add(FakeStream([tool_use(draft())], "tool_use"), FakeStream([text("Hmm.")]))
+    with caplog.at_level(logging.WARNING):
+        assert rig.builder.send("weather").status == 200
+    result = rig.client.calls[1]["messages"][-1]["content"][0]
+    assert result["tool_use_id"] == "t1" and result["is_error"] is True
+    assert "RuntimeError" in caplog.text and PLANTED not in caplog.text
+    assert PLANTED not in json.dumps(rig.builder._messages, default=lambda o: vars(o))
+    # Every tool_use has its tool_result: the next message goes through.
+    rig.add(FakeStream([text("ok")]))
+    assert rig.builder.send("again").status == 200
+
+
+def test_the_summary_is_only_for_a_recipe_that_passes_the_check(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save()
+    assert rig.builder.state()["card"]["summary"]
+    # Edited by hand (or reopened) to fetch from a site that isn't on the card.
+    (rig.drafts / "weather" / "recipe.json").write_text(
+        json.dumps(off_card_recipe()), encoding="utf-8"
+    )
+    card = rig.builder.state()["card"]
+    assert card["summary"] == []
+    assert "evil.example.net" not in json.dumps(card)
+
+
+def test_a_not_allowed_try_tells_the_model_the_first_problem(tmp_path):
+    runner, popen = real_runner(tmp_path)
+    rig = Rig(tmp_path, runner=runner)
+    rig.save()
+    (rig.drafts / "weather" / "recipe.json").write_text(
+        json.dumps(off_card_recipe()), encoding="utf-8"
+    )
+    rig.add(FakeStream([text("I'll use the right site.")]))
+    outcome = rig.builder.try_it({})
+    assert outcome.body["result"]["summary"] == NOT_ALLOWED
+    feed = rig.client.calls[-1]["messages"][-1]["content"]
+    feed_text = feed if isinstance(feed, str) else feed[-1]["text"]
+    assert (
+        "failed: not allowed; fetch 1 url: evil.example.net isn't one of the card's sites"
+        in feed_text
+    )
+    assert popen.calls == []
+
+
+def test_the_example_maps_every_open_meteo_weather_code():
+    codes = {0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77}
+    codes |= {80, 81, 82, 85, 86, 95, 96, 99}
+    sky = bp.EXAMPLE_RECIPE["maps"]["sky"]
+    assert {str(c) for c in codes} | {"*"} == set(sky)
