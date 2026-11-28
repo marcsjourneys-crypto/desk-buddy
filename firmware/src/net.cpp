@@ -231,10 +231,12 @@ void onText(const char* text, size_t len) {
       strcpy(serverState, m.name);  // both 16 bytes, NUL-terminated
       // A pending wake ends here: `listening` streams the kept pre-roll first (Hold ->
       // Stream), anything else means the server ignored it.
-      if (gate.onState(wake::serverFromName(serverState), millis()) == wake::Answer::Other) {
-        audio::dropPreRoll();
-      }
+      const wake::Answer answer = gate.onState(wake::serverFromName(serverState), millis());
+      if (answer == wake::Answer::Other) audio::dropPreRoll();
       applyMic();
+      // A wake showed the local listening ring; with server looks, put the server's back
+      // (its next look, if any, follows anyway), so the ring never sticks.
+      if (serverLooks && answer != wake::Answer::None) eyes::showLook(lastLook);
       showLook();
       break;
     }

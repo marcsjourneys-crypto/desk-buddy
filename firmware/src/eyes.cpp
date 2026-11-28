@@ -214,7 +214,9 @@ eye::Anim specialAnim, pendingAnim;
 uint16_t specialColor = kCyan, pendingColor = kCyan;
 
 // One turn of a `ms`-long cycle (1 = as fast as before), as a fraction 0..1. In whole
-// milliseconds, as before, so it stays exact however long the animation runs.
+// milliseconds, as before, so it stays exact however long the animation runs. The period
+// is rounded to a whole ms; the browser (eyes.js) divides exactly, and the difference (under
+// half a millisecond per cycle) can't be seen.
 float cycle(uint32_t t, float ms, float speed) {
   const uint32_t period = static_cast<uint32_t>(fmaxf(1, lroundf(ms / speed)));
   return static_cast<float>(t % period) / period;
@@ -305,6 +307,14 @@ void drawSpecial(uint32_t now) {
 void startSpecial(Special kind, const eye::Anim& anim, uint16_t color, uint32_t now) {
   autoBlink = false;
   drifting = false;
+  if (special == kind && !switchPending) {
+    // The same animation again (new settings or colour): retune it in place, no regrow,
+    // and the phase carries on.
+    specialAnim = anim;
+    specialColor = color;
+    dirty = true;
+    return;
+  }
   if (special == Special::None) {
     blinker.blinkNow(now);
     switchAt = now + eye::Blinker::kMs / 2;

@@ -39,9 +39,9 @@ const char* setWakeThreshold(uint8_t hundredths);
 
 // The look to show with no link (the server's sleep_look), in its own NVS namespace (`looks`,
 // not wiped by `forget`). sleepLook() gives the saved one: false if none (show "sleep").
-// setSleepLook() writes only when the bytes differ, at most once a minute (flash wear): a
-// newer look waits in RAM and loop() writes it once that's allowed. Until then sleepLook()
-// still gives the saved one.
+// setSleepLook() never writes NVS itself (it runs in the WebSocket callback): a look whose
+// bytes differ from the saved one waits in RAM, and loop() writes it, at most once a minute
+// (flash wear). Until then sleepLook() still gives the saved one.
 bool sleepLook(eye::Look* out);
 void setSleepLook(const eye::Look& look);
 bool sleepLookPending();   // a newer look waits to be written

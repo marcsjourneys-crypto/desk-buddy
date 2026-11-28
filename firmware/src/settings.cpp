@@ -111,7 +111,7 @@ void load() {
     w.end();
   }
   Preferences l;
-  if (!l.begin(kLooksNamespace, false)) return;
+  if (!l.begin(kLooksNamespace, true)) return;  // read-only; none yet until the first write
   eye::Look look;
   if (l.isKey(kSleepKey) && l.getBytesLength(kSleepKey) == sizeof(savedLook) &&
       l.getBytes(kSleepKey, savedLook, sizeof(savedLook)) == sizeof(savedLook)) {
@@ -232,9 +232,9 @@ void setSleepLook(const eye::Look& look) {
     havePendingLook = false;  // back to what's saved: nothing to write
     return;
   }
+  // Only marked here (this runs in the WebSocket callback); loop() writes it.
   memcpy(pendingLook, bytes, sizeof(bytes));
   havePendingLook = true;
-  flushLook(millis());
 }
 
 bool sleepLookPending() { return havePendingLook; }
