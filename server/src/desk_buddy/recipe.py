@@ -1067,7 +1067,7 @@ class _Run:
     def _fill_header(self, where: str, header: str, parts: list[Part]) -> str:
         """A header value: placeholders and keys as they are (a missing path blank or
         its default); it must stay one line of plain text, and no value may make a
-        {{NAME}} (the fetch session would fill it in with the real key)."""
+        {{NAME}} (the fetch session would refuse it as an unfilled key)."""
         out: list[str] = []
         for part in parts:
             if isinstance(part, Literal):
@@ -1327,7 +1327,8 @@ def _encode(value: str, where: str) -> str:
 
 def _no_new_key(filled: str, where: str) -> None:
     """The recipe's own keys are filled in already, so a {{NAME}} left in a filled
-    address or header came from a value: refused, or the fetch session would fill it."""
+    address or header came from a value: refused here, with a plain reason, before the
+    fetch session refuses it as a key's placeholder that wasn't filled in."""
     if PLACEHOLDER.search(filled):
         raise _Stop(BAD_VALUE, f"{where}: a value made a {{{{NAME}}}}, which isn't allowed")
 

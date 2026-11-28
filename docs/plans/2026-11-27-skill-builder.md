@@ -1,5 +1,7 @@
 # Skill builder
 
+> **Superseded** on 2026-11-27 by `2026-11-27-recipe-skills.md`: the builder writes recipes, and the sandboxed code path below was removed.
+
 Design agreed with the user on 2026-11-27 (brainstorm in the session; research summary below). **Revised the same day** after the Task 2 review showed that Python-level locks (a static check plus audit hooks) can be escaped: the user chose an OS sandbox with a fetch broker. Tasks 1 and 2 are built; the rest follow this revision.
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Load the `claude-api` skill before Task 4 (server tools and their versions on Sonnet 5.5). The AppContainer spike that proved the sandbox is `docs/spikes/2026-11-27-appcontainer-spike.py` (read it before Task 3).

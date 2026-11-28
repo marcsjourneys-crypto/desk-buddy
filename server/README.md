@@ -72,31 +72,87 @@ CARL answers on Haiku (fast and cheap). For a hard question it uses a stronger m
 
 ## Building a skill without code
 
-You don't need to write Python to give CARL a new skill: describe it, and CARL's smart model writes it for you.
+You don't need to write Python to give CARL a new skill: describe it, and CARL's smart model writes it for you as a **recipe**: a short description of which addresses to look up and what sentence to say, which CARL's own interpreter runs. No code written by the model ever runs.
 
-**What you need:** Windows, **computer control** on (Settings), a **skills folder** (`SKILLS_DIR`, Settings, "Skills" group), and the **smart model** on (Settings, "Thinking"). If something is missing, the "Build a skill" panel on the Apps tab says what.
+**What you need:** **computer control** on (Settings), a **skills folder** (`SKILLS_DIR`, Settings, "Skills" group), the **smart model** on (Settings, "Thinking"), an Anthropic API key, and uv on `PATH` (CARL needs it for every skill). If something is missing, the "Build a skill" panel on the Apps tab says what.
 
 **Step by step:**
 
 1. Open the dashboard's **Apps** tab and find **Build a skill**.
 2. Say what you want in your own words, e.g. "Tell me the weather in my town in one sentence", and press **Send** (or Enter). The builder may ask one or two short questions first. It can look things up on the web while it works; the panel shows what it's reading.
-3. A **card** appears: the skill's name, the words you'll use to ask CARL for it, what it does, the websites it reaches ("Reaches"), and what it can't do ("Can't: send anything, see your files or run programs").
-4. If it needs a **key** (some services want a free sign-up), the card says where to get one. Paste the key into the box and press **Save**. The page then only shows "key saved": the key is stored with the skill on this PC and is never shown again, sent to the builder or written to the log.
-5. Press **Try it** (change the example inputs first if you like). If it fails, the builder fixes it and tries again by itself, a few times at most. You see the result.
+3. A **card** appears: the skill's name, the words you'll use to ask CARL for it, what it does, the websites it reaches ("Reaches"), **How it works** in plain lines ("Looks up api.open-meteo.com", "Says: Right now in … it's …", "Lists the first 3 items"), and what it can't do ("Can't: send anything, see your files or run programs").
+4. If it needs a **key** (some services want a free sign-up), the card says where to get one. Paste the key into the box and press **Save** (a key shorter than 4 characters is refused). The page then only shows "key saved": the key is stored with the skill on this PC and is never shown again, sent to the builder or written to the log.
+5. Press **Try it** (change the example inputs first if you like). CARL runs the recipe for real. If it fails, the builder sees why (and, when a field it expected wasn't in the reply, an outline of what the site sent), fixes it and tries again by itself, at most 3 runs a click. You see the result.
 6. Not quite right? Tell the builder ("say it in Celsius"), then Try it again.
-7. When the result looks right, press **Install**. The skill appears in the skills list, ticked, with a "built" tag. Ask CARL for it by one of its names ("Hey CARL, weather").
+7. When the result looks right, press **Install**. The skill appears in the skills list, ticked, with a "recipe" badge. Ask CARL for it by one of its names ("Hey CARL, weather").
 
-**Changing it later:** press **Change** next to a built skill in the skills list. Its files go back into the builder, you chat as before, Try it, and **Install the new version**. Until then the old version keeps working.
+**Changing it later:** press **Change** next to a recipe skill in the skills list. Its files go back into the builder, you chat as before, Try it, and **Install the new version**. Until then the old version keeps working.
 
 **Start over** throws the draft away. One draft at a time; if CARL restarts, the draft's files stay and the chat starts again from them.
 
-**What a built skill can do:** look things up and nothing else. It fetches pages from the websites on its card (and only those), works something out, and gives CARL a short answer, or a list of pages you can open by number after a spoken "yes".
+**What a recipe skill can do:** look things up and nothing else. It reads up to 3 web addresses on the sites on its card (and only those), from services that answer in JSON or as RSS/Atom news feeds, one after another (a later one can use what an earlier one found, like a town's coordinates and then its weather), and fills in one sentence for CARL to say, maybe followed by a short list (the first few headlines, say), whose pages you can open by number after a spoken "yes".
 
-**What it can't do:** send, post, buy, book or delete anything, open apps or pages by itself, see your files, the clipboard or the screen, or run other programs. That's enforced by Windows, not by trusting the code: the skill runs in a sealed-off sandbox with no network of its own, and CARL fetches each page for it only if it's on the card. If you ask for something that sends ("text my partner when I leave"), the builder explains that it can only look things up. A key only ever goes to the one website it's for, over a secure (https) connection.
+**What it can't do:** send, post, buy, book or delete anything, open apps or pages by itself, see your files, or run programs: a recipe isn't a program, so there's nothing in it that could. It can't read ordinary web pages, and it has no "if this, then that" and no sums. If you ask for something that sends ("text my partner when I leave"), the builder explains that it can only look things up. What you say can only land in the part of an address after the site's name, encoded, so it can't send a request anywhere else. A key only ever goes to the one website it's for, over a secure (https) connection, and is blanked out of anything that comes back.
 
 **Costs:** your messages and the pages the builder reads go to Anthropic. A skill usually costs 5 to 25 cents to build (a long chat costs more; each draft stops at a budget of 2 million tokens, about $4 at most); the panel shows a running estimate and how many messages are left (30 per draft). Using the skill afterwards costs nothing extra beyond the normal question.
 
-**Limits:** at most 10 page fetches a run, 2 keys and 5 websites a skill. A built skill can't use packages. For anything more, write a skill yourself (below).
+**Limits:** at most 3 fetches a run (30 seconds in all, 10 seconds and 1 MB each), 2 keys and 5 websites a skill, and CARL reads out at most 1000 characters. For anything more, write a Python skill yourself (below).
+
+**Older built skills:** a skill made by the earlier version of the builder (with `"built": true` and a `main.py`) shows as invalid on the Apps tab. Rebuild it in the Build a skill panel.
+
+**Removing the old sandbox (optional):** the earlier builder left a copy of Python and a Windows app profile on the PC. They're unused now and harmless to leave; to remove them, in PowerShell:
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\desk-buddy\sandbox-python"
+Remove-Item -Recurse "$env:LOCALAPPDATA\Packages\DeskBuddy.Skills"
+```
+
+or in a Command Prompt:
+
+```bat
+rmdir /s /q "%LOCALAPPDATA%\desk-buddy\sandbox-python"
+rmdir /s /q "%LOCALAPPDATA%\Packages\DeskBuddy.Skills"
+```
+
+## Writing a recipe by hand
+
+A recipe skill is a folder in `SKILLS_DIR` with exactly these files, and nothing else (no subfolders, no links):
+
+```
+<SKILLS_DIR>/
+  weather/              the slug, as for any skill
+    skill.json          the manifest, with "recipe": true and "sites"
+    recipe.json         the recipe (UTF-8 JSON, at most 32 KB)
+    .env                optional: its keys, NAME=value lines
+```
+
+`skill.json` is the usual manifest (below), plus `"recipe": true`, `"sites"` (1-5 host names it fetches from, like `api.open-meteo.com`) and, if it needs them, `"keys"` (at most 2 of `{"name": "NEWS_API_KEY", "where": "where to get one", "site": "the one site it goes to"}`). Its `description` is one line of at most 300 characters, with no web address or `<` `>`; it can't have `needs_yes`; it may have `"pages": true`.
+
+```json
+{
+  "values": {"latitude": 53.48, "longitude": -2.24, "place": "Manchester"},
+  "fetch": [
+    {"name": "wx", "url": "https://api.open-meteo.com/v1/forecast?latitude={value.latitude}&longitude={value.longitude}&current=temperature_2m,weather_code"},
+    {"name": "news", "url": "https://feeds.bbci.co.uk/news/world/rss.xml"}
+  ],
+  "say": "In {value.place} it's {wx.current.temperature_2m|round} degrees and {wx.current.weather_code|map:sky}.",
+  "maps": {"sky": {"0": "clear", "3": "cloudy", "61": "raining", "*": "changeable"}},
+  "list": {"from": "news.items", "first": 3, "say": "{item.title}", "join": ". ", "page": "{item.link}"}
+}
+```
+
+(This one needs `"sites": ["api.open-meteo.com", "feeds.bbci.co.uk"]` and `"pages": true`.)
+
+- **`values`** (optional): up to 20 fixed numbers or short texts, used as `{value.<name>}`.
+- **`fetch`**: 1-3 fetches, run in order, each `{"name", "url", "headers"}` (headers optional: at most 10 of `Accept`, `Accept-Language`, `User-Agent`, `Authorization`, `X-Api-Key` and other `X-` names). The address starts with `https://` (or `http://`) and the site written out, which must be in `"sites"`; placeholders go only in the path and query, and CARL encodes what it fills in. Each reply is read as JSON, or as an RSS/Atom feed, which becomes `{"title", "items": [{"title", "link", "date", "summary"}]}` (at most 50 items). Anything else, an ordinary web page included, fails.
+- **`say`**: the sentence CARL is given (at most 500 characters). If more than half of its placeholders come out blank, the run fails.
+- **`maps`** (optional): up to 10 tables turning a value into words; `"*"` catches anything not listed.
+- **`list`** (optional): the first 1-10 items of a list in a reply, each said with its own `say` (`{item.…}`), joined by `join` (default `". "`), after the main sentence. With `"page"` (and `"pages": true`), each item's page can be opened by number afterwards, if it's on one of the card's sites.
+- **Placeholders** are `{path}` or `{path|filter|filter:arg}`. A path starts with `input.text` (if the skill has a text input) or `input.<choice>`, `value.<name>`, `now.date` (YYYY-MM-DD), `now.time` (HH:MM) or `now.weekday`, an earlier fetch's name (`wx.current.temperature_2m`, list positions as numbers: `wx.daily.time.0`), or `item` in the list. A path that isn't there is blank; in an address it stops the run.
+- **Filters:** `round` or `round:1`..`round:3`, `upper`, `lower`, `first:N` (the first N characters, up to 500), `date:<format>` (from ISO, RFC 822 or epoch seconds, using only `%a %A %b %B %d %m %y %Y %H %I %M %p`, spaces and `, : - / .`, like `date:%A %d %B`), `map:<name>`, and `default:<text>` (for a blank value). There are no others.
+- **Keys:** write `{{NEWS_API_KEY}}` in an https fetch's address or a header, to that key's own site only, and put `NEWS_API_KEY=...` in the skill's `.env` (at least 4 characters). CARL fills it in when it fetches and blanks it out of anything that comes back.
+
+Then tick it on the **Apps** tab, like any skill: CARL checks the folder and the recipe (any problem is shown, and it stays off), records its fingerprint, and from then on any edit switches it off until you tick it again. A recipe needs no setup. Or press **Change** on it and let the builder take it from there.
 
 ## Writing a skill
 

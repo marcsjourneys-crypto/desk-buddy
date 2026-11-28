@@ -4,26 +4,29 @@ Where the project stands, so work can resume after a break. Update this when a m
 
 ## Waiting for your check
 
-1. **Skill builder** (`docs/plans/2026-11-27-skill-builder.md`, Apps tab, "Build a skill"):
-   1. "Tell me the weather in my town in one sentence." The card shows Open-Meteo's site and "Can't: send anything, see your files or run programs."
-   2. Try it: a sentence about today's weather. Install: it's ticked in the skills list with a "built" tag, and "Hey CARL, weather" answers from it.
-   3. Something that needs a key (a sports score service): the card shows the key box and where to get one. Save a key: the page says "key saved", the key appears nowhere else, and Edge doesn't offer to save it as a password.
-   4. Ask for something that sends ("text my partner when I leave"): the builder explains it can only look things up.
-   5. Change the weather skill ("say it in Celsius"), Try it, Install: the new version works.
+1. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"):
+   1. Ask for "the temperature where I am". The card lists the sites, the plain-words summary ("How it works") and what to say; **Try it** gives a sensible sentence.
+   2. **Install** it (it's ticked with a "recipe" badge), then ask CARL by voice: it answers with the temperature.
+   3. Build "the top 3 BBC world headlines", with pages: CARL reads 3 headlines, and "open number 2" asks for a yes, then opens it.
+   4. **Change** the weather skill ("say it in Celsius"), Try it, Install: the new version answers.
 2. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
 3. **Morning brief**: tick it off (it already works in real use).
 4. **A TV evening** counting false wakes on the Live tab.
 5. **The servo sweep**, once the 5 V supply is wired.
 
-**To decide:** a registry deny entry for the sandbox (`HKCU\Environment`, RecentDocs), so built skills can't read your environment variables or recent file names.
+## 2026-11-27 — Recipe skills replace the sandbox (user check pending)
 
-## 2026-11-27 — Skill builder (user check pending)
+- **Built:** `docs/plans/2026-11-27-recipe-skills.md` (design in `…-recipe-skills-design.md`). The skill builder now writes **recipes**: `recipe.json`, data that CARL's own interpreter (`recipe.py`) runs, with up to 3 fetches from JSON APIs or RSS/Atom feeds on the card's sites, filters, maps and a short list (with pages). No model-written code runs, so the AppContainer sandbox, the fetch broker's pipe side and the code check are gone; the fetch rules moved unchanged into `skill_fetch.py`. Recipes can also be written by hand (`server/README.md`). Why: `docs/decisions.md`.
+- **Tests:** 2829 server tests pass (30 integration tests deselected).
+- **Leftovers on this PC:** `%LOCALAPPDATA%\desk-buddy\sandbox-python` and the `DeskBuddy.Skills` profile; optional to remove (commands in `server/README.md`).
+- **Not pushed yet.** Push only when the user asks.
+
+## 2026-11-27 — Skill builder (superseded the same day by recipe skills)
 
 - **Built:** `docs/plans/2026-11-27-skill-builder.md`. A "Build a skill" chat on the Apps tab: describe a look-up skill, the smart model (Sonnet 5.5) writes it, you Try it and Install it (Install is the approval). Built skills run in a Windows AppContainer sandbox (no network, none of your files, one process, 256 MB, half the CPU at most) and fetch pages only through CARL, from the sites on their card. Keys go in a write-only box and are filled in by CARL, only for their own site, over https. A Change button brings a built skill back into the builder.
 - **Revised mid-way:** the first lock (a code check plus Python audit hooks) was escaped in review, so the sandbox and fetch broker replaced it; the code check stays as advice. The spike is in `docs/spikes/`.
 - **Tests:** 2771 server tests pass (65 integration tests deselected).
 - **Live test:** `uv run pytest -m integration tests/integration/test_skill_builder_live.py -s` is written but not run (it costs cents; only with your yes).
-- **Known:** one live sandbox control test, `test_the_ui_probes_do_work_outside_the_sandbox`, fails while the PC's screen is locked (it needs the real desktop).
 - **Not pushed yet.** Push only when the user asks.
 
 ## 2026-11-27 — Smart model switch and stay

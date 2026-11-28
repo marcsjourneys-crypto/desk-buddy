@@ -521,6 +521,24 @@ def test_a_truncated_reply_says_so():
     assert not result.ok and "cut at 1 MB" in result.detail
 
 
+@pytest.mark.parametrize(
+    ("head", "ctype", "say"),
+    [
+        (RSS.split("</channel>")[0] + "<item><title>", "application/rss+xml", "{wx.title}"),
+        ('{"v": "ok", "echo": "', "application/json", "{wx.v}"),
+    ],
+)
+def test_a_reply_cut_inside_a_key_never_shows_part_of_it(head, ctype, say):
+    # The 1 MB cut falls five characters into an echoed key, where no scrub can know
+    # it: the reply doesn't parse, so none of it reaches the text, detail or outline.
+    body = (head + "x" * (sf.MAX_BODY - len(head) - 5) + KEY).encode("utf-8")[: sf.MAX_BODY]
+    assert body.endswith(KEY[:5].encode())
+    result = one(say, reply(body, ctype, truncated=True))
+    assert not result.ok and result.reason == UNEXPECTED and "cut at 1 MB" in result.detail
+    for text in (result.text, result.detail, result.outline):
+        assert KEY[:5] not in text
+
+
 # --- list and pages ---
 
 
