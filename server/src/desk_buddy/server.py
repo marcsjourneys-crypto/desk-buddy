@@ -162,6 +162,7 @@ def create_app(
     on_wake: Callable[[float], None] = lambda score: None,
     wake_config: Callable[[], WakeConfig | None] = lambda: None,
     looks: Callable[[], tuple[Look, Look]] | None = None,
+    on_robot: Callable[[bool, bool], None] | None = None,
 ) -> FastAPI:
     """on_connect runs on the event loop each time a robot is attached (CARL greets it).
     Connects and disconnects are published on `bus` for the dashboard.
@@ -172,7 +173,11 @@ def create_app(
     after `welcome`; None sends nothing, so the robot keeps its own NVS settings.
     looks(), if given, is asked at each connect too: (the asleep look, the look to show)
     goes out after wake_config as `sleep_look` then `look`, before `state`, to a robot
-    that announced looks (LookDriver.welcome_looks)."""
+    that announced looks (LookDriver.welcome_looks).
+    on_robot(connected, looks), if given, runs on the event loop: (True, whether the robot
+    announced looks) right after it is attached, with no await since its welcome looks;
+    (False, False) only when the link that goes was still the attached one, so a replaced
+    link's teardown never clears its successor (LookDriver.on_robot)."""
     app = FastAPI(title="Desk Buddy", docs_url=None, redoc_url=None, openapi_url=None)
     expected = token.encode()
     throttle = _AuthThrottle(clock)
@@ -230,6 +235,7 @@ def create_app(
         link.send(protocol.state(current_state()))
         sender = asyncio.create_task(link.run_sender())
         old = switch.attach(link)
+        _call_on_robot(on_robot, True, link.looks >= 1)
         events.put_nowait("reset")
         try:
             on_connect()  # after the reset, so whatever it queues comes after it
@@ -257,6 +263,7 @@ def create_app(
             finally:
                 sender.cancel()  # no-op if it finished; never leak it if we were cancelled
                 if switch.detach(link):
+                    _call_on_robot(on_robot, False, False)
                     log.info("Robot disconnected")
                     bus.publish("robot", connected=False, fw_version=link.fw_version)
                     events.put_nowait("reset")
@@ -272,6 +279,18 @@ def _send_wake_config(link: RobotLink, wake_config: Callable[[], WakeConfig | No
             link.send_wake_config(*config)
     except Exception:
         log.exception("Couldn't send the wake word settings to the robot")
+
+
+def _call_on_robot(
+    on_robot: Callable[[bool, bool], None] | None, connected: bool, looks: bool
+) -> None:
+    """Never fatal, like _send_wake_config."""
+    if on_robot is None:
+        return
+    try:
+        on_robot(connected, looks)
+    except Exception:
+        log.exception("Robot looks hook failed")
 
 
 def _send_looks(link: RobotLink, looks: Callable[[], tuple[Look, Look]] | None) -> None:

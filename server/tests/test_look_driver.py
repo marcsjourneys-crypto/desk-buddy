@@ -12,6 +12,7 @@ from desk_buddy import expressions as ex
 from desk_buddy.expressions import ExpressionStore, default_library
 from desk_buddy.look_driver import (
     BUSY,
+    FAILED,
     NO_ROBOT,
     PREVIEW_INTERVAL,
     PREVIEW_SECONDS,
@@ -67,20 +68,22 @@ class FakeTimers:
 
 class FakeSwitch:
     def __init__(self):
-        self.sent = []  # ("look" | "sleep_look", look)
-        self.fail = False
+        self.sent = []  # ("look" | "sleep_look", look), only those delivered
+        self.fail = False  # sends raise
+        self.delivers = True  # False: sends return False (a closing link), nothing sent
+
+    def _send(self, kind, look):
+        if self.fail:
+            raise RuntimeError("boom")
+        if self.delivers:
+            self.sent.append((kind, look))
+        return self.delivers
 
     def send_look(self, look):
-        if self.fail:
-            raise RuntimeError("boom")
-        self.sent.append(("look", look))
-        return True
+        return self._send("look", look)
 
     def send_sleep_look(self, look):
-        if self.fail:
-            raise RuntimeError("boom")
-        self.sent.append(("sleep_look", look))
-        return True
+        return self._send("sleep_look", look)
 
     def take(self):
         sent, self.sent = self.sent, []
@@ -474,6 +477,127 @@ def test_a_preview_ending_on_the_real_look_sends_it_even_if_it_was_shown_before(
     assert switch.take() == []  # TRY_A never went out, so the robot still shows neutral
 
 
+def test_a_waiting_preview_is_dropped_when_carl_starts_listening(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.preview(TRY_A)
+    driver.preview(TRY_B)  # waits for its 100 ms
+    driver.on_state(State.LISTENING)
+    assert looks_sent(switch) == [TRY_A, LISTENING]
+    timers.advance(PREVIEW_SECONDS + 1)  # its flush and cap timers fire: nothing
+    assert switch.take() == []
+    assert not driver.previewing
+
+
+def test_an_old_sessions_timers_never_touch_a_new_preview(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.preview(TRY_A)
+    driver.preview(TRY_B)  # a flush timer for this session
+    driver.on_state(State.LISTENING)  # ends it
+    driver.on_state(State.IDLE)
+    timers.advance(0.05)
+    assert driver.preview(TRY_C) == (True, None)  # a new session, sent at once
+    assert looks_sent(switch) == [TRY_A, LISTENING, NEUTRAL, TRY_C]
+    timers.advance(PREVIEW_INTERVAL)  # the old flush fires: TRY_B must not appear
+    assert switch.take() == []
+    timers.advance(PREVIEW_SECONDS - 0.13)  # past the old cap, before the new one
+    assert driver.previewing
+    assert switch.take() == []
+    timers.advance(1)
+    assert not driver.previewing
+    assert looks_sent(switch) == [NEUTRAL]
+
+
+# --- delivery ---
+
+
+def test_an_undelivered_look_is_sent_again_later(rig):
+    driver, switch, _, _, _ = connected(rig)
+    switch.delivers = False
+    driver.on_state(State.LISTENING)
+    assert switch.take() == []
+    switch.delivers = True
+    driver.on_emotion("happy")  # the shown look is the same, but it never arrived
+    assert looks_sent(switch) == [LISTENING]
+
+
+def test_an_undelivered_sleep_look_is_sent_again_later(rig, store):
+    driver, switch, _, timers, _ = connected(rig)
+    switch.delivers = False
+    save(store, timers, asleep=TRY_A)
+    switch.delivers = True
+    driver.on_state(State.LISTENING)
+    assert switch.take() == [("sleep_look", TRY_A), ("look", LISTENING)]
+
+
+def test_a_preview_the_robot_didnt_take_ends_at_once(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    switch.delivers = False
+    assert driver.preview(TRY_A) == (False, NO_ROBOT)
+    assert not driver.previewing
+    switch.delivers = True
+    timers.advance(PREVIEW_SECONDS + 1)
+    assert switch.take() == []
+
+
+def test_a_preview_whose_send_raises_ends_at_once(rig):
+    driver, switch, _, _, _ = connected(rig)
+    switch.fail = True
+    assert driver.preview(TRY_A) == (False, FAILED)
+    assert not driver.previewing
+
+
+def test_a_coalesced_preview_is_accepted_even_if_it_is_not_delivered_later(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    assert driver.preview(TRY_A) == (True, None)
+    switch.delivers = False
+    assert driver.preview(TRY_B) == (True, None)
+    timers.advance(PREVIEW_INTERVAL)
+    assert switch.take() == [("look", TRY_A)]
+
+
+def test_a_preview_while_the_old_robot_was_attached_is_not_trusted_at_attach(rig):
+    """welcome_looks() for the new robot, then a preview reaches the old one, then the
+    new robot is attached: its welcome look is stale, so the real look is sent again."""
+    driver, switch, _, _, _ = connected(rig)
+    assert driver.welcome_looks() == (ASLEEP, NEUTRAL)
+    assert driver.preview(TRY_A) == (True, None)  # to the old robot, still attached
+    driver.on_robot(True, True)
+    sent = switch.take()
+    assert ("look", TRY_A) in sent
+    assert [look for kind, look in sent if kind == "look"][-1] == NEUTRAL
+
+
+def test_the_current_look(rig):
+    driver, _, _, _, _ = connected(rig)
+    assert driver.current_look == {"look": NEUTRAL.to_json(), "preview": False}
+    driver.preview(TRY_A)
+    assert driver.current_look == {"look": TRY_A.to_json(), "preview": True}
+    driver.stop_preview()
+    driver.on_state(State.LISTENING)
+    assert driver.current_look == {"look": LISTENING.to_json(), "preview": False}
+
+
+def test_a_save_while_the_driver_is_made_is_followed(store):
+    """The callback is added before the library is read, so a save just after the read
+    (on another thread) is still followed."""
+    clock = FakeClock()
+    timers = FakeTimers(clock)
+    real_current = store.current
+
+    def current_then_save():
+        lib = real_current()
+        store.current = real_current
+        raw = lib.to_json()
+        raw["states"]["idle"] = "happy"
+        store.update(raw)
+        return lib  # the library from before the save
+
+    store.current = current_then_save
+    driver = LookDriver(store, FakeSwitch(), FakeBus(), clock=clock, call_later=timers)
+    timers.advance()
+    assert driver.current_look["look"] == HAPPY.to_json()
+
+
 # --- never raising ---
 
 
@@ -484,7 +608,8 @@ def test_nothing_raises_into_the_caller(rig, caplog):
     driver.on_state(State.LISTENING)
     driver.on_emotion("happy")
     driver.on_state(State.IDLE)
-    assert driver.preview(TRY_A) == (True, None)  # a failed send is logged, not raised
+    assert driver.preview(TRY_A) == (False, "Couldn't show the look.")
+    assert not driver.previewing
     driver.stop_preview()
     driver.on_page_closed()
     driver.on_robot(False, False)

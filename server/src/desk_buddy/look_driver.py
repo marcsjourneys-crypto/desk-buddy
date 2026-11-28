@@ -4,7 +4,9 @@ LookDriver holds CARL's state, the last reply's emotion and the expression libra
 works out the look with expressions.resolve(). It sends `look` to a robot that announced
 `"looks": 1` only when the look changes, and publishes a `look` event (not kept in the
 history) for the dashboard's eyes. A save that changes the asleep look sends `sleep_look`.
-The welcome looks (sleep_look, then look) go out from server.py through welcome_looks().
+The welcome looks (sleep_look, then look) go out from server.py through welcome_looks(),
+and server.py's on_robot hook calls on_robot() as robots come and go. Only looks the
+switch says it delivered count as sent, so an undelivered one is tried again.
 
 The preview (the Eyes tab's "Show on robot") shows a look for a while: only while CARL is
 idle with a looks robot connected, at most 10 a second (a later one within 100 ms waits
@@ -113,11 +115,14 @@ class LookDriver:
         self._clock = clock
         self._call_later = call_later
         self._lock = threading.Lock()
-        self._lib: Library = store.current()
+        self._lib: Library = default_library()  # read from the store below
         self._state = "idle"
         self._emotion: str | None = None
         self._robot = False  # a robot that takes looks is attached
-        self._welcomed: tuple[Look, Look] | None = None  # (asleep, look) in its welcome
+        # (asleep, look, _delivered then) in a robot's welcome. Trusted at on_robot only
+        # if nothing was delivered since: else the old robot got a newer look meanwhile.
+        self._welcomed: tuple[Look, Look, int] | None = None
+        self._delivered = 0  # looks and sleep_looks delivered, ever
         self._sent: Look | None = None  # the last look the robot was sent
         self._sleep_sent: Look | None = None  # ...and the last asleep look
         self._published: Look | None = None  # the last look the pages were told about
@@ -129,7 +134,9 @@ class LookDriver:
         self._flush_due = False  # a timer will send _waiting
         self._last_preview = 0.0
         self._deadline = 0.0
+        # The callback first, then the read: a save in between is still followed.
         store.on_change.append(self._on_store_change)
+        self._lib = store.current()
 
     # --- inputs ---
 
@@ -158,9 +165,9 @@ class LookDriver:
         with self._lock:
             welcomed, self._welcomed = self._welcomed, None
             self._robot = bool(connected and looks)
-            if self._robot and welcomed is not None:
-                self._sleep_sent, self._sent = welcomed
-            else:
+            if self._robot and welcomed is not None and welcomed[2] == self._delivered:
+                self._sleep_sent, self._sent, _ = welcomed
+            else:  # unknown: send both again
                 self._sleep_sent = self._sent = None
             if self._preview is not None:
                 self._end_preview()
@@ -172,9 +179,9 @@ class LookDriver:
         """(the asleep look, the look to show now) for a robot's welcome: create_app's
         `looks` hook. The next on_robot(True, ...) counts them as sent."""
         with self._lock:
-            welcomed = (self._asleep(), self._real())
-            self._welcomed = welcomed
-            return welcomed
+            asleep, look = self._asleep(), self._real()
+            self._welcomed = (asleep, look, self._delivered)
+            return asleep, look
 
     def _on_store_change(self, old: Library, new: Library) -> None:
         """On the writer's thread, under the store's notify lock: no lock, no sending."""
@@ -203,7 +210,9 @@ class LookDriver:
             return self._preview is not None
 
     def preview(self, look: Look | Mapping[str, Any]) -> tuple[bool, str | None]:
-        """Show `look` on the robot for now: (True, None), or (False, why not)."""
+        """Show `look` on the robot for now: (True, None), or (False, why not). A look
+        sent at once that the robot didn't take ends the preview (NO_ROBOT, or FAILED if
+        sending raised); a coalesced one is (True, None), as it's sent later."""
         try:
             if not isinstance(look, Look):
                 checked, errors = check_look(look)
@@ -225,7 +234,15 @@ class LookDriver:
                 if since >= PREVIEW_INTERVAL:
                     self._preview, self._waiting = look, None
                     self._last_preview = now
-                    self._refresh()
+                    try:
+                        delivered = self._refresh(strict=True)
+                    except Exception:
+                        log.exception("Looks: preview failed")
+                        self._end_preview()
+                        return False, FAILED
+                    if delivered is False:  # the robot is going: no preview
+                        self._end_preview()
+                        return False, NO_ROBOT
                 else:  # sent within the last 100 ms: only the newest waits
                     self._waiting = look
                     if not self._flush_due:
@@ -284,17 +301,38 @@ class LookDriver:
         return self._lib.look(self._lib.states["asleep"])
 
     def _real(self) -> Look:
+        # Always online: the driver only sends to a linked robot, and a robot with no link
+        # shows its own asleep look (the saved sleep_look). The page shows CARL's look
+        # whether a robot is connected or not, since CARL also runs on the PC alone.
         return resolve(self._lib, self._state, self._emotion, True)
 
-    def _refresh(self) -> None:
-        """Send and publish what changed: the asleep look, then the look shown."""
+    def _refresh(self, *, strict: bool = False) -> bool | None:
+        """Send and publish what changed: the asleep look, then the look shown. Only a
+        delivered look counts as sent, so an undelivered one is tried again next time.
+        Returns whether the shown look was delivered (None: nothing to send). With
+        `strict`, a failing send of the shown look raises instead of being logged."""
         shown = self._preview if self._preview is not None else self._real()
+        delivered: bool | None = None
         if self._robot:
             asleep = self._asleep()
             if asleep != self._sleep_sent and self._send(self._switch.send_sleep_look, asleep):
                 self._sleep_sent = asleep
-            if shown != self._sent and self._send(self._switch.send_look, shown):
-                self._sent = shown
+            if shown != self._sent:
+                delivered = self._send(self._switch.send_look, shown, strict=strict)
+                if delivered:
+                    self._sent = shown
+        self._publish(shown)
+        return delivered
+
+    @property
+    def current_look(self) -> dict[str, Any]:
+        """{"look": the look shown now, as JSON, "preview": whether it's a preview}: for
+        the dashboard's first load, before any look event."""
+        with self._lock:
+            shown = self._preview if self._preview is not None else self._real()
+            return {"look": shown.to_json(), "preview": self._preview is not None}
+
+    def _publish(self, shown: Look) -> None:
         if shown != self._published:
             self._published = shown
             try:
@@ -304,11 +342,17 @@ class LookDriver:
             except Exception:
                 log.exception("Looks: couldn't publish the look")
 
-    @staticmethod
-    def _send(send: Callable[[Look], bool], look: Look) -> bool:
+    def _send(self, send: Callable[[Look], bool], look: Look, *, strict: bool = False) -> bool:
+        """The switch's own answer: False when nothing was delivered (no robot, an older
+        one, or a closing link). A failure is logged and counts as not delivered (raised
+        with `strict`)."""
         try:
-            send(look)
-            return True
+            delivered = bool(send(look))
         except Exception:
+            if strict:
+                raise
             log.exception("Looks: couldn't send a look")
             return False
+        if delivered:
+            self._delivered += 1
+        return delivered

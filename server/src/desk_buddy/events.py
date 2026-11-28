@@ -24,15 +24,21 @@ QUEUE_SIZE = 200
 MAX_TEXT = 2000  # characters of any one text field
 MAX_DEPTH = 4  # levels of nested objects and lists (a look has 3)
 MAX_ITEMS = 50  # entries of any one object or list
+MAX_KEY = 100  # characters of an object's key
+MAX_NODES = 2000  # values in one event, nested ones included; past it, "..."
 
 
 def _now() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def _bounded(value: Any, depth: int = 0) -> Any:
+def _bounded(value: Any, budget: list[int], depth: int = 0) -> Any:
     """A JSON-safe copy: text cut to MAX_TEXT; objects and lists (a look) kept as such up
-    to MAX_DEPTH levels and MAX_ITEMS entries each; anything else as text."""
+    to MAX_DEPTH levels and MAX_ITEMS entries each, keys cut to MAX_KEY; anything else as
+    text. `budget` ([nodes left]) is shared by one event: past it, every value is "..."."""
+    if budget[0] <= 0:
+        return "..."
+    budget[0] -= 1
     if isinstance(value, str) and len(value) > MAX_TEXT:
         return value[:MAX_TEXT] + "..."
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -40,10 +46,10 @@ def _bounded(value: Any, depth: int = 0) -> Any:
     if depth < MAX_DEPTH:
         if isinstance(value, dict):
             items = list(value.items())[:MAX_ITEMS]
-            return {str(k): _bounded(v, depth + 1) for k, v in items}
+            return {str(k)[:MAX_KEY]: _bounded(v, budget, depth + 1) for k, v in items}
         if isinstance(value, (list, tuple)):
-            return [_bounded(v, depth + 1) for v in value[:MAX_ITEMS]]
-    return _bounded(str(value), depth)
+            return [_bounded(v, budget, depth + 1) for v in value[:MAX_ITEMS]]
+    return _bounded(str(value), [1], depth)
 
 
 class EventBus:
@@ -67,7 +73,8 @@ class EventBus:
         `keep=False` it only goes to the pages open now and is never kept in the history
         (the skill builder's progress must not push out the Live tab's events)."""
         try:
-            event = {k: _bounded(v) for k, v in fields.items()}
+            budget = [MAX_NODES]
+            event = {k: _bounded(v, budget) for k, v in fields.items()}
             with self._lock:
                 event.update(type=type_, ts=self._now(), id=next(self._ids))
                 if keep:

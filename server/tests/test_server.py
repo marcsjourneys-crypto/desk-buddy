@@ -14,6 +14,7 @@ from desk_buddy.brain.memory import Conversation
 from desk_buddy.fake_robot import FakeRobot
 from desk_buddy.link.robot import RobotLink
 from desk_buddy.link.switch import DeviceSwitch
+from desk_buddy.look_driver import LookDriver, loop_call_later
 from desk_buddy.loop import Orchestrator, State
 from desk_buddy.server import (
     CLOSE_BAD_TOKEN,
@@ -1070,6 +1071,74 @@ def test_a_bad_welcome_look_skips_only_that_message(caplog):
         {"type": "state", "name": "idle"},
     ]
     assert "Couldn't send a look to the robot" in caplog.messages
+
+
+def test_a_replaced_looks_robot_hands_over_to_the_new_one_cleanly(tmp_path):
+    """Robot 1, then robot 2 replaces it: each gets its welcome looks once, robot 1's
+    teardown doesn't mark the driver disconnected, and robot 2 gets the next look once."""
+    store = expressions.ExpressionStore(tmp_path / "expressions.json")
+    listening = LOOK_LIB.look("listening")
+    neutral = LOOK_LIB.look("neutral")
+
+    async def run():
+        switch = DeviceSwitch(NullMic(), NullPlayer())
+        driver = LookDriver(store, switch, call_later=loop_call_later(asyncio.get_running_loop()))
+        app = create_app(
+            token=TOKEN,
+            switch=switch,
+            events=asyncio.Queue(),
+            current_state=lambda: "idle",
+            looks=driver.welcome_looks,
+            on_robot=driver.on_robot,
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            url = f"ws://127.0.0.1:{server.port}/robot"
+            first, second = FakeRobot(url, TOKEN), FakeRobot(url, TOKEN)
+            await first.connect()
+            got_first = await first.recv_until("state")
+            await second.connect()
+            got_second = await second.recv_until("state")
+            assert await first.recv() is None  # replaced and closed
+            await poll(lambda: switch.robot is not None and switch.robot.looks == 1)
+            await asyncio.sleep(0.1)  # robot 1's teardown has run
+            assert driver.robot_looks is True
+            driver.on_state(State.LISTENING)
+            switch.send_state(State.LISTENING)  # a marker after the look
+            later = await second.recv_until("state")
+            await second.close()
+            return got_first, got_second, later
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    got_first, got_second, later = asyncio.run(run())
+    for frames in (got_first, got_second):
+        assert [f for f in frames if f.get("type") == "look"] == [
+            {"type": "look", **neutral.to_json()}
+        ]
+    assert later == [
+        {"type": "look", **listening.to_json()},
+        {"type": "state", "name": "listening"},
+    ]
+
+
+def test_a_failing_on_robot_hook_is_not_fatal(caplog):
+    def broken(connected, looks):
+        raise RuntimeError("boom")
+
+    async def run():
+        async with running_with(on_robot=broken) as (url, switch, events):
+            robot = FakeRobot(url, TOKEN)
+            await robot.connect()
+            await robot.recv_until("state")
+            await robot.press()
+            assert await next_event(events) == "reset"
+            assert await next_event(events) == "down"  # the link is still up
+            await robot.close()
+            await poll(lambda: switch.robot is None)
+
+    asyncio.run(run())
+    assert caplog.messages.count("Robot looks hook failed") == 2
 
 
 def test_wake_config_can_be_sent_to_a_connected_robot():
