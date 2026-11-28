@@ -484,7 +484,8 @@ void test_parse_bad_and_unknown() {
   TEST_ASSERT_TRUE(parse("[1,2]").type == Msg::Bad);
   TEST_ASSERT_TRUE(parse("{\"name\":\"idle\"}").type == Msg::Bad);
   TEST_ASSERT_TRUE(parse("{\"type\":\"state\"}").type == Msg::Bad);  // name missing
-  TEST_ASSERT_TRUE(parse("{\"type\":\"look\"}").type == Msg::Unknown);
+  TEST_ASSERT_TRUE(parse("{\"type\":\"pose\"}").type == Msg::Unknown);
+  TEST_ASSERT_TRUE(parse("{\"type\":\"look\"}").type == Msg::Bad);  // a look with no fields
   // A length that cuts the JSON short makes it bad.
   TEST_ASSERT_TRUE(linkmsg::parseServerText("{\"type\":\"welcome\"}", 10).type == Msg::Bad);
   // Only the given length counts, even when the buffer carries on.
@@ -502,6 +503,458 @@ void test_build_hello_round_trips() {
   TEST_ASSERT_EQUAL_STRING("hello", doc["type"].as<const char*>());
   TEST_ASSERT_EQUAL_STRING("tok\"en\\x", doc["token"].as<const char*>());
   TEST_ASSERT_EQUAL_STRING("0.2.0", doc["fw_version"].as<const char*>());
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"looks\":1"));
+  TEST_ASSERT_TRUE(doc["looks"].is<int>());
+  TEST_ASSERT_EQUAL_INT(1, doc["looks"].as<int>());
+}
+
+// --- Looks from the server (M9) ---
+
+// The server's default shape, as expressions.to_json sends it.
+const char kEyeDefault[] =
+    "{\"upper\":-1,\"lower\":1,\"radius\":70,\"thickness\":14,\"gaze_x\":0,\"gaze_y\":0,"
+    "\"tilt\":0,\"fill\":0,\"cut\":0,\"cut_x\":0,\"cut_y\":0}";
+
+// A look message: `fields` follows {"type":..., e.g. "\"kind\":\"shape\",...".
+linkmsg::Parsed parseLookMsg(const char* type, const char* fields) {
+  char buf[1200];
+  snprintf(buf, sizeof(buf), "{\"type\":\"%s\",%s}", type, fields);
+  return parse(buf);
+}
+
+// A shape with `left` and `right` given, everything else the defaults.
+linkmsg::Parsed parseShape(const char* left, const char* right = "null",
+                           const char* color = "\"#2ee6e6\"", const char* ms = "250",
+                           const char* blinks = "true") {
+  char buf[1100];
+  snprintf(buf, sizeof(buf),
+           "\"kind\":\"shape\",\"color\":%s,\"ms\":%s,\"blinks\":%s,\"left\":%s,\"right\":%s",
+           color, ms, blinks, left, right);
+  return parseLookMsg("look", buf);
+}
+
+// The default eye with one field replaced by `value` (text, as it goes on the wire).
+const char* eyeWith(const char* key, const char* value) {
+  static char buf[400];
+  char needle[24];
+  snprintf(needle, sizeof(needle), "\"%s\":", key);
+  const char* at = strstr(kEyeDefault, needle);
+  TEST_ASSERT_NOT_NULL(at);
+  at += strlen(needle);
+  const char* end = at;
+  while (*end != ',' && *end != '}') end++;
+  snprintf(buf, sizeof(buf), "%.*s%s%s", static_cast<int>(at - kEyeDefault), kEyeDefault, value,
+           end);
+  return buf;
+}
+
+void test_in_range_edges() {
+  eye::Look l;
+  TEST_ASSERT_TRUE(eye::inRange(l));  // the defaults
+  struct Edge {
+    float eye::Params::*field;
+    float lo, hi;
+  };
+  const Edge edges[] = {{&eye::Params::upper, -1, 1},        {&eye::Params::lower, -1, 1},
+                        {&eye::Params::radius, 20, 90},      {&eye::Params::thickness, 2, 30},
+                        {&eye::Params::gaze_x, -60, 60},     {&eye::Params::gaze_y, -60, 60},
+                        {&eye::Params::tilt, -0.8f, 0.8f},   {&eye::Params::fill, 0, 1},
+                        {&eye::Params::cut, 0, 1},           {&eye::Params::cut_x, -1, 1},
+                        {&eye::Params::cut_y, -1, 1},        {&eye::Params::r, 0, 255}};
+  for (const Edge& e : edges) {
+    eye::Params p;
+    p.*e.field = e.lo;
+    TEST_ASSERT_TRUE(eye::inRange(p));
+    p.*e.field = e.hi;
+    TEST_ASSERT_TRUE(eye::inRange(p));
+    p.*e.field = e.lo - 0.01f;
+    TEST_ASSERT_FALSE(eye::inRange(p));
+    p.*e.field = e.hi + 0.01f;
+    TEST_ASSERT_FALSE(eye::inRange(p));
+    p.*e.field = NAN;
+    TEST_ASSERT_FALSE(eye::inRange(p));
+    p.*e.field = INFINITY;
+    TEST_ASSERT_FALSE(eye::inRange(p));
+  }
+  l.ms = 2000;
+  TEST_ASSERT_TRUE(eye::inRange(l));
+  l.ms = 2001;
+  TEST_ASSERT_FALSE(eye::inRange(l));
+  l.ms = 0;
+  l.right.radius = 10;  // ignored while the right eye mirrors the left
+  TEST_ASSERT_TRUE(eye::inRange(l));
+  l.hasRight = true;
+  TEST_ASSERT_FALSE(eye::inRange(l));
+  // Animations: size, speed and each kind's own detail range.
+  struct AnimEdge {
+    uint8_t kind;
+    float lo, hi;
+  };
+  const AnimEdge details[] = {
+      {eye::kThinking, 0.2f, 1.2f}, {eye::kSurprised, 4, 30}, {eye::kExcited, 1.2f, 3.5f}};
+  for (const AnimEdge& d : details) {
+    eye::Look a;
+    a.kind = d.kind;
+    a.anim = eye::defaultAnim(d.kind);
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.detail = d.lo;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.detail = d.hi;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.detail = d.lo - 0.01f;
+    TEST_ASSERT_FALSE(eye::inRange(a));
+    a.anim.detail = d.hi + 0.01f;
+    TEST_ASSERT_FALSE(eye::inRange(a));
+    a.anim = eye::defaultAnim(d.kind);
+    a.anim.size = 0.5f;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.size = 1.25f;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.size = 1.26f;
+    TEST_ASSERT_FALSE(eye::inRange(a));
+    a.anim.size = 1;
+    a.anim.speed = 0.25f;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.speed = 3;
+    TEST_ASSERT_TRUE(eye::inRange(a));
+    a.anim.speed = 0.24f;
+    TEST_ASSERT_FALSE(eye::inRange(a));
+    a.anim.speed = NAN;
+    TEST_ASSERT_FALSE(eye::inRange(a));
+  }
+  eye::Look bad;
+  bad.kind = eye::kLookKinds;
+  TEST_ASSERT_FALSE(eye::inRange(bad));
+}
+
+void test_parse_look_good() {
+  using linkmsg::Msg;
+  linkmsg::Parsed m = parseShape(kEyeDefault);
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+  TEST_ASSERT_TRUE(m.look.kind == eye::kShape);
+  TEST_ASSERT_FALSE(m.look.hasRight);
+  TEST_ASSERT_EQUAL_UINT16(250, m.look.ms);
+  TEST_ASSERT_TRUE(m.look.blinks);
+  TEST_ASSERT_TRUE(eye::same(eye::Params{}, m.look.left));  // colour included
+  TEST_ASSERT_EQUAL_HEX16(0x2F3C, eye::rgb565(m.look.left));
+  // A right eye of its own, a colour in capitals, the extremes. (eyeWith's buffer is
+  // shared, so the left eye is copied out first.)
+  char left[400];
+  strcpy(left, eyeWith("tilt", "0.8"));
+  m = parseShape(left, eyeWith("radius", "20"), "\"#FF0080\"", "2000", "false");
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+  TEST_ASSERT_TRUE(m.look.hasRight);
+  TEST_ASSERT_EQUAL_FLOAT(0.8f, m.look.left.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(20.0f, m.look.right.radius);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, eye::rightOf(m.look).tilt);  // given: never mirrored again
+  TEST_ASSERT_EQUAL_FLOAT(255.0f, m.look.left.r);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, m.look.right.g);
+  TEST_ASSERT_EQUAL_FLOAT(128.0f, m.look.right.b);
+  TEST_ASSERT_EQUAL_UINT16(2000, m.look.ms);
+  TEST_ASSERT_FALSE(m.look.blinks);
+  // Mirrored: only the tilt turns.
+  m = parseShape(eyeWith("tilt", "0.35"));
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+  TEST_ASSERT_EQUAL_FLOAT(-0.35f, eye::rightOf(m.look).tilt);
+  // An animation, and the same body as sleep_look.
+  m = parseLookMsg("look",
+                   "\"kind\":\"surprised\",\"color\":\"#102030\","
+                   "\"anim\":{\"size\":1.25,\"speed\":0.25,\"detail\":30}");
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+  TEST_ASSERT_TRUE(m.look.kind == eye::kSurprised);
+  TEST_ASSERT_EQUAL_FLOAT(1.25f, m.look.anim.size);
+  TEST_ASSERT_EQUAL_FLOAT(0.25f, m.look.anim.speed);
+  TEST_ASSERT_EQUAL_FLOAT(30.0f, m.look.anim.detail);
+  TEST_ASSERT_EQUAL_FLOAT(0x10, m.look.left.r);
+  m = parseLookMsg("sleep_look",
+                   "\"kind\":\"thinking\",\"color\":\"#2ee6e6\","
+                   "\"anim\":{\"size\":1,\"speed\":1,\"detail\":0.55}");
+  TEST_ASSERT_TRUE(m.type == Msg::SleepLook);
+  TEST_ASSERT_TRUE(m.look.kind == eye::kThinking);
+  m = parseLookMsg("look",
+                   "\"kind\":\"excited\",\"color\":\"#2ee6e6\","
+                   "\"anim\":{\"size\":0.5,\"speed\":3,\"detail\":3.5}");
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+}
+
+void test_parse_look_missing_field() {
+  using linkmsg::Msg;
+  const char* const shapes[] = {
+      "\"color\":\"#2ee6e6\",\"ms\":250,\"blinks\":true,\"left\":{}",  // no kind (and bad left)
+      "\"kind\":\"shape\",\"ms\":250,\"blinks\":true,\"right\":null",  // no colour, no left
+      "\"kind\":\"shape\",\"color\":\"#2ee6e6\",\"blinks\":true,\"right\":null",
+      "\"kind\":\"thinking\",\"color\":\"#2ee6e6\"",  // no anim
+      "\"kind\":\"thinking\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":{\"speed\":1,\"detail\":2.2}",
+  };
+  for (const char* s : shapes) TEST_ASSERT_TRUE_MESSAGE(parseLookMsg("look", s).type == Msg::Bad, s);
+  char buf[600];
+  snprintf(buf, sizeof(buf), "\"kind\":\"shape\",\"color\":\"#2ee6e6\",\"ms\":250,\"left\":%s",
+           kEyeDefault);  // no blinks
+  TEST_ASSERT_TRUE(parseLookMsg("look", buf).type == Msg::Bad);
+  snprintf(buf, sizeof(buf), "\"kind\":\"shape\",\"color\":\"#2ee6e6\",\"blinks\":true,\"left\":%s",
+           kEyeDefault);  // no ms
+  TEST_ASSERT_TRUE(parseLookMsg("look", buf).type == Msg::Bad);
+  // Each of the eye's 11 fields is required, in left and in a given right.
+  const char* const keys[] = {"upper", "lower", "radius", "thickness", "gaze_x", "gaze_y",
+                              "tilt",  "fill",  "cut",    "cut_x",     "cut_y"};
+  for (const char* k : keys) {
+    char eyeBuf[400];
+    char needle[24];
+    snprintf(needle, sizeof(needle), "\"%s\":", k);
+    const char* at = strstr(kEyeDefault, needle);
+    const char* end = at;
+    while (*end != ',' && *end != '}') end++;
+    if (*end == ',') end++;  // drop the comma after it too
+    snprintf(eyeBuf, sizeof(eyeBuf), "%.*s%s", static_cast<int>(at - kEyeDefault), kEyeDefault,
+             end);
+    if (eyeBuf[strlen(eyeBuf) - 2] == ',') {  // cut_y was last: no trailing comma
+      eyeBuf[strlen(eyeBuf) - 2] = '}';
+      eyeBuf[strlen(eyeBuf) - 1] = '\0';
+    }
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(eyeBuf).type == Msg::Bad, k);
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(kEyeDefault, eyeBuf).type == Msg::Bad, k);
+  }
+  // A missing right counts as null, as the server's check_look allows.
+  snprintf(buf, sizeof(buf),
+           "\"kind\":\"shape\",\"color\":\"#2ee6e6\",\"ms\":250,\"blinks\":true,\"left\":%s",
+           kEyeDefault);
+  linkmsg::Parsed m = parseLookMsg("look", buf);
+  TEST_ASSERT_TRUE(m.type == Msg::Look);
+  TEST_ASSERT_FALSE(m.look.hasRight);
+}
+
+void test_parse_look_out_of_range() {
+  using linkmsg::Msg;
+  struct Bad {
+    const char* key;
+    const char* value;
+  };
+  const Bad bad[] = {{"upper", "-1.01"},  {"lower", "1.01"},  {"radius", "19.99"},
+                     {"radius", "90.01"}, {"thickness", "1"}, {"thickness", "31"},
+                     {"gaze_x", "-61"},   {"gaze_y", "60.5"}, {"tilt", "0.81"},
+                     {"fill", "-0.01"},   {"cut", "1.01"},    {"cut_x", "-2"},
+                     {"cut_y", "1.5"},    {"upper", "true"},  {"radius", "\"70\""},
+                     {"fill", "null"},    {"cut", "[0]"}};
+  for (const Bad& b : bad) {
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(eyeWith(b.key, b.value)).type == Msg::Bad, b.key);
+  }
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, eyeWith("radius", "91")).type == Msg::Bad);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "\"left\"").type == Msg::Bad);  // not an object
+  // ms: a whole number 0..2000.
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "2001").type == Msg::Bad);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "-1").type == Msg::Bad);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "250.5").type == Msg::Bad);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "\"250\"").type == Msg::Bad);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "0").type == Msg::Look);
+  TEST_ASSERT_TRUE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "250.0").type == Msg::Look);
+  // blinks: a real bool.
+  TEST_ASSERT_TRUE(
+      parseShape(kEyeDefault, "null", "\"#2ee6e6\"", "250", "1").type == Msg::Bad);
+  // Animations.
+  const char* const anims[] = {
+      "\"kind\":\"thinking\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1,\"detail\":1.21}",
+      "\"kind\":\"thinking\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1,\"detail\":14}",
+      "\"kind\":\"surprised\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1,\"detail\":3}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1,\"detail\":3.6}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":0.4,\"speed\":1,\"detail\":2.2}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":3.1,\"detail\":2.2}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":false,\"detail\":2.2}",
+      "\"kind\":\"excited\",\"color\":\"#2ee6e6\",\"anim\":[1,1,2.2]",
+  };
+  for (const char* a : anims) TEST_ASSERT_TRUE_MESSAGE(parseLookMsg("look", a).type == Msg::Bad, a);
+}
+
+void test_parse_look_bad_colour_and_kind() {
+  using linkmsg::Msg;
+  const char* const colours[] = {"\"2ee6e6\"",  "\"#2ee6e\"", "\"#2ee6e6f\"", "\"#2ee6eg\"",
+                                 "\"#2EE6E 6\"", "\"\"",      "null",         "3073766",
+                                 "\"cyan\""};
+  for (const char* c : colours) {
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(kEyeDefault, "null", c).type == Msg::Bad, c);
+  }
+  const char* const kinds[] = {"\"kind\":\"sparkle\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":1,\"detail\":1}",
+                               "\"kind\":\"Shape\",\"color\":\"#2ee6e6\"",
+                               "\"kind\":1,\"color\":\"#2ee6e6\"",
+                               "\"kind\":null,\"color\":\"#2ee6e6\""};
+  for (const char* k : kinds) TEST_ASSERT_TRUE_MESSAGE(parseLookMsg("look", k).type == Msg::Bad, k);
+  TEST_ASSERT_TRUE(parseLookMsg("sleep_look", "\"kind\":\"sparkle\"").type == Msg::Bad);
+}
+
+void test_parse_look_nan_and_inf() {
+  using linkmsg::Msg;
+  // JSON has no NaN or Infinity (ArduinoJson refuses them), and a number too big for a float
+  // becomes inf, which is refused.
+  const char* const values[] = {"NaN", "nan", "Infinity", "-Infinity", "1e39", "-1e39", "1e400"};
+  for (const char* v : values) {
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(eyeWith("gaze_x", v)).type == Msg::Bad, v);
+    TEST_ASSERT_TRUE_MESSAGE(parseShape(kEyeDefault, "null", "\"#2ee6e6\"", v).type == Msg::Bad, v);
+    char buf[200];
+    snprintf(buf, sizeof(buf),
+             "\"kind\":\"thinking\",\"color\":\"#2ee6e6\",\"anim\":{\"size\":1,\"speed\":%s,"
+             "\"detail\":0.55}",
+             v);
+    TEST_ASSERT_TRUE_MESSAGE(parseLookMsg("look", buf).type == Msg::Bad, v);
+  }
+}
+
+// The server keeps every look well under 1 KB (about 505 bytes at most); a 1 KB one, with
+// both eyes given and long numbers, still parses here.
+void test_parse_look_1kb() {
+  const char eye1[] =
+      "{\"upper\":-0.123456789012345,\"lower\":0.123456789012345,\"radius\":70.1234567890123,"
+      "\"thickness\":14.1234567890123,\"gaze_x\":-12.1234567890123,\"gaze_y\":12.1234567890123,"
+      "\"tilt\":0.312345678901234,\"fill\":0.512345678901234,\"cut\":0.412345678901234,"
+      "\"cut_x\":-0.12345678901234,\"cut_y\":0.123456789012345}";
+  const char format[] =
+      "{\"type\":\"look\",\"kind\":\"shape\",\"color\":\"#2ee6e6\",\"ms\":2000,"
+      "\"blinks\":false,\"left\":%s,\"right\":%s,\"padding\":\"%s\"}";
+  char buf[1300];
+  const int base = snprintf(buf, sizeof(buf), format, eye1, eye1, "");
+  char padding[1100];
+  const int n = base < 1024 ? 1024 - base : 0;  // exactly 1 KB with the padding
+  memset(padding, 'x', n);
+  padding[n] = '\0';
+  snprintf(buf, sizeof(buf), format, eye1, eye1, padding);
+  TEST_ASSERT_EQUAL_UINT32(1024, strlen(buf));
+  const linkmsg::Parsed m = parse(buf);
+  TEST_ASSERT_TRUE(m.type == linkmsg::Msg::Look);
+  TEST_ASSERT_TRUE(m.look.hasRight);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.312345678f, m.look.right.tilt);
+}
+
+void test_colour_lerp() {
+  eye::Params a, b;
+  eye::setColor(b, 0xFF, 0x00, 0x80);
+  const eye::Params mid = eye::lerp(a, b, 0.5f);
+  TEST_ASSERT_EQUAL_FLOAT((0x2E + 0xFF) / 2.0f, mid.r);
+  TEST_ASSERT_EQUAL_FLOAT(0xE6 / 2.0f, mid.g);
+  TEST_ASSERT_EQUAL_FLOAT((0xE6 + 0x80) / 2.0f, mid.b);
+  TEST_ASSERT_FALSE(eye::same(a, b));  // a colour change alone redraws
+  TEST_ASSERT_EQUAL_HEX16(0x2F3C, eye::rgb565(a));
+  TEST_ASSERT_EQUAL_HEX16(0xF810, eye::rgb565(b));
+  eye::Params white, black;
+  eye::setColor(white, 255, 255, 255);
+  eye::setColor(black, 0, 0, 0);
+  TEST_ASSERT_EQUAL_HEX16(0xFFFF, eye::rgb565(white));
+  TEST_ASSERT_EQUAL_HEX16(0x0000, eye::rgb565(black));
+  // A blink keeps the colour.
+  TEST_ASSERT_EQUAL_FLOAT(255.0f, eye::closedLike(b).r);
+}
+
+struct Pt {
+  float x, y;
+};
+
+// Checks drawLid's 17 points (eye::lidPoint) against server/tests/fixtures/eye_geometry.json.
+void checkLid(const eye::Params& p, float bulge, const Pt (&want)[17]) {
+  for (int i = 0; i <= eye::kLidSegments; i++) {
+    float x, y;
+    eye::lidPoint(p, bulge, i, &x, &y);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, want[i].x, x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, want[i].y, y);
+  }
+}
+
+void test_lid_point_default() {
+  const Pt upper[17] = {{30.0f, 100.0f},     {31.345f, 86.3437f},   {35.3284f, 73.2122f},
+                        {41.7971f, 61.1101f},  {50.5025f, 50.5025f},  {61.1101f, 41.7971f},
+                        {73.2122f, 35.3284f},  {86.3437f, 31.345f},   {100.0f, 30.0f},
+                        {113.6563f, 31.345f},  {126.7878f, 35.3284f}, {138.8899f, 41.7971f},
+                        {149.4975f, 50.5025f}, {158.2029f, 61.1101f}, {164.6716f, 73.2122f},
+                        {168.655f, 86.3437f},  {170.0f, 100.0f}};
+  const Pt lower[17] = {{30.0f, 100.0f},      {31.345f, 113.6563f},  {35.3284f, 126.7878f},
+                        {41.7971f, 138.8899f},  {50.5025f, 149.4975f}, {61.1101f, 158.2029f},
+                        {73.2122f, 164.6716f},  {86.3437f, 168.655f},  {100.0f, 170.0f},
+                        {113.6563f, 168.655f},  {126.7878f, 164.6716f}, {138.8899f, 158.2029f},
+                        {149.4975f, 149.4975f}, {158.2029f, 138.8899f}, {164.6716f, 126.7878f},
+                        {168.655f, 113.6563f},  {170.0f, 100.0f}};
+  const linkmsg::Parsed m = parseShape(kEyeDefault);
+  TEST_ASSERT_TRUE(m.type == linkmsg::Msg::Look);
+  for (const eye::Params& p : {m.look.left, eye::rightOf(m.look)}) {
+    checkLid(p, p.upper, upper);
+    checkLid(p, p.lower, lower);
+  }
+}
+
+// "sad": upper -0.55, lower 0.55, gaze_y 12, tilt 0.35 (fitInSprite leaves it where it is).
+void test_lid_point_sad_with_tilt() {
+  const Pt leftUpper[17] = {
+      {34.2439f, 136.0028f}, {32.9319f, 128.486f},  {34.1973f, 120.3357f}, {37.9914f, 111.865f},
+      {44.1685f, 103.3995f}, {52.4912f, 95.2645f},  {62.6396f, 87.7726f},  {74.2237f, 81.2118f},
+      {86.7984f, 75.8342f},  {99.8805f, 71.8463f},  {112.9671f, 69.4016f}, {125.5554f, 68.5939f},
+      {137.1617f, 69.4543f}, {147.3398f, 71.9497f}, {155.6987f, 75.9842f}, {161.9171f, 81.4028f},
+      {165.7561f, 87.9972f}};
+  const Pt leftLower[17] = {
+      {34.2439f, 136.0028f}, {38.0829f, 142.5972f},  {44.3013f, 148.0158f}, {52.6602f, 152.0503f},
+      {62.8383f, 154.5457f}, {74.4446f, 155.4061f},  {87.0329f, 154.5984f}, {100.1195f, 152.1537f},
+      {113.2016f, 148.1658f}, {125.7763f, 142.7882f}, {137.3604f, 136.2274f}, {147.5088f, 128.7355f},
+      {155.8315f, 120.6005f}, {162.0086f, 112.135f}, {165.8027f, 103.6643f}, {167.0681f, 95.514f},
+      {165.7561f, 87.9972f}};
+  const Pt rightUpper[17] = {
+      {34.2439f, 87.9972f},  {38.0829f, 81.4028f},  {44.3013f, 75.9842f},  {52.6602f, 71.9497f},
+      {62.8383f, 69.4543f},  {74.4446f, 68.5939f},  {87.0329f, 69.4016f},  {100.1195f, 71.8463f},
+      {113.2016f, 75.8342f}, {125.7763f, 81.2118f}, {137.3604f, 87.7726f}, {147.5088f, 95.2645f},
+      {155.8315f, 103.3995f}, {162.0086f, 111.865f}, {165.8027f, 120.3357f}, {167.0681f, 128.486f},
+      {165.7561f, 136.0028f}};
+  const Pt rightLower[17] = {
+      {34.2439f, 87.9972f},  {32.9319f, 95.514f},   {34.1973f, 103.6643f}, {37.9914f, 112.135f},
+      {44.1685f, 120.6005f}, {52.4912f, 128.7355f}, {62.6396f, 136.2274f}, {74.2237f, 142.7882f},
+      {86.7984f, 148.1658f}, {99.8805f, 152.1537f}, {112.9671f, 154.5984f}, {125.5554f, 155.4061f},
+      {137.1617f, 154.5457f}, {147.3398f, 152.0503f}, {155.6987f, 148.0158f}, {161.9171f, 142.5972f},
+      {165.7561f, 136.0028f}};
+  const linkmsg::Parsed m = parseShape(
+      "{\"upper\":-0.55,\"lower\":0.55,\"radius\":70,\"thickness\":14,\"gaze_x\":0,"
+      "\"gaze_y\":12,\"tilt\":0.35,\"fill\":0,\"cut\":0,\"cut_x\":0,\"cut_y\":0}");
+  TEST_ASSERT_TRUE(m.type == linkmsg::Msg::Look);
+  TEST_ASSERT_TRUE(eye::same(eye::presets::sad(), m.look.left));  // the firmware's own sad
+  checkLid(m.look.left, m.look.left.upper, leftUpper);
+  checkLid(m.look.left, m.look.left.lower, leftLower);
+  const eye::Params right = eye::rightOf(m.look);  // mirrored: tilt -0.35
+  checkLid(right, right.upper, rightUpper);
+  checkLid(right, right.lower, rightLower);
+}
+
+void test_look_blob_round_trips() {
+  char left[400];
+  strcpy(left, eyeWith("cut_x", "0.45"));
+  linkmsg::Parsed m = parseShape(left, eyeWith("gaze_y", "-20"), "\"#123456\"", "600", "false");
+  TEST_ASSERT_TRUE(m.type == linkmsg::Msg::Look);
+  uint8_t bytes[eye::kLookBlobSize];
+  eye::packLook(m.look, bytes);
+  eye::Look back;
+  TEST_ASSERT_TRUE(eye::unpackLook(bytes, sizeof(bytes), &back));
+  TEST_ASSERT_TRUE(back.kind == eye::kShape);
+  TEST_ASSERT_TRUE(back.hasRight);
+  TEST_ASSERT_FALSE(back.blinks);
+  TEST_ASSERT_EQUAL_UINT16(600, back.ms);
+  TEST_ASSERT_TRUE(eye::same(m.look.left, back.left));
+  TEST_ASSERT_TRUE(eye::same(m.look.right, back.right));
+  m = parseLookMsg("sleep_look",
+                   "\"kind\":\"excited\",\"color\":\"#ff0000\","
+                   "\"anim\":{\"size\":0.75,\"speed\":2,\"detail\":3}");
+  eye::packLook(m.look, bytes);
+  TEST_ASSERT_TRUE(eye::unpackLook(bytes, sizeof(bytes), &back));
+  TEST_ASSERT_TRUE(back.kind == eye::kExcited);
+  TEST_ASSERT_EQUAL_FLOAT(0.75f, back.anim.size);
+  TEST_ASSERT_EQUAL_FLOAT(2.0f, back.anim.speed);
+  TEST_ASSERT_EQUAL_FLOAT(3.0f, back.anim.detail);
+  TEST_ASSERT_EQUAL_FLOAT(255.0f, back.left.r);
+  // A different version, a short blob, a bad kind or an out-of-range number: refused.
+  eye::Look untouched;
+  untouched.ms = 123;
+  back = untouched;
+  bytes[0] = eye::kLookBlobVersion + 1;
+  TEST_ASSERT_FALSE(eye::unpackLook(bytes, sizeof(bytes), &back));
+  bytes[0] = eye::kLookBlobVersion;
+  TEST_ASSERT_FALSE(eye::unpackLook(bytes, sizeof(bytes) - 1, &back));
+  bytes[1] = eye::kLookKinds;
+  TEST_ASSERT_FALSE(eye::unpackLook(bytes, sizeof(bytes), &back));
+  bytes[1] = eye::kExcited;
+  const float tooBig = 9;  // the excited detail is at most 3.5
+  memcpy(bytes + eye::kLookBlobSize - 4, &tooBig, 4);
+  TEST_ASSERT_FALSE(eye::unpackLook(bytes, sizeof(bytes), &back));
+  TEST_ASSERT_EQUAL_UINT16(123, back.ms);
 }
 
 void test_build_hello_too_small() {
@@ -1021,6 +1474,17 @@ void setup() {
   RUN_TEST(test_parse_bad_and_unknown);
   RUN_TEST(test_build_hello_round_trips);
   RUN_TEST(test_build_hello_too_small);
+  RUN_TEST(test_in_range_edges);
+  RUN_TEST(test_parse_look_good);
+  RUN_TEST(test_parse_look_missing_field);
+  RUN_TEST(test_parse_look_out_of_range);
+  RUN_TEST(test_parse_look_bad_colour_and_kind);
+  RUN_TEST(test_parse_look_nan_and_inf);
+  RUN_TEST(test_parse_look_1kb);
+  RUN_TEST(test_colour_lerp);
+  RUN_TEST(test_lid_point_default);
+  RUN_TEST(test_lid_point_sad_with_tilt);
+  RUN_TEST(test_look_blob_round_trips);
   RUN_TEST(test_look_for_emotion);
   RUN_TEST(test_look_for_state);
   RUN_TEST(test_wake_window_mean);

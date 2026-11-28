@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr char kFwVersion[] = "0.3.0-wake";
+constexpr char kFwVersion[] = "0.4.0-looks";
 
 char line[301];  // room for "token " plus a 256-char token
 size_t lineLen = 0;
@@ -98,6 +98,44 @@ void printHelp() {
   Serial.println("  config                    show the settings (secrets masked), wake word");
   Serial.println("  forget                    wipe the Wi-Fi, server and token");
   Serial.println("  net                       Wi-Fi, link state, reconnects, mic frames, wake, heap");
+  Serial.println("  look                      the asleep look the server saved (read only)");
+}
+
+void printParams(const char* side, const eye::Params& p) {
+  Serial.printf("  %-6s upper %.4g, lower %.4g, radius %.4g, thickness %.4g, gaze %.4g/%.4g,\n",
+                side, p.upper, p.lower, p.radius, p.thickness, p.gaze_x, p.gaze_y);
+  Serial.printf("         tilt %.4g, fill %.4g, cut %.4g at %.4g/%.4g\n", p.tilt, p.fill, p.cut,
+                p.cut_x, p.cut_y);
+}
+
+// `look`: the saved asleep look (the server's sleep_look). Looks hold no secrets.
+void printSleepLook() {
+  eye::Look l;
+  if (!settings::sleepLook(&l)) {
+    Serial.println("Asleep look: none saved (the built-in sleep look)");
+  } else {
+    static const char* const kKinds[] = {"shape", "thinking", "surprised", "excited"};
+    Serial.printf("Asleep look: %s, colour #%02x%02x%02x\n", kKinds[l.kind],
+                  static_cast<unsigned>(lroundf(l.left.r)),
+                  static_cast<unsigned>(lroundf(l.left.g)),
+                  static_cast<unsigned>(lroundf(l.left.b)));
+    if (l.kind == eye::kShape) {
+      Serial.printf("  blend %u ms, %s\n", static_cast<unsigned>(l.ms),
+                    l.blinks ? "blinks" : "doesn't blink");
+      printParams("left", l.left);
+      if (l.hasRight) {
+        printParams("right", l.right);
+      } else {
+        Serial.println("  right  mirrors the left (tilt negated)");
+      }
+    } else {
+      Serial.printf("  size %.4g, speed %.4g, detail %.4g\n", l.anim.size, l.anim.speed,
+                    l.anim.detail);
+    }
+  }
+  if (settings::sleepLookPending()) {
+    Serial.println("  (a newer one waits to be saved: at most one write a minute)");
+  }
 }
 
 // The rest of the line after the command name, trimmed; nullptr if there's nothing.
@@ -218,6 +256,8 @@ bool handleSettings(const char* name, char* raw) {
     Serial.println(error ? error : "Forgot the Wi-Fi, server and token.");
   } else if (!strcmp(name, "net")) {
     net::printStatus();
+  } else if (!strcmp(name, "look")) {
+    printSleepLook();
   } else {
     return false;
   }
@@ -512,7 +552,12 @@ void setup() {
   printInfo();
   settings::load();
   if (!eyes::begin()) Serial.println("Eyes: not started");
-  eyes::show("sleep");  // until the link is up
+  eye::Look asleep;  // until the link is up: the server's asleep look, if one is saved
+  if (settings::sleepLook(&asleep)) {
+    eyes::showLook(asleep);
+  } else {
+    eyes::show("sleep");
+  }
   if (!audio::beginSpeaker()) Serial.println("Speaker: not started");
   if (!audio::beginMic()) Serial.println("Mic: not started");
   if (!servos::begin()) Serial.println("Servos: not started");
@@ -527,6 +572,7 @@ void setup() {
 
 void loop() {
   net::loop();
+  settings::loop(millis());
   eyes::update(millis());
   pollSerial();
   delay(1);

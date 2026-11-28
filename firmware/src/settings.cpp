@@ -1,5 +1,6 @@
 #include "settings.h"
 
+#include <Arduino.h>
 #include <Preferences.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -20,6 +21,39 @@ char tokenBuf[kMaxToken + 1];
 uint16_t portVal = 0;
 bool wakeOnVal = true;
 uint8_t wakeThresholdVal = 0;
+
+constexpr char kLooksNamespace[] = "looks";  // not wiped by forget()
+constexpr char kSleepKey[] = "asleep";
+constexpr uint32_t kLookWriteGapMs = 60000;
+uint8_t savedLook[eye::kLookBlobSize];    // what NVS holds
+bool haveSavedLook = false;
+uint8_t pendingLook[eye::kLookBlobSize];  // newer, waiting to be written
+bool havePendingLook = false;
+bool lookWritten = false;  // since boot; the first write may go at once
+uint32_t lookWrittenAt = 0;
+bool lookErrorLogged = false;
+
+// Writes the waiting look if a minute has passed since the last write (or try).
+void flushLook(uint32_t now) {
+  if (!havePendingLook) return;
+  if (lookWritten && now - lookWrittenAt < kLookWriteGapMs) return;
+  lookWritten = true;
+  lookWrittenAt = now;  // a failed write waits a minute too
+  Preferences p;
+  bool saved = false;
+  if (p.begin(kLooksNamespace, false)) {
+    saved = p.putBytes(kSleepKey, pendingLook, sizeof(pendingLook)) == sizeof(pendingLook);
+    p.end();
+  }
+  if (!saved) {
+    if (!lookErrorLogged) Serial.println("Couldn't save the asleep look (NVS error)");
+    lookErrorLogged = true;
+    return;
+  }
+  memcpy(savedLook, pendingLook, sizeof(savedLook));
+  haveSavedLook = true;
+  havePendingLook = false;
+}
 
 // Copies, truncating to fit; the setters have already checked the length.
 void copy(char* dst, size_t cap, const char* src) {
@@ -70,11 +104,21 @@ void load() {
   portVal = p.getUShort("port", 0);
   p.end();
   Preferences w;
-  if (!w.begin(kWakeNamespace, false)) return;
-  wakeOnVal = w.getBool("on", true);
-  const uint8_t t = w.getUChar("threshold", 0);
-  wakeThresholdVal = t >= 50 && t <= 99 ? t : 0;
-  w.end();
+  if (w.begin(kWakeNamespace, false)) {
+    wakeOnVal = w.getBool("on", true);
+    const uint8_t t = w.getUChar("threshold", 0);
+    wakeThresholdVal = t >= 50 && t <= 99 ? t : 0;
+    w.end();
+  }
+  Preferences l;
+  if (!l.begin(kLooksNamespace, false)) return;
+  eye::Look look;
+  if (l.isKey(kSleepKey) && l.getBytesLength(kSleepKey) == sizeof(savedLook) &&
+      l.getBytes(kSleepKey, savedLook, sizeof(savedLook)) == sizeof(savedLook)) {
+    // An older version or a damaged blob: as if none were saved.
+    haveSavedLook = eye::unpackLook(savedLook, sizeof(savedLook), &look);
+  }
+  l.end();
 }
 
 const char* ssid() { return ssidBuf; }
@@ -176,5 +220,25 @@ const char* setWakeThreshold(uint8_t hundredths) {
   wakeThresholdVal = hundredths;
   return nullptr;
 }
+
+bool sleepLook(eye::Look* out) {
+  return haveSavedLook && eye::unpackLook(savedLook, sizeof(savedLook), out);
+}
+
+void setSleepLook(const eye::Look& look) {
+  uint8_t bytes[eye::kLookBlobSize];
+  eye::packLook(look, bytes);
+  if (haveSavedLook && !memcmp(bytes, savedLook, sizeof(bytes))) {
+    havePendingLook = false;  // back to what's saved: nothing to write
+    return;
+  }
+  memcpy(pendingLook, bytes, sizeof(bytes));
+  havePendingLook = true;
+  flushLook(millis());
+}
+
+bool sleepLookPending() { return havePendingLook; }
+
+void loop(uint32_t now) { flushLook(now); }
 
 }  // namespace settings

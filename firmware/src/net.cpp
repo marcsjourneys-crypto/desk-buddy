@@ -109,6 +109,10 @@ uint32_t framesSent = 0;
 bool badLogged = false;
 char serverState[16] = "";
 char emotion[16] = "neutral";
+// Once the server sends a `look`, it chooses the eyes until the link drops: state and
+// emotion no longer pick a look here.
+bool serverLooks = false;
+eye::Look lastLook;  // the server's latest, to go back to after an unanswered wake
 
 // Wake mode (main loop only). The server's wake_config overrides the saved settings, field by
 // field, until restart.
@@ -165,7 +169,8 @@ bool open() {
          state == State::Linked;
 }
 
-// The link is gone: stop the audio and put the eyes to sleep.
+// The link is gone: stop the audio and put the eyes to sleep (the server's asleep look, if
+// one is saved).
 void linkDown() {
   gate.onLink(false, millis());
   applyMic();  // Off: the mic reader lets go, the wake engine pauses
@@ -173,7 +178,13 @@ void linkDown() {
   audio::streamStop();
   serverState[0] = '\0';
   strcpy(emotion, "neutral");
-  eyes::show("sleep");
+  serverLooks = false;
+  eye::Look asleep;
+  if (settings::sleepLook(&asleep)) {
+    eyes::showLook(asleep);
+  } else {
+    eyes::show("sleep");
+  }
 }
 
 // Closes any connection without treating it as a failure.
@@ -195,7 +206,11 @@ void refuse() {
   enter(State::Refused);
 }
 
-void showLook() { eyes::show(lookForState(serverState, emotion)); }
+// The firmware's own look for the state and emotion, unless the server sends looks.
+void showLook() {
+  if (serverLooks) return;
+  eyes::show(lookForState(serverState, emotion));
+}
 
 void onText(const char* text, size_t len) {
   const linkmsg::Parsed m = linkmsg::parseServerText(text, len);
@@ -235,6 +250,14 @@ void onText(const char* text, size_t len) {
       break;
     case Msg::AudioStop:
       audio::streamStop();
+      break;
+    case Msg::Look:
+      serverLooks = true;
+      lastLook = m.look;
+      eyes::showLook(m.look);
+      break;
+    case Msg::SleepLook:
+      settings::setSleepLook(m.look);
       break;
     case Msg::WakeConfig:
       if (m.hasEnabled) {
@@ -362,7 +385,11 @@ void serviceWake() {
     wakesUnanswered++;
     audio::dropPreRoll();
     Serial.println("Wake: no answer from the server; listening again in 2 s");
-    showLook();
+    if (serverLooks) {
+      eyes::showLook(lastLook);  // undo the local "listening"; the server sends nothing new
+    } else {
+      showLook();
+    }
   }
   applyMic();
   float score = 0;

@@ -6,10 +6,13 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "eye_model.h"
+
 namespace linkmsg {
 
 enum class Msg {
-  Welcome, State, Emotion, AudioStart, AudioEnd, AudioStop, WakeConfig, Unknown, Bad
+  Welcome, State, Emotion, AudioStart, AudioEnd, AudioStop, WakeConfig, Look, SleepLook,
+  Unknown, Bad
 };
 
 // wake_config's threshold range (the same as wake_mode.h's; kept here so this stays standalone).
@@ -24,7 +27,113 @@ struct Parsed {
   bool enabled = false;
   bool hasThreshold = false;
   float threshold = 0;
+  eye::Look look;  // look and sleep_look
 };
+
+// A number from the server: a JSON number (never a bool or text) that's finite.
+inline bool readNumber(JsonVariantConst v, float* out) {
+  if (!v.is<float>()) return false;
+  const float f = v.as<float>();
+  if (!isfinite(f)) return false;
+  *out = f;
+  return true;
+}
+
+// One eye's 11 numbers, each required and in range.
+inline bool parseParams(JsonVariantConst v, eye::Params* out) {
+  if (!v.is<JsonObjectConst>()) return false;
+  eye::Params p;
+  struct Field {
+    const char* key;
+    float* dst;
+  };
+  const Field fields[] = {{"upper", &p.upper},   {"lower", &p.lower},   {"radius", &p.radius},
+                          {"thickness", &p.thickness}, {"gaze_x", &p.gaze_x},
+                          {"gaze_y", &p.gaze_y}, {"tilt", &p.tilt},     {"fill", &p.fill},
+                          {"cut", &p.cut},       {"cut_x", &p.cut_x},   {"cut_y", &p.cut_y}};
+  for (const Field& f : fields) {
+    if (!readNumber(v[f.key], f.dst)) return false;
+  }
+  if (!eye::inRange(p)) return false;
+  *out = p;
+  return true;
+}
+
+// "#rrggbb" (either case).
+inline bool parseColor(JsonVariantConst v, uint8_t rgb[3]) {
+  if (!v.is<const char*>()) return false;
+  const char* s = v.as<const char*>();
+  if (s == nullptr || strlen(s) != 7 || s[0] != '#') return false;
+  for (int i = 0; i < 3; i++) {
+    int byte = 0;
+    for (int j = 0; j < 2; j++) {
+      const char c = s[1 + 2 * i + j];
+      int d;
+      if (c >= '0' && c <= '9') {
+        d = c - '0';
+      } else if (c >= 'a' && c <= 'f') {
+        d = c - 'a' + 10;
+      } else if (c >= 'A' && c <= 'F') {
+        d = c - 'A' + 10;
+      } else {
+        return false;
+      }
+      byte = byte * 16 + d;
+    }
+    rgb[i] = static_cast<uint8_t>(byte);
+  }
+  return true;
+}
+
+// The body of look and sleep_look (docs/protocol.md, Looks), checked as the server's
+// expressions.check_look does: every field there, every number a finite JSON number in its
+// range, ms a whole number, a known kind. `right` may be null (or left out, as the server
+// allows): the right eye then mirrors the left. Keys it doesn't use are ignored. False
+// (and `out` untouched) if anything is wrong.
+inline bool parseLook(JsonDocument& doc, eye::Look& out) {
+  const char* kind = doc["kind"].as<const char*>();
+  if (kind == nullptr) return false;
+  eye::Look l;
+  if (!strcmp(kind, "shape")) {
+    l.kind = eye::kShape;
+  } else if (!strcmp(kind, "thinking")) {
+    l.kind = eye::kThinking;
+  } else if (!strcmp(kind, "surprised")) {
+    l.kind = eye::kSurprised;
+  } else if (!strcmp(kind, "excited")) {
+    l.kind = eye::kExcited;
+  } else {
+    return false;
+  }
+  uint8_t rgb[3];
+  if (!parseColor(doc["color"], rgb)) return false;
+  if (l.kind == eye::kShape) {
+    float ms = 0;
+    if (!readNumber(doc["ms"], &ms) || floorf(ms) != ms || !eye::kRanges.ms.has(ms)) {
+      return false;
+    }
+    l.ms = static_cast<uint16_t>(ms);
+    JsonVariantConst blinks = doc["blinks"];
+    if (!blinks.is<bool>()) return false;
+    l.blinks = blinks.as<bool>();
+    if (!parseParams(doc["left"], &l.left)) return false;
+    JsonVariantConst right = doc["right"];
+    l.hasRight = !right.isNull();
+    if (l.hasRight && !parseParams(right, &l.right)) return false;
+  } else {
+    JsonVariantConst anim = doc["anim"];
+    if (!anim.is<JsonObjectConst>()) return false;
+    if (!readNumber(anim["size"], &l.anim.size) || !readNumber(anim["speed"], &l.anim.speed) ||
+        !readNumber(anim["detail"], &l.anim.detail)) {
+      return false;
+    }
+  }
+  eye::setColor(l.left, rgb[0], rgb[1], rgb[2]);
+  eye::setColor(l.right, rgb[0], rgb[1], rgb[2]);
+  if (!eye::inRange(l)) return false;
+  out = l;
+  return true;
+}
 
 // {"type": "wake_config", "enabled": true, "threshold": 0.97}: enabled a bool, threshold a
 // number from 0.5 to 0.99.
@@ -70,19 +179,23 @@ inline Parsed parseServerText(const char* text, size_t len) {
     out.type = Msg::AudioStop;
   } else if (!strcmp(type, "wake_config")) {
     parseWakeConfig(doc, out);  // Bad unless every field present is valid
+  } else if (!strcmp(type, "look") || !strcmp(type, "sleep_look")) {
+    if (parseLook(doc, out.look)) out.type = type[0] == 'l' ? Msg::Look : Msg::SleepLook;
   } else {
     out.type = Msg::Unknown;
   }
   return out;
 }
 
-// Writes {"type":"hello","token":...,"fw_version":...} with proper escaping.
+// Writes {"type":"hello","token":...,"fw_version":...,"looks":1} with proper escaping
+// ("looks": 1 says this firmware takes look and sleep_look).
 // Returns its length, or 0 if it doesn't fit in `cap` (NUL included).
 inline size_t buildHello(char* out, size_t cap, const char* token, const char* fw) {
   JsonDocument doc;
   doc["type"] = "hello";
   doc["token"] = token;
   doc["fw_version"] = fw;
+  doc["looks"] = 1;
   if (cap == 0 || doc.overflowed() || measureJson(doc) >= cap) {
     if (cap) out[0] = '\0';
     return 0;

@@ -1,11 +1,14 @@
 #pragma once
 // The robot's settings (Wi-Fi, server address, token, and the wake word), typed once over
 // serial and kept in NVS, so they survive reflashing and nothing secret goes into the build.
-// The wake word's settings live in their own NVS namespace, so `forget` leaves them alone.
+// The wake word's settings and the asleep look live in their own NVS namespaces, so `forget`
+// leaves them alone.
 //
 // Not thread-safe: the getters return static buffers that the setters overwrite, so read
 // them and call the setters only from loop() (the serial commands and net:: run there).
 #include <stdint.h>
+
+#include "eye_model.h"
 
 namespace settings {
 
@@ -33,5 +36,15 @@ bool wakeOn();
 uint8_t wakeThreshold();
 const char* setWakeOn(bool on);
 const char* setWakeThreshold(uint8_t hundredths);
+
+// The look to show with no link (the server's sleep_look), in its own NVS namespace (`looks`,
+// not wiped by `forget`). sleepLook() gives the saved one: false if none (show "sleep").
+// setSleepLook() writes only when the bytes differ, at most once a minute (flash wear): a
+// newer look waits in RAM and loop() writes it once that's allowed. Until then sleepLook()
+// still gives the saved one.
+bool sleepLook(eye::Look* out);
+void setSleepLook(const eye::Look& look);
+bool sleepLookPending();   // a newer look waits to be written
+void loop(uint32_t now);   // call from loop(): writes a waiting look when allowed
 
 }  // namespace settings

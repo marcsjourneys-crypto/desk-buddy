@@ -18,7 +18,9 @@ constexpr int kCenter = kSize / 2;
 constexpr int kSprite = 200;
 constexpr int kSpriteCenter = kSprite / 2;
 constexpr int kSpriteOffset = (kSize - kSprite) / 2;
-constexpr int kSegments = 16;  // straight pieces per lid curve (24 looks smoother: 22 fps)
+// Straight pieces per lid curve (24 looks smoother: 22 fps).
+constexpr int kSegments = eye::kLidSegments;
+static_assert(kSpriteCenter == eye::kSpriteCenter, "eye::lidPoint draws in this sprite");
 constexpr int kRotation = 0;   // 0 = arc at the pin edge; change once the head is built
 
 // One GC9A01 on the shared SPI2 bus. Only the left panel drives the shared reset line:
@@ -122,23 +124,15 @@ eye::Params current(int side, uint32_t now) {
   return p;
 }
 
-// One lid: a half-ellipse from the left corner to the right, as thick anti-aliased segments,
-// turned by p.tilt about the eye's centre (anticlockwise on screen for a positive tilt, so
-// the left corner goes down).
-void drawLid(LGFX_Sprite& s, const eye::Params& p, float bulge) {
-  const float cx = kSpriteCenter + p.gaze_x;
-  const float cy = kSpriteCenter + p.gaze_y;
+// One lid: a half-ellipse from the left corner to the right (eye::lidPoint), as thick
+// anti-aliased segments.
+void drawLid(LGFX_Sprite& s, const eye::Params& p, float bulge, uint16_t color) {
   const float w = p.thickness / 2;
-  const float c = cosf(p.tilt);
-  const float sn = sinf(p.tilt);
   float px = 0, py = 0;
   for (int i = 0; i <= kSegments; i++) {
-    const float th = PI * (1 - static_cast<float>(i) / kSegments);  // left corner -> right
-    const float dx = p.radius * cosf(th);
-    const float dy = bulge * p.radius * sinf(th);  // screen y grows downwards
-    const float x = cx + dx * c + dy * sn;
-    const float y = cy - dx * sn + dy * c;
-    if (i > 0) s.drawWedgeLine(px, py, x, y, w, w, kCyan);
+    float x, y;
+    eye::lidPoint(p, bulge, i, &x, &y);
+    if (i > 0) s.drawWedgeLine(px, py, x, y, w, w, color);
     px = x;
     py = y;
   }
@@ -163,21 +157,19 @@ eye::Params fitInSprite(eye::Params p) {
 eye::Params inSprite;
 bool spriteValid = false;
 
+// Draws one eye exactly as given: the tweens already hold each side's own numbers (the
+// right eye's mirrored tilt included; see eye::rightOf).
 void draw(int side, const eye::Params& params) {
-  eye::Params mirrored = params;
-  // Panel 0 is the eye on your left as you face the robot, so a positive tilt droops its
-  // left (outer) corner; the other eye turns the other way to droop its right corner.
-  // If the head is ever built with the panels swapped, flip this.
-  if (side == 1) mirrored.tilt = -mirrored.tilt;
-  const eye::Params p = fitInSprite(mirrored);
+  const eye::Params p = fitInSprite(params);
   if (!spriteValid || !eye::same(p, inSprite)) {
+    const uint16_t color = eye::rgb565(p);
     sprite.fillScreen(kBlack);
-    drawLid(sprite, p, p.upper);
-    if (fabsf(p.lower - p.upper) > 0.02f) drawLid(sprite, p, p.lower);
+    drawLid(sprite, p, p.upper, color);
+    if (fabsf(p.lower - p.upper) > 0.02f) drawLid(sprite, p, p.lower, color);
     const float cx = kSpriteCenter + p.gaze_x;
     const float cy = kSpriteCenter + p.gaze_y;
     if (p.fill > 0.01f) {  // grow a solid disc inside the ring
-      sprite.fillSmoothCircle(cx, cy, p.fill * p.radius, kCyan);
+      sprite.fillSmoothCircle(cx, cy, p.fill * p.radius, color);
     }
     if (p.cut > 0.01f) {  // carve the crescent: a black disc over ring and fill
       sprite.fillSmoothCircle(cx + p.cut_x * p.radius, cy + p.cut_y * p.radius,
@@ -209,13 +201,27 @@ void drawTest() {
 }
 
 bool apply(const char* name, uint32_t now);  // shows one look; defined below
+void applySpecial(uint8_t kind, const eye::Anim& anim, uint16_t color, uint32_t now);
+void applyShape(const eye::Params& left, const eye::Params& right, uint32_t ms, bool blinks,
+                bool ponder, uint32_t now);
 
 // --- Special shapes, drawn in sprite coordinates around the centre, scaled by k ---
 
 constexpr float kC = kSpriteCenter;
 
-void ring(float r, float th) {
-  sprite.fillSmoothCircle(kC, kC, r, kCyan);
+// The animation showing (or about to): its settings and colour.
+eye::Anim specialAnim, pendingAnim;
+uint16_t specialColor = kCyan, pendingColor = kCyan;
+
+// One turn of a `ms`-long cycle (1 = as fast as before), as a fraction 0..1. In whole
+// milliseconds, as before, so it stays exact however long the animation runs.
+float cycle(uint32_t t, float ms, float speed) {
+  const uint32_t period = static_cast<uint32_t>(fmaxf(1, lroundf(ms / speed)));
+  return static_cast<float>(t % period) / period;
+}
+
+void ring(float r, float th, uint16_t color) {
+  sprite.fillSmoothCircle(kC, kC, r, color);
   sprite.fillSmoothCircle(kC, kC, r - th, kBlack);
 }
 
@@ -226,43 +232,46 @@ void gap(float a, float w, float r) {
                       kC + reach * cosf(a + w / 2), kC + reach * sinf(a + w / 2), kBlack);
 }
 
-// Two rings with gaps spinning opposite ways: the swirl.
-void drawThinking(uint32_t t, float k) {
-  const float phase = 2 * PI * static_cast<float>(t % 1600) / 1600;
+// Two rings with gaps spinning opposite ways: the swirl. detail: the outer gaps' width
+// (rad); the inner gap keeps the ratio 0.7 to 0.55.
+void drawThinking(uint32_t t, float k, const eye::Anim& a, uint16_t color) {
+  const float phase = 2 * PI * cycle(t, 1600, a.speed);
   const float outer = 70 * k;
-  ring(outer, 12 * k);
-  gap(phase, 0.55f, outer);
-  gap(phase + PI, 0.55f, outer);
+  ring(outer, 12 * k, color);
+  gap(phase, a.detail, outer);
+  gap(phase + PI, a.detail, outer);
   const float inner = 36 * k;
-  ring(inner, 10 * k);
-  gap(-1.4f * phase + 0.7f, 0.7f, inner);
+  ring(inner, 10 * k, color);
+  gap(-1.4f * phase + 0.7f, a.detail * 0.7f / 0.55f, inner);
 }
 
-// A small ring with eight pulsing rays: the burst.
-void drawSurprised(uint32_t t, float k) {
-  ring(30 * k, 9 * k);
-  const float pulse = 3 * sinf(2 * PI * static_cast<float>(t % 900) / 900);
+// A small ring with eight pulsing rays: the burst. detail: the rays' length (px, scaled
+// with the rest by k).
+void drawSurprised(uint32_t t, float k, const eye::Anim& a, uint16_t color) {
+  ring(30 * k, 9 * k, color);
+  const float pulse = 3 * sinf(2 * PI * cycle(t, 900, a.speed));
   for (int i = 0; i < 8; i++) {
-    const float a = i * PI / 4;
+    const float ang = i * PI / 4;
     const float r0 = 46 * k + pulse;
-    const float r1 = 60 * k + pulse;
-    sprite.drawWedgeLine(kC + r0 * cosf(a), kC + r0 * sinf(a), kC + r1 * cosf(a),
-                         kC + r1 * sinf(a), 3 * k, 3 * k, kCyan);
+    const float r1 = r0 + a.detail * k;
+    sprite.drawWedgeLine(kC + r0 * cosf(ang), kC + r0 * sinf(ang), kC + r1 * cosf(ang),
+                         kC + r1 * sinf(ang), 3 * k, 3 * k, color);
   }
 }
 
-// A four-point sparkle (a superellipse star with concave sides) that twinkles.
-void drawExcited(uint32_t t, float k) {
-  const float s = k * (1 + 0.07f * sinf(2 * PI * static_cast<float>(t % 700) / 700));
-  const float rot = 0.12f * sinf(2 * PI * static_cast<float>(t % 1900) / 1900);
+// A four-point sparkle (a superellipse star with concave sides) that twinkles. detail: the
+// pinch (>1 bends the sides inwards; higher = thinner points).
+void drawExcited(uint32_t t, float k, const eye::Anim& a, uint16_t color) {
+  const float s = k * (1 + 0.07f * sinf(2 * PI * cycle(t, 700, a.speed)));
+  const float rot = 0.12f * sinf(2 * PI * cycle(t, 1900, a.speed));
   const float r = 66 * s;
   constexpr int kPoints = 40;
-  constexpr float kPinch = 2.2f;  // >1 bends the sides inwards; higher = thinner points
+  const float pinch = a.detail;
   auto point = [&](int i, float* x, float* y) {
-    const float a = 2 * PI * i / kPoints;
-    const float c = cosf(a), sn = sinf(a);
-    const float px = r * copysignf(powf(fabsf(c), kPinch), c);
-    const float py = r * copysignf(powf(fabsf(sn), kPinch), sn);
+    const float ang = 2 * PI * i / kPoints;
+    const float c = cosf(ang), sn = sinf(ang);
+    const float px = r * copysignf(powf(fabsf(c), pinch), c);
+    const float py = r * copysignf(powf(fabsf(sn), pinch), sn);
     *x = kC + px * cosf(rot) - py * sinf(rot);
     *y = kC + px * sinf(rot) + py * cosf(rot);
   };
@@ -271,7 +280,7 @@ void drawExcited(uint32_t t, float k) {
   for (int i = 1; i <= kPoints; i++) {
     float x1, y1;
     point(i, &x1, &y1);
-    sprite.fillTriangle(kC, kC, x0, y0, x1, y1, kCyan);
+    sprite.fillTriangle(kC, kC, x0, y0, x1, y1, color);
     x0 = x1;
     y0 = y1;
   }
@@ -279,12 +288,13 @@ void drawExcited(uint32_t t, float k) {
 
 void drawSpecial(uint32_t now) {
   const uint32_t t = now - specialStart;
-  const float k = 0.2f + 0.8f * ease::inOutCubic(static_cast<float>(t) / kGrowMs);
+  const float grow = 0.2f + 0.8f * ease::inOutCubic(static_cast<float>(t) / kGrowMs);
+  const float k = grow * specialAnim.size;
   sprite.fillScreen(kBlack);
   switch (special) {
-    case Special::Thinking: drawThinking(t, k); break;
-    case Special::Surprised: drawSurprised(t, k); break;
-    case Special::Excited: drawExcited(t, k); break;
+    case Special::Thinking: drawThinking(t, k, specialAnim, specialColor); break;
+    case Special::Surprised: drawSurprised(t, k, specialAnim, specialColor); break;
+    case Special::Excited: drawExcited(t, k, specialAnim, specialColor); break;
     case Special::None: break;
   }
   spriteValid = false;  // the sprite no longer holds a lid drawing
@@ -292,7 +302,7 @@ void drawSpecial(uint32_t now) {
 }
 
 // Starts a special shape: blink the lids shut, then swap at the blink's midpoint.
-void startSpecial(Special kind, uint32_t now) {
+void startSpecial(Special kind, const eye::Anim& anim, uint16_t color, uint32_t now) {
   autoBlink = false;
   drifting = false;
   if (special == Special::None) {
@@ -302,6 +312,8 @@ void startSpecial(Special kind, uint32_t now) {
     switchAt = now;  // from one special to another: just regrow
   }
   pendingSpecial = kind;
+  pendingAnim = anim;
+  pendingColor = color;
   switchPending = true;
 }
 
@@ -349,6 +361,18 @@ bool show(const char* name) {
   return apply(name, now);
 }
 
+bool showLook(const eye::Look& look) {
+  if (!ready) return false;
+  const uint32_t now = millis();
+  sequence = nullptr;
+  if (look.kind == eye::kShape) {
+    applyShape(look.left, eye::rightOf(look), look.ms, look.blinks, false, now);
+  } else {
+    applySpecial(look.kind, look.anim, eye::rgb565(look.left), now);
+  }
+  return true;
+}
+
 }  // namespace eyes
 
 namespace {
@@ -364,12 +388,10 @@ bool apply(const char* name, uint32_t now) {
     return true;
   }
   if (!strcmp(name, "thinking") || !strcmp(name, "surprised") || !strcmp(name, "excited")) {
-    if (testMode) clearPanels();
-    testMode = false;
-    startSpecial(!strcmp(name, "thinking")    ? Special::Thinking
-                 : !strcmp(name, "surprised") ? Special::Surprised
-                                              : Special::Excited,
-                 now);
+    const uint8_t kind = !strcmp(name, "thinking")    ? eye::kThinking
+                         : !strcmp(name, "surprised") ? eye::kSurprised
+                                                      : eye::kExcited;
+    applySpecial(kind, eye::defaultAnim(kind), kCyan, now);
     return true;
   }
   namespace ps = eye::presets;
@@ -423,6 +445,26 @@ bool apply(const char* name, uint32_t now) {
   } else {
     return false;
   }
+  // Panel 0 is the eye on your left as you face the robot, so a positive tilt droops its
+  // left (outer) corner; the other eye turns the other way to droop its right corner.
+  // If the head is ever built with the panels swapped, flip this (and eye::rightOf).
+  right.tilt = -right.tilt;
+  applyShape(left, right, ms, blinks, !strcmp(name, "ponder"), now);
+  return true;
+}
+
+void applySpecial(uint8_t kind, const eye::Anim& anim, uint16_t color, uint32_t now) {
+  if (testMode) clearPanels();
+  testMode = false;
+  startSpecial(kind == eye::kThinking    ? Special::Thinking
+               : kind == eye::kSurprised ? Special::Surprised
+                                         : Special::Excited,
+               anim, color, now);
+}
+
+// Blends to a shape: `left` and `right` are each eye's own numbers (right already mirrored).
+void applyShape(const eye::Params& left, const eye::Params& right, uint32_t ms, bool blinks,
+                bool ponder, uint32_t now) {
   if (testMode) clearPanels();  // the test ring is outside the sprite
   testMode = false;
   bool reopening = false;
@@ -438,7 +480,7 @@ bool apply(const char* name, uint32_t now) {
   if (drifting) {  // carry on from where the drift is, so leaving it doesn't jump
     for (int i = 0; i < 2; i++) tweens[i].set(current(i, now));
   }
-  drifting = !strcmp(name, "ponder");
+  drifting = ponder;
   driftStart = now;
   autoBlink = blinks;
   // A fresh schedule: after a long sleep, the old one could be stale enough to wrap.
@@ -448,7 +490,6 @@ bool apply(const char* name, uint32_t now) {
   dirty = true;
   tweens[0].to(left, now, ms);
   tweens[1].to(right, now, ms);
-  return true;
 }
 
 // Advances a running animation (show("lookaround")) when its current step is over.
@@ -469,6 +510,8 @@ void update(uint32_t now) {
   stepSequence(now);
   if (switchPending && static_cast<int32_t>(now - switchAt) >= 0) {
     special = pendingSpecial;
+    specialAnim = pendingAnim;
+    specialColor = pendingColor;
     switchPending = false;
     specialStart = now;
     dirty = true;
