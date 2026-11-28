@@ -8,14 +8,14 @@ import logging
 import random as random_module
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
 
 from desk_buddy import vad
 from desk_buddy.audio import duration_seconds
-from desk_buddy.brain.emotion import DEFAULT_EMOTION, EmotionParser
+from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS, EmotionParser
 from desk_buddy.brain.memory import Conversation, is_forget_command
 from desk_buddy.brain.personality import Line, Personality
 from desk_buddy.brain.smart import SmartRouter
@@ -154,7 +154,10 @@ class Orchestrator:
         hands_free: Callable[[], HandsFree] = HandsFree,
         endpointer: Callable[..., Endpointer] = Endpointer,
         smart_router: SmartRouter | None = None,
+        emotions: Callable[[], Sequence[str]] = lambda: EMOTIONS,
     ) -> None:
+        """`emotions`: the tags a reply may start with (the expression library's usable
+        names), read once per turn."""
         self.mic = mic
         self.transcriber = transcriber
         self.chat = chat
@@ -173,6 +176,7 @@ class Orchestrator:
         self._pondered_at: float | None = None
         self._bus = bus  # live events for the dashboard (events.EventBus)
         self._personality = personality  # the current one: lines are read when spoken
+        self._emotions = emotions
         # An action waiting for the user's spoken yes: the loop asks about it after the
         # reply, and the next question's words answer it before Claude sees them.
         self._confirmations = confirmations
@@ -810,8 +814,10 @@ class Orchestrator:
         return True
 
     async def _produce(self, turn: _Turn, queue: asyncio.Queue[tuple[str, bytes] | None]) -> None:
-        """Claude deltas -> emotion + sentences -> PCM, into the queue. None marks the end."""
-        parser = EmotionParser()
+        """Claude deltas -> emotion + sentences -> PCM, into the queue. None marks the end.
+        The emotion names are read once, here: a change to the library mid-reply doesn't
+        affect it."""
+        parser = EmotionParser(self._emotion_names())
         splitter = SentenceSplitter()
         reply: list[str] = []
         first_token = True
@@ -854,6 +860,14 @@ class Orchestrator:
         if said:  # a turn that ended at a call needing a yes may have said nothing
             log.info("CARL [%s]: %s", turn.emotion or DEFAULT_EMOTION, said)
         await queue.put(None)
+
+    def _emotion_names(self) -> Sequence[str]:
+        """The tags this turn may use; the seven built-ins if they can't be read."""
+        try:
+            return tuple(self._emotions())
+        except Exception:
+            log.warning("Couldn't read the emotion names; using the built-ins", exc_info=True)
+            return EMOTIONS
 
     def _note_emotion(self, turn: _Turn, emotion: str | None) -> None:
         if emotion and turn.emotion is None:

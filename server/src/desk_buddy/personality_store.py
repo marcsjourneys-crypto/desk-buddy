@@ -13,12 +13,12 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from desk_buddy.brain.emotion import EMOTIONS
+from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS
 from desk_buddy.brain.personality import (
     ABOUT_FIELDS,
     DEFAULT_CHARACTER,
@@ -81,7 +81,9 @@ def _check_character(value: Any) -> str:
     return text
 
 
-def _check_line(name: str, value: Any, base: Line) -> Line:
+def _check_line(name: str, value: Any, base: Line, allowed: Sequence[str] = EMOTIONS) -> Line:
+    """A line from the dashboard or the file. `allowed` are the emotions it may use: the
+    usable expressions when saving, any expression in the library when loading."""
     if name not in DEFAULT_LINES:
         raise ValueError(f"There is no line called {name!r}.")
     if not isinstance(value, Mapping):
@@ -95,9 +97,25 @@ def _check_line(name: str, value: Any, base: Line) -> Line:
         raise ValueError(f"A line can be at most {MAX_LINE} characters.")
     if any(ord(c) < 32 for c in text):
         raise ValueError("A line must be one line of text.")
-    if emotion not in EMOTIONS:
-        raise ValueError(f"The emotion must be one of {', '.join(EMOTIONS)}.")
+    if not isinstance(emotion, str) or emotion not in allowed:
+        raise ValueError(f"The emotion must be one of {', '.join(allowed)}.")
     return Line(emotion, text)
+
+
+def _spoken(line: Line, usable: Sequence[str]) -> Line:
+    """The line as it is spoken: with neutral if its emotion isn't usable now."""
+    return line if line.emotion in usable else Line(DEFAULT_EMOTION, line.text)
+
+
+def _read_names(names: Callable[[], Iterable[str]], what: str) -> tuple[str, ...]:
+    """Names from the expression library, never raising: the seven built-ins if the
+    callback fails or gives none."""
+    try:
+        result = tuple(n for n in names() if isinstance(n, str))
+    except Exception:
+        log.warning("Personality: couldn't read the %s; using the built-ins", what, exc_info=True)
+        return EMOTIONS
+    return result or EMOTIONS
 
 
 def _check_about(name: str, value: Any) -> str:
@@ -130,10 +148,24 @@ def _check_about(name: str, value: Any) -> str:
 
 
 class PersonalityStore:
-    """The saved overrides and the personality they make. Thread-safe."""
+    """The saved overrides and the personality they make. Thread-safe.
 
-    def __init__(self, path: Path | None = None) -> None:
+    `names` gives the emotions a line may use now (the expression library's usable
+    names); `known` every name in the library, usable or not. A line is saved only with a
+    usable emotion; one read from the file may name any known expression (or a built-in),
+    and a line whose emotion isn't usable now is spoken with neutral. Both are read on
+    every call, outside the store's lock; the seven built-ins by default."""
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        names: Callable[[], Iterable[str]] = lambda: EMOTIONS,
+        known: Callable[[], Iterable[str]] = lambda: EMOTIONS,
+    ) -> None:
         self.path = path or personality_path()
+        self._names = names
+        self._known = known
         self._lock = threading.Lock()
         self._character: str | None = None  # None: the default
         self._lines: dict[str, Line] = {}
@@ -142,12 +174,14 @@ class PersonalityStore:
         self._read()
 
     def current(self) -> Personality:
+        usable = self._usable()
         with self._lock:
-            return self._make(self._character, self._lines, self._about)
+            return self._make(self._character, self._lines, self._about, usable)
 
     def view(self) -> dict[str, Any]:
+        usable = self._usable()
         with self._lock:
-            p = self._make(self._character, self._lines, self._about)
+            p = self._make(self._character, self._lines, self._about, usable)
             custom_lines = set(self._lines)
             custom_character = self._character is not None
         return {
@@ -169,7 +203,7 @@ class PersonalityStore:
                 }
                 for name in LINE_NAMES
             },
-            "emotions": list(EMOTIONS),
+            "emotions": list(usable),
             "limits": {
                 "character": MAX_CHARACTER,
                 "line": MAX_LINE,
@@ -183,6 +217,7 @@ class PersonalityStore:
         "about": {field: text}}. A blank About-you field clears it. All or nothing;
         returns the new personality, or None and an error per field."""
         errors: dict[str, str] = {}
+        usable = self._usable()
         with self._lock:
             character, lines, about = self._character, dict(self._lines), dict(self._about)
             for key, value in changes.items():
@@ -197,8 +232,10 @@ class PersonalityStore:
                         continue
                     for name, line in value.items():
                         base = lines.get(name) or DEFAULT_LINES.get(name) or Line("neutral", "")
+                        # A change that leaves the emotion out keeps the one it's spoken with.
+                        base = _spoken(base, usable)
                         try:
-                            lines[name] = _check_line(str(name), line, base)
+                            lines[name] = _check_line(str(name), line, base, usable)
                         except ValueError as exc:
                             errors[f"lines.{name}"] = str(exc)
                 elif key == "about":
@@ -220,10 +257,11 @@ class PersonalityStore:
             if errors:
                 return None, errors
             self._save(character, lines, about)
-            return self._make(character, lines, about), {}
+            return self._make(character, lines, about, usable), {}
 
     def reset(self, item: str) -> Personality:
         """Back to the default: "character", one line's name, or "about.<field>" (blank)."""
+        usable = self._usable()
         with self._lock:
             character, lines, about = self._character, dict(self._lines), dict(self._about)
             if item == "character":
@@ -235,17 +273,25 @@ class PersonalityStore:
             else:
                 raise KeyError(item)
             self._save(character, lines, about)
-            return self._make(character, lines, about)
+            return self._make(character, lines, about, usable)
 
     # --- internals ---
 
+    def _usable(self) -> tuple[str, ...]:
+        return _read_names(self._names, "usable expressions")
+
     @staticmethod
     def _make(
-        character: str | None, lines: Mapping[str, Line], about: Mapping[str, str]
+        character: str | None,
+        lines: Mapping[str, Line],
+        about: Mapping[str, str],
+        usable: Sequence[str],
     ) -> Personality:
         return Personality(
             character=character or DEFAULT_CHARACTER,
-            lines={name: lines.get(name, DEFAULT_LINES[name]) for name in LINE_NAMES},
+            lines={
+                name: _spoken(lines.get(name, DEFAULT_LINES[name]), usable) for name in LINE_NAMES
+            },
             about=About(**about),
         )
 
@@ -284,10 +330,16 @@ class PersonalityStore:
                 problems.append(f"character: {exc}")
         lines = raw.get("lines") or {}
         if isinstance(lines, dict):
+            # Any expression in the library: one turned off since is spoken with neutral.
+            known = tuple(
+                dict.fromkeys(
+                    (*EMOTIONS, *self._usable(), *_read_names(self._known, "expressions"))
+                )
+            )
             for name, line in lines.items():
                 try:
                     base = DEFAULT_LINES.get(name) or Line("neutral", "")
-                    self._lines[name] = _check_line(str(name), line, base)
+                    self._lines[name] = _check_line(str(name), line, base, known)
                 except ValueError as exc:
                     problems.append(f"{name}: {exc}")
         about = raw.get("about") or {}

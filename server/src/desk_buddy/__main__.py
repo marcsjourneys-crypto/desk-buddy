@@ -10,13 +10,13 @@ import secrets
 import socket
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from desk_buddy.apps_store import AppsStore
 from desk_buddy.audio import AudioDeviceError, Microphone, Speaker, check_audio_devices
 from desk_buddy.brain.memory import Conversation
-from desk_buddy.brain.personality import Personality
+from desk_buddy.brain.personality import DEFAULT_HINTS, Personality
 from desk_buddy.brain.smart import SmartRouter
 from desk_buddy.config import (
     ConfigError,
@@ -248,7 +248,9 @@ async def _run(settings: Settings) -> None:
                 dashboard_port=settings.dashboard_port,
                 computer_control=brain.guard.enabled,  # what's in force right now
             ),
-            preview=lambda: prompt_for(live.current, brain.tools, personality.current()),
+            preview=lambda: prompt_for(
+                live.current, brain.tools, personality.current(), hints=brain.hints
+            ),
             apps=apps,
             skills=skills,
             skill_runner=skill_runner,
@@ -328,9 +330,14 @@ class Brain:
         apps_ducker: SessionDucker | None = None,
         skills: SkillsStore | None = None,
         skill_runner: SkillRunner | None = None,
+        hints: Callable[[], Sequence[tuple[str, str]]] = lambda: DEFAULT_HINTS,
     ) -> None:
         """apps_ducker: lowers other apps while CARL is busy (MUSIC_DUCK only; it needs no
-        computer control). Closed with the brain."""
+        computer control). Closed with the brain. hints: the emotion tags for the prompt,
+        [(name, hint)] (expressions.hints of the library), read at each question."""
+        self._read_hints = hints
+        self.hints: tuple[tuple[str, str], ...] = DEFAULT_HINTS
+        self._refresh_hints()
         self.guard = guard or ActionGuard(settings.computer_control, bus=bus)
         self.apps_ducker = apps_ducker
         # Kept across rebuilds: the action waiting for a spoken yes, and the search
@@ -386,7 +393,9 @@ class Brain:
 
     def before_question(self) -> None:
         """Music tools made in the background since the last question join now, and so
-        do changes to the apps and websites lists."""
+        do changes to the apps and websites lists. The emotion tags' hints are read again
+        (the prompt is built per request, so they need no new chat)."""
+        self._refresh_hints()
         lists_changed = (
             self._app_store is not None and self._app_store.snapshot()[0] != self._apps_version
         )
@@ -394,6 +403,14 @@ class Brain:
         if self._rebuild_due or lists_changed or skills_changed:
             self._rebuild_due = False
             self._rebuild()
+
+    def _refresh_hints(self) -> None:
+        """A snapshot of the hints, kept for the whole question; the last ones if they
+        can't be read."""
+        try:
+            self.hints = tuple((str(n), str(h)) for n, h in self._read_hints())
+        except Exception:
+            log.warning("Couldn't read the emotion tags; keeping the last ones", exc_info=True)
 
     def on_state(self, state: State) -> None:
         self._state = state
@@ -571,6 +588,7 @@ class Brain:
             personality=self._personality,
             bus=self._bus,
             search_results=self.search_results,
+            hints=lambda: self.hints,
         )
         log.info(
             "Note tools: %s",

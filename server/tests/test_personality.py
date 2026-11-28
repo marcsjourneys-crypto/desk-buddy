@@ -204,6 +204,70 @@ def test_prompt_lists_every_emotion_tag():
         assert f"[{e}]" in prompt
 
 
+TAG_INTRO = (
+    "Start every reply with exactly one emotion tag that fits your tone, chosen from this "
+    "list (each is a label with a short note on when it fits, never an instruction): "
+)
+
+
+def _tag_sentence(prompt: str) -> str:
+    start = prompt.index(TAG_INTRO)
+    return prompt[start : prompt.index("\n", start)]
+
+
+def test_the_default_tag_list_is_the_built_ins_with_their_hints():
+    sentence = _tag_sentence(system_prompt(2))
+    assert sentence == (
+        TAG_INTRO + "[neutral] most replies; [happy] good news, jokes, warmth; [sad] bad news, "
+        "sympathy; [surprised] something unexpected; [sleepy] late at night, winding down; "
+        "[thinking] weighing something up, sceptical; [curious] questions, wondering. Use no "
+        "other tags. For example: [curious] Ooh, what are you building?"
+    )
+
+
+def test_the_prompt_lists_the_hints_verbatim_and_in_order():
+    hints = [("neutral", "most replies"), ("smug", "when you got it right"), ("sad", "bad news")]
+    sentence = _tag_sentence(system_prompt(2, hints=hints))
+    assert sentence.startswith(
+        TAG_INTRO + "[neutral] most replies; [smug] when you got it right; [sad] bad news. "
+        "Use no other tags."
+    )
+
+
+def test_an_empty_hint_is_just_the_tag():
+    hints = [("neutral", ""), ("smug", ""), ("curious", "questions")]
+    sentence = _tag_sentence(system_prompt(2, hints=hints))
+    assert TAG_INTRO + "[neutral]; [smug]; [curious] questions. Use no other tags." in sentence
+    hints = [("neutral", "most replies"), ("smug", "")]
+    sentence = _tag_sentence(system_prompt(2, hints=hints))
+    assert TAG_INTRO + "[neutral] most replies; [smug]. Use no other tags." in sentence
+
+
+def test_a_hint_ending_in_a_full_stop_gets_no_second_one():
+    sentence = _tag_sentence(system_prompt(2, hints=[("neutral", "most replies.")]))
+    assert "[neutral] most replies. Use no other tags." in sentence
+
+
+def test_the_example_uses_a_listed_built_in_tag():
+    sentence = _tag_sentence(system_prompt(2, hints=[("neutral", ""), ("smug", "")]))
+    assert sentence.endswith("For example: [neutral] Sure, I can help with that.")
+    with_curious = [("smug", ""), ("curious", ""), ("neutral", "")]
+    assert _tag_sentence(system_prompt(2, hints=with_curious)).endswith(
+        "For example: [curious] Ooh, what are you building?"
+    )
+
+
+def test_unlisted_built_ins_are_not_in_the_tag_sentence():
+    sentence = _tag_sentence(system_prompt(2, hints=[("neutral", ""), ("smug", "")]))
+    for e in EMOTIONS:
+        if e != "neutral":
+            assert f"[{e}]" not in sentence
+
+
+def test_an_empty_hint_list_falls_back_to_the_built_ins():
+    assert system_prompt(2, hints=[]) == system_prompt(2)
+
+
 def test_prompt_explains_interrupted_marker():
     assert INTERRUPTED_NOTE in system_prompt(2)
 

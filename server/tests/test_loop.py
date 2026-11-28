@@ -352,6 +352,67 @@ def test_emotion_tag_is_reported_stripped_and_remembered():
     assert parts["conversation"].messages()[1]["content"] == "[happy] Hi there."
 
 
+def test_a_turn_uses_the_emotion_names_read_at_its_start():
+    calls = []
+
+    def names():
+        calls.append(1)
+        return ["neutral", "smug"]
+
+    orch, parts, _ = make(chat=FakeChat(deltas=("[smug] Heh.",)), emotions=names)
+    asyncio.run(talk(orch))
+    assert parts["emotions"] == ["smug"]
+    assert parts["speaker"].played == ["Heh."]
+    assert parts["conversation"].messages()[1]["content"] == "[smug] Heh."
+    assert calls == [1]  # once per turn
+
+
+class ChangingNamesChat(FakeChat):
+    """Takes smug out of the library halfway through the reply."""
+
+    def __init__(self, names: list[str]):
+        super().__init__(deltas=())
+        self.names = names
+
+    async def stream_reply(self, history, text: str):
+        self.prompts.append(text)
+        yield "[sm"
+        self.names.remove("smug")
+        yield "ug] Heh. [smug] Ha."
+
+
+def test_a_change_to_the_names_mid_turn_does_not_affect_it():
+    names = ["neutral", "smug"]
+    chat = ChangingNamesChat(names)
+    orch, parts, _ = make(chat=chat, emotions=lambda: list(names))
+    asyncio.run(talk(orch))
+    assert parts["emotions"] == ["smug"]
+    assert parts["speaker"].played == ["Heh.", "Ha."]
+    # The next turn reads the names again: smug is now an unknown lead tag.
+    chat.names = ["smug"]  # so the next reply's remove() has something to remove
+    asyncio.run(talk(orch))
+    assert parts["emotions"] == ["smug", "neutral"]
+    assert " ".join(parts["speaker"].played[2:]) == "Heh. [smug] Ha."
+
+
+def test_an_unknown_lead_tag_is_not_spoken_and_is_remembered_as_neutral():
+    orch, parts, _ = make(chat=FakeChat(deltas=("[smug] Heh.",)))
+    asyncio.run(talk(orch))
+    assert parts["emotions"] == ["neutral"]
+    assert parts["speaker"].played == ["Heh."]
+    assert parts["conversation"].messages()[1]["content"] == "[neutral] Heh."
+
+
+def test_failing_emotion_names_fall_back_to_the_built_ins():
+    def broken():
+        raise RuntimeError("boom")
+
+    orch, parts, _ = make(chat=FakeChat(deltas=("[happy] Hi.",)), emotions=broken)
+    asyncio.run(talk(orch))
+    assert parts["emotions"] == ["happy"]
+    assert parts["speaker"].played == ["Hi."]
+
+
 def test_interrupt_remembers_only_what_started_playing():
     speaker = FakeSpeaker(block=True)
     orch, parts, _ = make(speaker=speaker)

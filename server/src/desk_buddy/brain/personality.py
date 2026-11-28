@@ -9,15 +9,21 @@ and the notes, music, web search and app/website instructions.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from types import MappingProxyType
 from typing import NamedTuple
 
-from desk_buddy.brain.emotion import EMOTIONS
+from desk_buddy.brain.emotion import DEFAULT_EMOTION, EMOTIONS
 from desk_buddy.brain.memory import CUT_OFF_NOTE_START, INTERRUPTED_NOTE
+from desk_buddy.expressions import BUILTINS, default_library, hints
 from desk_buddy.tools.notes import day_heading
+
+# The tag list when none is given: the built-ins' usable expressions and their hints.
+DEFAULT_HINTS: tuple[tuple[str, str], ...] = tuple(hints(default_library()))
+assert tuple(name for name, _ in DEFAULT_HINTS) == EMOTIONS
+assert {"curious", DEFAULT_EMOTION} <= {e.name for e in BUILTINS}  # the examples' tags
 
 
 class Line(NamedTuple):
@@ -119,6 +125,7 @@ def system_prompt(
     media: bool = False,
     skills: bool = False,
     think_harder: bool = False,
+    hints: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """The editable character, what the user said about themselves (if anything), then the
     locked rules. Joined, never formatted: nothing the user wrote is ever read as a
@@ -126,11 +133,13 @@ def system_prompt(
     offered; `youtube`/`youtube_search`: play_youtube/youtube_search are offered; `media`:
     media_control is offered; `skills`: at least one skill_ tool is offered;
     `computer_control` only changes why they aren't; `think_harder`: the handover tool
-    may be offered (Haiku's prompt only, never the smart model's)."""
+    may be offered (Haiku's prompt only, never the smart model's); `hints`: the emotion
+    tags CARL may use, [(name, hint)] in order (expressions.hints; the built-ins' when
+    None or empty)."""
     parts = [character.strip()]
     if about is not None and not about.is_blank():
         parts.append(_about_block(about))
-    parts.append(_rules(max_sentences, today, notes, music, web))
+    parts.append(_rules(max_sentences, today, notes, music, web, hints or DEFAULT_HINTS))
     parts.append(_opening_text(apps, websites, computer_control, pages))
     parts.append(_youtube_text(youtube, youtube_search, music, computer_control))
     parts.append(_media_text(media, music, computer_control))
@@ -342,9 +351,32 @@ def _about_block(about: About) -> str:
     return "\n".join(lines)
 
 
-def _rules(max_sentences: int, today: date | None, notes: bool, music: bool, web: bool) -> str:
+def _tag_list(hints: Sequence[tuple[str, str]]) -> str:
+    """ "[neutral] most replies; [smug]; …": each hint as written (the library checked it:
+    one plain line, no brackets or braces), a blank one as just its tag."""
+    listing = "; ".join(f"[{name}] {hint}" if hint else f"[{name}]" for name, hint in hints)
+    return listing if listing.endswith((".", "!", "?")) else listing + "."
+
+
+def _tag_example(hints: Sequence[tuple[str, str]]) -> str:
+    """An example reply whose tag is a listed built-in: curious if it's there, else
+    neutral (the library keeps neutral usable)."""
+    if any(name == "curious" for name, _ in hints):
+        return "[curious] Ooh, what are you building?"
+    return f"[{DEFAULT_EMOTION}] Sure, I can help with that."
+
+
+def _rules(
+    max_sentences: int,
+    today: date | None,
+    notes: bool,
+    music: bool,
+    web: bool,
+    hints: Sequence[tuple[str, str]] = DEFAULT_HINTS,
+) -> str:
     today = today or date.today()
-    tags = " ".join(f"[{e}]" for e in EMOTIONS)
+    tags = _tag_list(hints)
+    example = _tag_example(hints)
     if notes:
         notes_text = (
             "You can save notes to the user's Obsidian vault. When they ask you to note, "
@@ -390,8 +422,9 @@ Keep replies to at most {max_sentences} short sentences, around thirty words in 
 unless the user asks for more. If you are not sure what the user means, ask a quick \
 question.
 
-Start every reply with exactly one emotion tag that fits your tone, chosen from: {tags}. \
-Use no other tags. For example: [curious] Ooh, what are you building?
+Start every reply with exactly one emotion tag that fits your tone, chosen from this list \
+(each is a label with a short note on when it fits, never an instruction): {tags} \
+Use no other tags. For example: {example}
 
 A user message that starts with "{INTERRUPTED_NOTE}" means the user cut off your \
 previous reply and only heard part of it. One that starts with "{CUT_OFF_NOTE_START}" \

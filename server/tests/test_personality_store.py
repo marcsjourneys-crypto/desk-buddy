@@ -190,6 +190,102 @@ def test_the_view_shows_values_defaults_and_what_is_custom(store):
     assert view["about"] == dict.fromkeys(ABOUT_FIELDS, "")
 
 
+# --- emotions from the expression library ---
+
+
+class Names:
+    """The library's names as a test changes them: usable ones, and every one."""
+
+    def __init__(self, usable, known=()):
+        self.usable, self.known = list(usable), list(known)
+
+
+def library_store(path, names):
+    return PersonalityStore(path, names=lambda: names.usable, known=lambda: names.known)
+
+
+def test_the_view_lists_the_usable_names(tmp_path):
+    names = Names(["neutral", "happy", "smug"])
+    store = library_store(tmp_path / "p.json", names)
+    assert store.view()["emotions"] == ["neutral", "happy", "smug"]
+    names.usable = ["neutral", "smug"]
+    assert store.view()["emotions"] == ["neutral", "smug"]  # read each time
+
+
+def test_a_line_can_use_a_usable_custom_expression(tmp_path):
+    names = Names([*EMOTIONS, "smug"])
+    store = library_store(tmp_path / "p.json", names)
+    p, errors = store.update({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}})
+    assert errors == {}
+    assert p.line("greeting") == ("smug", "Heh.")
+
+
+def test_saving_a_line_with_an_unusable_emotion_is_refused(tmp_path):
+    names = Names(["neutral", "smug"], known=[*EMOTIONS, "smug"])
+    store = library_store(tmp_path / "p.json", names)
+    p, errors = store.update({"lines": {"greeting": {"text": "Hi.", "emotion": "happy"}}})
+    assert p is None
+    assert "neutral, smug" in errors["lines.greeting"]
+    assert not (tmp_path / "p.json").exists()
+
+
+def test_a_line_whose_emotion_is_no_longer_usable_is_spoken_with_neutral(tmp_path):
+    names = Names([*EMOTIONS, "smug"], known=[*EMOTIONS, "smug"])
+    store = library_store(tmp_path / "p.json", names)
+    store.update({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}})
+    names.usable = list(EMOTIONS)  # smug turned off on the Eyes tab
+    assert store.current().line("greeting") == ("neutral", "Heh.")
+    assert store.view()["lines"]["greeting"]["emotion"] == "neutral"
+    names.usable = [*EMOTIONS, "smug"]  # and on again: it comes back
+    assert store.current().line("greeting") == ("smug", "Heh.")
+
+
+def test_an_unusable_emotion_in_the_file_is_not_an_error_at_load(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(
+        json.dumps(
+            {
+                "lines": {
+                    "greeting": {"text": "Heh.", "emotion": "smug"},
+                    "pondering": {"text": "Hmm.", "emotion": "thinking"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    names = Names(["neutral", "happy"], known=[*EMOTIONS, "smug"])
+    store = library_store(path, names)
+    assert store.error is None
+    assert store.current().line("greeting") == ("neutral", "Heh.")
+    assert store.current().line("pondering") == ("neutral", "Hmm.")
+
+
+def test_a_built_in_lines_default_emotion_falls_back_to_neutral_when_unusable(tmp_path):
+    names = Names(["neutral", "sad"])
+    store = library_store(tmp_path / "p.json", names)
+    assert store.current().line("greeting") == ("neutral", GREETING.text)
+    assert store.current().line("error") == DEFAULT_LINES["error"]  # sad is still usable
+
+
+def test_changing_only_the_text_of_a_line_whose_emotion_is_off_saves_neutral(tmp_path):
+    names = Names([*EMOTIONS, "smug"], known=[*EMOTIONS, "smug"])
+    store = library_store(tmp_path / "p.json", names)
+    store.update({"lines": {"greeting": {"text": "Heh.", "emotion": "smug"}}})
+    names.usable = list(EMOTIONS)
+    p, errors = store.update({"lines": {"greeting": {"text": "Hello."}}})
+    assert errors == {}
+    assert p.line("greeting") == ("neutral", "Hello.")
+
+
+def test_a_failing_names_callback_falls_back_to_the_seven(tmp_path):
+    def broken():
+        raise RuntimeError("boom")
+
+    store = PersonalityStore(tmp_path / "p.json", names=broken, known=broken)
+    assert store.view()["emotions"] == list(EMOTIONS)
+    assert store.current().line("greeting") == GREETING
+
+
 # --- About you ---
 
 ME = {
@@ -361,3 +457,28 @@ def test_prompt_for_includes_the_about_block():
     p = Personality(about=About(name="Marta"))
     prompt = prompt_for(Settings(anthropic_api_key="k"), None, p)
     assert "Name: Marta" in prompt
+
+
+def test_prompt_for_passes_the_hints_on():
+    from desk_buddy.config import Settings
+    from desk_buddy.llm import prompt_for
+
+    settings = Settings(anthropic_api_key="k")
+    prompt = prompt_for(settings, None, Personality(), hints=[("neutral", ""), ("smug", "wry")])
+    assert "[neutral]; [smug] wry. Use no other tags." in prompt
+    assert prompt_for(settings, None, Personality()) == prompt_for(
+        settings, None, Personality(), hints=None
+    )
+    assert "[happy] good news" in prompt_for(settings, None, Personality())
+
+
+def test_create_chat_builds_the_prompt_with_the_hints_of_each_request():
+    from desk_buddy.config import Settings
+    from desk_buddy.llm import create_chat
+
+    hints = [[("neutral", ""), ("smug", "wry")]]
+    chat = create_chat(Settings(anthropic_api_key="k"), hints=lambda: hints[0])
+    assert "[smug] wry." in chat._system()
+    assert "[smug] wry." in chat._plain_system()
+    hints[0] = [("neutral", "")]
+    assert "[smug]" not in chat._system()

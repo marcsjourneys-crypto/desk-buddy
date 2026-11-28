@@ -716,12 +716,14 @@ def create_chat(
     personality: Callable[[], Personality] = Personality,
     bus: Any = None,
     search_results: SearchResults | None = None,
+    hints: Callable[[], Sequence[tuple[str, str]]] | None = None,
 ) -> Chat:
     """Build the chat client for settings.llm_provider. Add new providers here. The
     system prompt (and web search's location) is rebuilt for every request, with the
-    personality as it is then. Each web search is shown on `bus` (the dashboard), and its
-    result addresses go into `search_results` (server side only: what
-    open_search_result may open)."""
+    personality and the emotion tags' `hints` (the built-ins' when None) as they are
+    then. Each web search is shown on `bus` (the dashboard), and its result addresses go
+    into `search_results` (server side only: what open_search_result may open)."""
+    read_hints = hints or (lambda: None)
 
     def on_search(search: Search) -> None:
         if search_results is not None:
@@ -741,8 +743,11 @@ def create_chat(
                 tools,
                 personality(),
                 think_harder=bool(smart) and not smart_blocked(smart),
+                hints=read_hints(),
             ),
-            plain_system=lambda: prompt_for(settings, tools, personality(), think_harder=False),
+            plain_system=lambda: prompt_for(
+                settings, tools, personality(), think_harder=False, hints=read_hints()
+            ),
             smart_model=smart or None,
             tools=tools,
             web_search_max=settings.web_search_max if settings.web_search else None,
@@ -758,13 +763,15 @@ def prompt_for(
     personality: Personality,
     *,
     think_harder: bool = False,
+    hints: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """The full system prompt CARL gets (also the dashboard's read-only preview, which
     leaves out the think_harder rule). Web search counts as off once the API refused it
-    for this key."""
+    for this key. `hints`: the emotion tags, [(name, hint)]; the built-ins' when None."""
     return system_prompt(
         settings.max_sentences,
         think_harder=think_harder,
+        hints=hints,
         notes=tools is not None and "take_note" in tools,
         music=tools is not None and "play_music" in tools,
         web=settings.web_search and not web_search_blocked(),

@@ -662,6 +662,55 @@ def test_a_changed_list_rebuilds_the_tools_at_the_next_question_only(
     assert "open_website" not in registries[-1]
 
 
+def test_the_emotion_hints_are_read_at_each_question(monkeypatch):
+    built = []
+    monkeypatch.setattr(entry, "create_chat", lambda *a, **k: built.append(k) or object())
+    library = [[("neutral", "most replies"), ("smug", "")]]
+    brain = entry.Brain(
+        Settings(anthropic_api_key="k"), bus=entry.EventBus(), hints=lambda: library[0]
+    )
+    hints = built[0]["hints"]
+    assert hints() == (("neutral", "most replies"), ("smug", ""))
+    library[0] = [("neutral", "")]
+    assert hints() == (("neutral", "most replies"), ("smug", ""))  # not mid-question
+    brain.before_question()
+    assert hints() == (("neutral", ""),)
+    assert brain.hints == (("neutral", ""),)  # the dashboard's preview uses it
+    assert len(built) == 1  # the prompt is rebuilt per request: no new chat needed
+
+
+def test_without_hints_the_brain_uses_the_built_ins(monkeypatch):
+    from desk_buddy.brain.personality import DEFAULT_HINTS
+
+    built = []
+    monkeypatch.setattr(entry, "create_chat", lambda *a, **k: built.append(k) or object())
+    brain = entry.Brain(Settings(anthropic_api_key="k"), bus=entry.EventBus())
+    assert built[0]["hints"]() == DEFAULT_HINTS
+    brain.before_question()
+    assert brain.hints == DEFAULT_HINTS
+
+
+def test_failing_hints_keep_the_last_ones(monkeypatch):
+    from desk_buddy.brain.personality import DEFAULT_HINTS
+
+    monkeypatch.setattr(entry, "create_chat", lambda *a, **k: object())
+    state = {"fail": True}
+
+    def hints():
+        if state["fail"]:
+            raise RuntimeError("boom")
+        return [("neutral", "")]
+
+    brain = entry.Brain(Settings(anthropic_api_key="k"), bus=entry.EventBus(), hints=hints)
+    assert brain.hints == DEFAULT_HINTS
+    state["fail"] = False
+    brain.before_question()
+    assert brain.hints == (("neutral", ""),)
+    state["fail"] = True
+    brain.before_question()
+    assert brain.hints == (("neutral", ""),)
+
+
 def test_an_approval_change_rebuilds_the_tools_at_the_next_question_only(monkeypatch, tmp_path):
     from desk_buddy.skills_store import SkillsStore
 
