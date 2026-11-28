@@ -22,9 +22,8 @@
   SearchResults as a block of their own (first in the next list, numbered in order, a
   second skill's after the first's), run directly or after a yes, so
   open_search_result can open them (by number from the next question on).
-- A built skill (it runs in the sandbox) isn't offered while the sandbox is known not to
-  work (the runner's cached self-test); when nothing is known yet it is, and the run
-  checks.
+- A recipe skill (`"recipe": true`) is offered like any other: the runner checks its
+  folder and recipe before every run, and CARL's own interpreter runs it.
 """
 
 from __future__ import annotations
@@ -204,7 +203,6 @@ class SkillTools:
         self._runner = runner
         self._confirmations = confirmations
         self._skills: dict[str, Skill] = {}
-        sandbox_off: Any = None  # looked up once, only if there's a built skill
         for skill in skills:
             m = skill.manifest
             if m is None or skill.status != APPROVED or skill.fingerprint is None:
@@ -212,12 +210,6 @@ class SkillTools:
             if m.needs_yes and confirmations is None:
                 log.info("Skills: %s needs a yes, which isn't available; not offered", skill.slug)
                 continue
-            if m.built:
-                if sandbox_off is None:
-                    sandbox_off = _sandbox_off(runner)
-                if sandbox_off:
-                    log.info("Skills: %s not offered (%s)", skill.slug, sandbox_off)
-                    continue
             self._skills.setdefault(skill.tool_name, skill)
 
     @property
@@ -409,22 +401,6 @@ class SkillTools:
             assert skill.manifest is not None
             raise ToolError(NOT_AVAILABLE.format(name=skill.manifest.name))
         return self._run(current, payload)
-
-
-def _sandbox_off(runner: Any) -> str:
-    """Why built skills aren't offered ("" if they are): only when the sandbox is already
-    known not to work (its cached status). Unknown means offered: the run checks again.
-    Never runs the self-test."""
-    cached = getattr(runner, "built_status_cached", None)
-    if cached is None:
-        return ""
-    try:
-        status = cached()
-    except Exception:
-        return ""
-    if status is None or status.ok:
-        return ""
-    return status.reason or "the sandbox isn't working"
 
 
 def _failed_note(name: str, exc: ToolError) -> str:

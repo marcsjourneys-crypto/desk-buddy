@@ -359,16 +359,17 @@ def test_try_it_and_install_only_after_a_try():
     assert "last.text" in result and "last.pages" in result and "last.summary" in result
 
 
-def test_built_skills_get_a_tag_their_sites_and_a_change_button():
+def test_recipe_skills_get_a_tag_their_sites_and_a_change_button():
     row = _fn("skillRow")
-    assert 'text: "built"' in row and "skill.built" in row
+    assert 'class: "badge recipe", text: "recipe"' in row and "skill.recipe" in row
+    assert "skill.built" not in row and "badge built" not in row
     assert "skill.sites.join" in row
     assert 'text: "Change"' in row and "changeSkill(skill)" in row
     assert "builderLocked()" in row
     change = _fn("changeSkill")
     assert '"/api/builder/change", { slug: skill.slug }' in change
     assert "scrollIntoView" in change
-    assert ".badge.built" in CSS
+    assert ".badge.recipe" in CSS and ".badge.built" not in CSS
 
 
 def test_the_builder_styles_are_in_the_stylesheet_and_fit_a_phone():

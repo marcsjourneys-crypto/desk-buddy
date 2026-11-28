@@ -304,7 +304,7 @@ button[hidden] { display: none; }
 .badge.changed { color: var(--brass); }
 .badge.invalid { color: var(--red); }
 .badge.asks { color: var(--teal); border: 1px solid var(--teal); }
-.badge.built { color: var(--brass); border: 1px solid var(--brass); }
+.badge.recipe { color: var(--brass); border: 1px solid var(--brass); }
 .skill-details { margin-left: 26px; }
 .skill-description { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
 .skill-meta { font-size: 13px; color: var(--muted); margin: 2px 0; overflow-wrap: anywhere; }

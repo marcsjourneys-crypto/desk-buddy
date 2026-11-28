@@ -27,11 +27,13 @@
   a dropped one kept as a numbered gap) come back for SearchResults, so
   open_search_result can open them after a yes. Anything
   else is "failed (bad output)"; the log gets a short reason, never the output.
-- A built skill (`"built": true`, written by the skill builder) never runs through uv or
-  the base Python: its folder (check_files) and code (check_code) are checked, the
-  sandbox must be working (its self-test), and it runs in the AppContainer with the fetch
-  broker (`skill_broker.run_built`), with the keys its card declares read from its .env
-  (values never logged). Its result is shaped like any other skill's.
+- A recipe skill (`"recipe": true`, written by the skill builder) runs no code at all:
+  its files are read once (snapshot) and must match the fingerprint it was checked with,
+  its folder (recipe.check_folder) and recipe.json (load_recipe, check_recipe, from
+  those same bytes) are checked, and CARL's interpreter (recipe.run_recipe) runs it on
+  this thread, fetching through a skill_fetch.FetchSession with the keys its card
+  declares, read from its .env (values never logged). Its result is shaped like any
+  other skill's.
 """
 
 from __future__ import annotations
@@ -43,11 +45,15 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+from desk_buddy import recipe as recipes
+from desk_buddy.skill_fetch import Fetcher, FetchSession
 from desk_buddy.skills_store import (
     ENTRY,
     SECRETS_FILE,
@@ -110,10 +116,7 @@ INVALID = "failed: not a valid skill"
 INSIDE_PROJECT = "failed: inside another uv project"
 BAD_OUTPUT = "failed (bad output)"
 NOT_ALLOWED = "failed: not allowed"
-SANDBOX_UNAVAILABLE = "failed (sandbox unavailable)"
-NO_RESULT = "failed (no result)"
-TOO_MUCH_DISK = "failed (too much disk)"
-MAX_ENV_BYTES = 16 * 1024  # a built skill's .env; a bigger one is ignored
+MAX_ENV_BYTES = 16 * 1024  # a recipe skill's .env; a bigger one is ignored
 ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)", re.ASCII)
 
 OUTPUT_KEYS = frozenset({"text", "pages"})
@@ -127,14 +130,18 @@ Killer = Callable[[int], None]
 class SkillResult:
     """`text` is for Claude; `summary` is short, for the log and the Live tab; `pages`
     (only from a skill with `pages` in its manifest, already checked) are what
-    open_search_result may open afterwards. `stderr` (a failed built skill's last
-    characters of stderr) is for the skill builder only: never for Claude or the page."""
+    open_search_result may open afterwards. `detail` (where a failed recipe stopped:
+    missing paths, a host and its status; scrubbed of keys) and `outline` (a trimmed
+    outline of the reply that lacked a path) are for the skill builder only: the tools
+    never show them to Claude or the page, and `outline` never goes to the log either
+    (a reply may echo something it shouldn't)."""
 
     ok: bool
     text: str
     summary: str
     pages: tuple[Page, ...] = ()
-    stderr: str = field(default="", repr=False, compare=False)
+    detail: str = field(default="", repr=False, compare=False)
+    outline: str = field(default="", repr=False, compare=False)
 
 
 # --- the commands and the environment ---
@@ -358,7 +365,7 @@ def kill_tree(pid: int) -> None:
         log.warning("Skills: couldn't kill process %d (%s)", pid, type(exc).__name__)
 
 
-# --- a built skill's keys ---
+# --- a recipe skill's keys ---
 
 
 def parse_env(text: str, names: Iterable[str]) -> tuple[dict[str, str], list[int]]:
@@ -388,7 +395,7 @@ def parse_env(text: str, names: Iterable[str]) -> tuple[dict[str, str], list[int
 def read_keys(
     folder: Path, manifest: Manifest, *, slug: str = "", logger: logging.Logger | None = None
 ) -> dict[str, str]:
-    """The keys a built skill's card declares, from the top-level .env in its folder (a
+    """The keys a recipe skill's card declares, from the top-level .env in its folder (a
     missing .env, or one that can't be read, gives none). Never logs a value."""
     logger = logger or log
     names = [spec.name for spec in manifest.keys]
@@ -436,13 +443,11 @@ class SkillRunner:
         popen: Popen = subprocess.Popen,
         killer: Killer = kill_tree,
         logger: logging.Logger | None = None,
-        sandbox: Any = None,
-        fetcher_for_tests: Any = None,
+        fetcher_for_tests: Fetcher | None = None,
     ) -> None:
-        """`sandbox` is where built skills run (default: sandbox.default_sandbox(), made
-        at the first built run). `fetcher_for_tests` replaces the broker's Fetcher: for
-        tests only (a loopback server under a made-up public name); never set it
-        anywhere else."""
+        """`fetcher_for_tests` replaces the Fetcher a recipe's FetchSession uses: for
+        tests only (a loopback server under a made-up public name, or a fake answering
+        without a network); never set it anywhere else."""
         self.uv = uv
         self.app_dir = Path(app_dir)
         self.python = python or default_python()
@@ -452,41 +457,8 @@ class SkillRunner:
         self._lock = threading.Lock()  # one skill (run or setup) at a time
         self._live_lock = threading.Lock()
         self._live: Any = None  # the process running now, for stop()
-        self._live_sandboxed: Any = None  # a built skill's SandboxProcess, for stop()
         self._stopped = False
-        self._sandbox = sandbox
         self._fetcher = fetcher_for_tests
-        self._sandbox_warned: str | None = None  # the last unavailable reason logged
-
-    # --- the sandbox (built skills) ---
-
-    def sandbox(self) -> Any:
-        """The sandbox built skills run in, made on first use."""
-        if self._sandbox is None:
-            from desk_buddy.sandbox import default_sandbox
-
-            self._sandbox = default_sandbox()
-        return self._sandbox
-
-    def built_status(self) -> Any:
-        """Whether built skills can run (sandbox.Status): set-up and the self-test, cached
-        by the sandbox. Blocking (the self-test takes about a second when it runs): call
-        it on a worker thread. Never raises."""
-        try:
-            return self.sandbox().status()
-        except Exception as exc:
-            from desk_buddy.sandbox import Status
-
-            self._log.warning("Skills: the sandbox check failed (%s)", type(exc).__name__)
-            return Status(False, "the sandbox check failed")
-
-    def built_status_cached(self) -> Any:
-        """What's known about the sandbox without running anything (sandbox.Status), or
-        None when nothing is known yet. Cheap: for deciding which tools to offer."""
-        try:
-            return self.sandbox().cached_status()
-        except Exception:
-            return None
 
     def clean_env(self, slug: str) -> dict[str, str]:
         return clean_env(slug, self.app_dir)
@@ -517,17 +489,15 @@ class SkillRunner:
 
     def stop(self) -> None:
         """At shutdown: kill whatever is running (a skill or a setup) with its whole
-        tree, so nothing waits on it; nothing new starts after this."""
+        tree, so nothing waits on it; nothing new starts after this. A recipe run has no
+        process: it is left to end at its own deadline (run_limit), and its thread is the
+        tool thread's."""
         with self._live_lock:
             self._stopped = True
             proc = self._live
-            sandboxed = self._live_sandboxed
         if proc is not None:
             self._log.info("Skills: stopping process %d for shutdown", proc.pid)
             self._kill(proc.pid)
-        if sandboxed is not None:
-            self._log.info("Skills: stopping a sandboxed skill for shutdown")
-            self._kill_sandboxed(sandboxed)
 
     def _track(self, proc: Any) -> None:
         with self._live_lock:
@@ -535,19 +505,6 @@ class SkillRunner:
             stopped = self._stopped
         if proc is not None and stopped:
             self._kill(proc.pid)  # started just as shutdown began
-
-    def _track_sandboxed(self, proc: Any) -> None:
-        with self._live_lock:
-            self._live_sandboxed = proc
-            stopped = self._stopped
-        if proc is not None and stopped:
-            self._kill_sandboxed(proc)  # started just as shutdown began
-
-    def _kill_sandboxed(self, proc: Any) -> None:
-        try:
-            proc.kill()
-        except Exception as exc:  # SandboxError; never into shutdown
-            self._log.warning("Skills: couldn't stop a sandboxed skill (%s)", exc)
 
     def run(self, skill: Skill, inputs: Mapping[str, Any]) -> SkillResult:
         """Run `skill` with already-checked `inputs` (its choices and maybe "text")."""
@@ -566,8 +523,8 @@ class SkillRunner:
         slug = skill.slug
         if skill.manifest is None:
             return SkillResult(False, "That skill isn't available.", INVALID)
-        if skill.manifest.built:
-            return self._run_built(skill, skill.manifest, inputs)
+        if skill.manifest.recipe:
+            return self._run_recipe(skill, skill.manifest, inputs)
         try:
             env = self.clean_env(slug)
         except ValueError:
@@ -612,90 +569,103 @@ class SkillRunner:
             return self._pages_result(slug, out)
         return SkillResult(True, self._result_text(slug, out), "ok")
 
-    def _run_built(
+    def _run_recipe(
         self, skill: Skill, manifest: Manifest, inputs: Mapping[str, Any]
     ) -> SkillResult:
-        """A built skill: checked, then run in the sandbox with the fetch broker (never
-        through uv or the base Python). Called holding the runner's lock."""
-        from desk_buddy import skill_broker as broker
-        from desk_buddy.skill_check import check_code, check_files
-
+        """A recipe skill: checked, then run by CARL's interpreter on this thread (no
+        process, never uv or the base Python). Called holding the runner's lock."""
         slug = skill.slug
-        not_allowed = SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
-        problems = check_files(skill.folder)
-        source = None
-        if not problems:
-            # Read the files once, and run exactly those bytes, only if they are the ones
-            # the skill was checked (and approved, or tried) with: a file changed after
-            # that check can't slip into the run.
-            try:
-                fingerprint, files = snapshot(skill.folder)
-                if skill.fingerprint is None or fingerprint != skill.fingerprint:
-                    problems = ["its files changed since it was checked"]
-                else:
-                    source = broker.source_from_files(slug, files)
-            except (OSError, ValueError) as exc:
-                problems = [str(exc) if isinstance(exc, ValueError) else "it can't be read"]
-        if source is not None and not problems:
-            problems = check_code(source.code)
-        if problems or source is None:
-            first = problems[0] if problems else "it couldn't be read"
-            self._log.warning("Skills: %s not run: %s", slug, first)
-            return not_allowed
-        status = self.built_status()
-        if not status.ok:
-            if status.reason != self._sandbox_warned:
-                self._sandbox_warned = status.reason
-                self._log.warning("Skills: built skills can't run: %s", status.reason)
-            return SkillResult(
-                False, "Built skills can't run on this PC right now.", SANDBOX_UNAVAILABLE
-            )
-        self._sandbox_warned = None
+        raw, problem = self._checked_recipe(skill, manifest)
+        if problem is not None:
+            self._log.warning("Skills: %s not run: %s", slug, problem)
+            return SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
         keys = read_keys(skill.folder, manifest, slug=slug, logger=self._log)
-        res = broker.run_built(
-            source,
+        # One start for both: the session's deadline is the run's, so no fetch (each gets
+        # at most the time left) can take the run past it.
+        started = time.monotonic()
+        session = FetchSession(
+            slug,
             manifest,
-            inputs,
-            sandbox=self.sandbox(),
-            keys=keys,
-            fetcher=self._fetcher,
+            keys,
+            self._fetcher or Fetcher(),
+            deadline=started + recipes.run_limit(manifest),
             logger=self._log,
-            on_start=self._track_sandboxed,
         )
-        return self._built_result(slug, manifest, res)
+        res = recipes.run_recipe(raw, manifest, inputs, keys, session, started=started)
+        return self._recipe_result(slug, manifest, res)
 
-    def _built_result(self, slug: str, manifest: Manifest, res: Any) -> SkillResult:
-        """A BuiltResult as a SkillResult, shaped like any other skill's."""
-        from desk_buddy import skill_broker as broker
+    def _checked_recipe(self, skill: Skill, manifest: Manifest) -> tuple[Any, str | None]:
+        """(the parsed recipe, None), or (None, the first problem). The files are read
+        once and the recipe parsed from exactly those bytes, only if they are the ones
+        the skill was checked (approved, or tried) with: a file changed after that check
+        can't slip into the run."""
+        if skill.fingerprint is None:
+            return None, "it has no fingerprint"
+        try:
+            fingerprint, files = snapshot(skill.folder)
+        except ValueError as exc:
+            return None, str(exc)
+        except OSError:
+            return None, "it can't be read"
+        if fingerprint != skill.fingerprint:
+            return None, "its files changed since it was checked"
+        problems = recipes.check_folder(skill.folder)
+        if problems:
+            return None, problems[0]
+        data = files.get(recipes.RECIPE_FILE)
+        if data is None:
+            return None, f"{recipes.RECIPE_FILE} is missing"
+        try:
+            raw = recipes.load_recipe(data)
+        except recipes.RecipeError as exc:
+            return None, str(exc)
+        problems = recipes.check_recipe(raw, manifest)
+        if problems:
+            return None, problems[0]
+        return raw, None
 
-        if res.ok and res.summary == broker.OK:
-            pages = tuple(res.pages) if manifest.pages else ()
+    def _recipe_result(self, slug: str, manifest: Manifest, res: Any) -> SkillResult:
+        """A RecipeResult as a SkillResult, shaped like any other skill's. A failure's
+        detail (already scrubbed of keys) is logged; its outline never is: both ride
+        along, for the skill builder only."""
+        if res.ok:
+            pages: tuple[Page, ...] = ()
+            if manifest.pages and res.pages:
+                pages = self._recipe_pages(slug, manifest, res.pages)
             return SkillResult(True, self._wrap_text(slug, res.text), "ok", pages)
-        summary = res.summary
-        if summary == broker.BUSY:
-            return SkillResult(
-                False, "Another skill is still running; nothing was run.", REFUSED_BUSY
-            )
-        if summary == broker.TIMED_OUT:
+        reason = res.reason
+        if reason == recipes.NOT_ALLOWED:
+            result = SkillResult(False, "That skill isn't available.", NOT_ALLOWED)
+        elif reason == recipes.TIMED_OUT:
             result = SkillResult(False, "The skill took too long and was stopped.", TIMED_OUT)
-        elif summary == broker.BAD_OUTPUT:
-            result = SkillResult(False, f"The skill {BAD_OUTPUT}.", BAD_OUTPUT)
-        elif summary == broker.INVALID:
-            result = SkillResult(False, "That skill isn't available.", INVALID)
-        elif summary == broker.UNAVAILABLE:
-            result = SkillResult(
-                False, "Built skills can't run on this PC right now.", SANDBOX_UNAVAILABLE
-            )
-        elif summary == broker.TOO_MUCH_DISK:
-            result = SkillResult(False, "The skill wrote too much and was stopped.", TOO_MUCH_DISK)
-        elif summary == broker.NO_RESULT:
-            result = SkillResult(False, f"The skill {NO_RESULT}.", NO_RESULT)
-        elif summary.startswith("failed (exit "):
-            result = SkillResult(False, f"The skill {summary}.", summary)
+        elif reason.startswith("failed (") and reason.endswith(")"):
+            # unexpected reply, bad value, no key saved, couldn't reach <site>
+            result = SkillResult(False, f"The skill {reason}.", reason)
         else:
             result = SkillResult(False, "The skill failed.", "failed")
-        self._log_stderr(slug, result.summary, res.stderr)
-        return replace(result, stderr=res.stderr or "")
+        if res.detail:
+            self._log.warning("Skills: %s %s: %s", slug, result.summary, res.detail)
+        else:
+            self._log.warning("Skills: %s %s", slug, result.summary)
+        return replace(result, detail=res.detail or "", outline=res.outline or "")
+
+    def _recipe_pages(self, slug: str, manifest: Manifest, raw_pages: Any) -> tuple[Page, ...]:
+        """A recipe's pages through the same checks as any pages skill's, and only on
+        the card's sites (the interpreter keeps them there too): one that isn't keeps
+        its slot as a gap."""
+        try:
+            _text, pages = check_pages_value({"text": "", "pages": list(raw_pages)})
+        except BadOutput as exc:
+            self._log.warning("Skills: %s gave bad pages (%s)", slug, exc)
+            return ()
+        sites = {site.lower() for site in manifest.sites}
+        on_card = [
+            page if _host(page["url"]) in sites else {"title": "", "url": ""} for page in pages
+        ]
+        checked, dropped = check_pages(on_card)
+        if dropped:
+            self._log.warning("Skills: %s dropped %d pages", slug, dropped)
+        return checked
 
     def _pages_result(self, slug: str, out: bytes | None) -> SkillResult:
         """A pages skill's JSON output: its text (capped and wrapped as for plain output)
@@ -811,3 +781,10 @@ def _checked_page(page: dict[str, str], seen: set[str]) -> Page:
 
 def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""

@@ -1056,10 +1056,10 @@
       disabled: skills.busy !== null,
     });
     off.addEventListener("click", () => disableSkill(skill));
-    // A built skill (made by the skill builder) can be changed there: its files go back
+    // A recipe skill (made by the skill builder) can be changed there: its files go back
     // into the builder's draft, and the new version needs Install again.
     let change = null;
-    if (skill.built) {
+    if (skill.recipe) {
       change = el("button", {
         type: "button",
         class: "secondary",
@@ -1076,12 +1076,12 @@
       el("span", { class: "label", text: skill.name || skill.slug }),
       el("code", { class: "slug", text: skill.slug }),
       el("span", { class: `badge ${skill.status}`, text: SKILL_STATUS[skill.status] || skill.status }),
-      skill.built ? el("span", { class: "badge built", text: "built" }) : null,
+      skill.recipe ? el("span", { class: "badge recipe", text: "recipe" }) : null,
       skill.needs_yes ? el("span", { class: "badge asks", text: "asks first" }) : null,
       el("span", { class: "skill-actions" }, off, change),
     );
     const details = el("div", { class: "skill-details" });
-    if (skill.built && Array.isArray(skill.sites) && skill.sites.length) {
+    if (skill.recipe && Array.isArray(skill.sites) && skill.sites.length) {
       details.append(el("p", { class: "skill-meta", text: `Reaches: ${skill.sites.join(", ")}` }));
     }
     if (skill.description) details.append(el("p", { class: "skill-description", text: skill.description }));

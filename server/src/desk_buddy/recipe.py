@@ -606,6 +606,36 @@ def check_recipe(raw: Any, manifest: Manifest) -> list[str]:
     return _Checker(manifest).check(raw)
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise RecipeError(f"{RECIPE_FILE}: the key {_short(key)} is there twice")
+        out[key] = value
+    return out
+
+
+def load_recipe(data: bytes) -> Any:
+    """recipe.json's bytes parsed, as check_recipe takes them: at most MAX_RECIPE_BYTES,
+    UTF-8 (a BOM is fine), JSON with no key repeated in any object (as for skill.json, so
+    what's checked is never one copy of a key and what's read another). Raises
+    RecipeError with a plain reason."""
+    if len(data) > MAX_RECIPE_BYTES:
+        raise RecipeError(f"{RECIPE_FILE} is over {MAX_RECIPE_BYTES // 1024} KB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise RecipeError(f"{RECIPE_FILE} isn't UTF-8 text") from None
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+    except RecipeError:
+        raise
+    except RecursionError:
+        raise RecipeError(f"{RECIPE_FILE} isn't valid JSON (nested too deeply)") from None
+    except ValueError:
+        raise RecipeError(f"{RECIPE_FILE} isn't valid JSON") from None
+
+
 # --- the folder ---
 
 
@@ -728,6 +758,13 @@ def _local_now() -> datetime:
     return datetime.now().astimezone()
 
 
+def run_limit(manifest: Manifest) -> int:
+    """Seconds a run has in all: RUN_DEADLINE_S, or the manifest's timeout if lower. The
+    runner gives its FetchSession the same deadline (from the same start), so no fetch
+    can run past it."""
+    return min(RUN_DEADLINE_S, manifest.timeout_seconds)
+
+
 def run_recipe(
     recipe: Any,
     manifest: Manifest,
@@ -737,12 +774,15 @@ def run_recipe(
     *,
     clock: Callable[[], datetime] = _local_now,
     timer: Callable[[], float] = time.monotonic,
+    started: float | None = None,
 ) -> RecipeResult:
     """Run a recipe (the parsed recipe.json) for `manifest` with the checked `inputs`
     (each choice, plus "text" when given) and the skill's `keys` (name -> value, from its
     .env). `session.fetch` does every request (and checks it all again); `clock` gives
     local now (its time zone is the one dates are shown in) and `timer` the monotonic
-    time for the deadline (tests pass fakes). The recipe is checked again first: a
+    time for the deadline (tests pass fakes); `started` (a `timer()` reading, default
+    now) is when the run's run_limit counts from, so the caller can give its session the
+    same deadline. The recipe is checked again first: a
     problem gives `failed: not allowed`. Never raises: anything unforeseen gives
     `failed (unexpected reply)` with only the exception's type in `detail`. Every text
     that goes back is scrubbed of keys and has no lone surrogates."""
@@ -750,13 +790,25 @@ def run_recipe(
     key_scrub = session_scrub if callable(session_scrub) else _same
 
     def scrub(text: str) -> str:
-        return _drop_surrogates(key_scrub(text))
+        # Surrogates first: one dropped later could join the two halves of a key that it
+        # split, after the scrub had looked for it.
+        return key_scrub(_drop_surrogates(text))
 
     try:
         problems = check_recipe(recipe, manifest)
         if problems:
             return RecipeResult(False, reason=NOT_ALLOWED, detail=scrub(problems[0]))
-        run = _Run(recipe, manifest, inputs, keys, session, clock=clock, timer=timer, scrub=scrub)
+        run = _Run(
+            recipe,
+            manifest,
+            inputs,
+            keys,
+            session,
+            clock=clock,
+            timer=timer,
+            scrub=scrub,
+            started=timer() if started is None else started,
+        )
         try:
             text, pages = run.run()
         except _Stop as stop:
@@ -809,6 +861,7 @@ class _Run:
         clock: Callable[[], datetime],
         timer: Callable[[], float],
         scrub: Callable[[str], str],
+        started: float,
     ) -> None:
         self.recipe = recipe
         self.manifest = manifest
@@ -816,8 +869,8 @@ class _Run:
         self.session = session
         self.timer = timer
         self.scrub = scrub
-        self.limit = min(RUN_DEADLINE_S, manifest.timeout_seconds)
-        self.deadline = timer() + self.limit
+        self.limit = run_limit(manifest)
+        self.deadline = started + self.limit
         self.sites = {s.lower() for s in manifest.sites}
         self.maps: dict[str, dict[str, str]] = recipe.get("maps", {})
         now = clock()

@@ -26,7 +26,7 @@ def manifest(**kw) -> Manifest:
         name="Test",
         spoken_names=("test",),
         description="A test skill.",
-        built=True,
+        recipe=True,
         sites=(SITE, OTHER),
         keys=(KeySpec(KEY_NAME, "the test site", SITE),),
         timeout_seconds=30,
@@ -433,6 +433,30 @@ def test_a_trickling_site_is_cut_at_the_deadline(mode):
 def test_a_slow_site_times_out(server):
     s = session(deadline=time.monotonic() + 1.0)
     assert s.handle({"fetch": url(server, "/slow")}) == {"error": "the site took too long"}
+
+
+def test_each_fetch_gets_at_most_the_time_left_in_the_run():
+    """A fetch has FETCH_TIMEOUT_S, or less when the run's deadline comes first: so the
+    last fetch can never take a run past its deadline."""
+
+    class Recording(sf.Fetcher):
+        def __init__(self):
+            super().__init__()
+            self.deadlines = []
+
+        def fetch(self, url, headers, *, sites, deadline, before_hop=None):
+            self.deadlines.append(deadline)
+            return sf.Fetched(200, "text/plain", b"ok", False, url, SITE, False)
+
+    fetcher = Recording()
+    near = time.monotonic() + 2.0
+    session(fetcher, deadline=near).fetch(f"https://{SITE}/a")
+    far = time.monotonic() + 60
+    before = time.monotonic()
+    session(fetcher, deadline=far).fetch(f"https://{SITE}/b")
+    after = time.monotonic()
+    assert fetcher.deadlines[0] == near  # the run's deadline, not 10 s from now
+    assert before + sf.FETCH_TIMEOUT_S <= fetcher.deadlines[1] <= after + sf.FETCH_TIMEOUT_S
 
 
 def test_headers_go_through_with_a_default_user_agent(server):

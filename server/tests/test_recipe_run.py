@@ -45,7 +45,7 @@ def manifest(**overrides) -> Manifest:
         choices=(Choice("units", ("celsius", "fahrenheit"), default="celsius"),),
         text=TextInput("What to look up."),
         pages=True,
-        built=True,
+        recipe=True,
         sites=(API, FEEDS, OTHER),
         keys=(KeySpec("API_KEY", "From example.com's account page.", API),),
     )
@@ -898,6 +898,55 @@ def test_lone_surrogates_never_come_back():
     assert not result.ok
     for text in (result.outline, result.detail):
         text.encode("utf-8")  # no lone surrogates left
+
+
+@pytest.mark.parametrize(
+    ("say", "expected"),
+    [
+        ("{wx.v|first:15}", "{{API_KEY}}"),  # whole: the cut comes after the scrub
+        ("{wx.v|upper}", "{{API_KEY}}"),
+        ("{wx.v|first:5}", "{{API"),
+    ],
+)
+def test_a_surrogate_splitting_a_key_never_lets_it_past_the_scrub(say, expected):
+    """A lone surrogate inside a key's value is dropped before the scrub looks for the
+    key, so the two halves can't join up again after it (and then be cut or uppercased
+    into a form the scrub no longer knows)."""
+    split = KEY[:8] + "\\ud800" + KEY[8:]
+    body = '{"v": "' + split + '"}'
+    text = said(say, reply(body))
+    assert text == expected
+    assert KEY[:8] not in text and KEY.upper()[:8] not in text
+
+
+def test_started_sets_when_the_deadline_counts_from():
+    timer = FakeTimer()
+    raw = {"fetch": [{"name": "a", "url": f"https://{API}/a"}], "say": "ok"}
+    # Started 29 s ago: a fetch that takes 2 s ends past the 30 s.
+    session = FakeSession({f"https://{API}/": reply({})}, timer=timer, step=2)
+    result = run(raw, None, session=session, timer=timer, started=timer.now - 29)
+    assert result.reason == TIMED_OUT
+    # Without it, the run starts now and has its 30 s.
+    timer = FakeTimer()
+    session = FakeSession({f"https://{API}/": reply({})}, timer=timer, step=2)
+    assert run(raw, None, session=session, timer=timer).ok
+    assert recipe.run_limit(manifest()) == recipe.RUN_DEADLINE_S
+    assert recipe.run_limit(manifest(timeout_seconds=5)) == 5
+
+
+def test_load_recipe():
+    assert recipe.load_recipe(b'\xef\xbb\xbf{"say": "hi"}') == {"say": "hi"}
+    for data, words in (
+        (b'{"say": "a", "say": "b"}', "twice"),
+        (b'{"fetch": [{"name": "a", "name": "b"}]}', "twice"),
+        (b"{nope", "valid JSON"),
+        (b'{"v": NaN}', "valid JSON"),
+        (b"\xff{}", "UTF-8"),
+        (b" " * (recipe.MAX_RECIPE_BYTES + 1), "KB"),
+        (b"[" * 10_000 + b"]" * 10_000, "nested"),
+    ):
+        with pytest.raises(recipe.RecipeError, match=words):
+            recipe.load_recipe(data)
 
 
 def test_nothing_raises_out_of_a_run():

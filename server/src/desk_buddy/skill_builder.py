@@ -249,7 +249,8 @@ class SkillBuilder:
             return "Turn on computer control (Settings) first: skills only run with it."
         if self._runner is None:
             return NO_UV
-        status = self._runner.built_status_cached()
+        cached = getattr(self._runner, "built_status_cached", None)  # gone with the sandbox
+        status = cached() if cached is not None else None
         if status is not None and not status.ok:
             return f"Built skills can't run on this PC: {status.reason}."
         return None
@@ -713,7 +714,10 @@ class SkillBuilder:
         if not isinstance(raw_manifest, Mapping):
             problems.append("manifest: it must be an object (skill.json).")
         else:
-            forced = {**raw_manifest, "built": True}
+            # Until the builder writes recipes (the next step), its card is marked as a
+            # recipe skill; an old "built" from the model is dropped.
+            forced = {k: v for k, v in raw_manifest.items() if k != "built"}
+            forced["recipe"] = True
             manifest, errors = check_manifest(forced)
             problems.extend(f"manifest.{e.field}: {e.reason}" for e in errors)
             manifest_bytes = _json_bytes(forced)
@@ -819,13 +823,17 @@ class SkillBuilder:
         folder = self._folder()
         if folder is None or not folder.is_dir():
             return NO_DRAFT
-        try:
-            status = self._runner.sandbox().status(force=True)
-        except Exception as exc:
-            log.warning("Builder: the sandbox check failed (%s)", type(exc).__name__)
-            return Outcome(503, {"error": "The sandbox check failed, so nothing was run."})
-        if not status.ok:
-            return Outcome(503, {"error": f"Built skills can't run on this PC: {status.reason}."})
+        sandbox = getattr(self._runner, "sandbox", None)  # gone: recipes need no sandbox
+        if sandbox is not None:
+            try:
+                status = sandbox().status(force=True)
+            except Exception as exc:
+                log.warning("Builder: the sandbox check failed (%s)", type(exc).__name__)
+                return Outcome(503, {"error": "The sandbox check failed, so nothing was run."})
+            if not status.ok:
+                return Outcome(
+                    503, {"error": f"Built skills can't run on this PC: {status.reason}."}
+                )
         wanted = inputs if isinstance(inputs, Mapping) else {}
         error: str | None = None
         last: dict[str, Any] | None = None  # this click's last run (a fix may follow it)
@@ -1329,7 +1337,7 @@ def _api_problem(exc: anthropic.APIError) -> str:
 
 
 def _failure_text(result: Any) -> str:
-    tail = (getattr(result, "stderr", "") or "").replace("\r\n", "\n")[-TRY_STDERR:].strip()
+    tail = (getattr(result, "detail", "") or "").replace("\r\n", "\n")[-TRY_STDERR:].strip()
     text = f"failed: {result.summary}"
     return f"{text}\nstderr (the end):\n{tail}" if tail else text
 
@@ -1345,8 +1353,8 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _is_built_folder(folder: Path) -> bool:
-    """Whether a skill folder was built here: its skill.json says "built": true (read
-    raw, so a broken built skill still counts). Links never count."""
+    """Whether a skill folder was built here: its skill.json says "recipe": true (read
+    raw, so a broken recipe skill still counts). Links never count."""
     try:
         if not os.path.lexists(folder) or is_link(folder) or not folder.is_dir():
             return False
@@ -1356,7 +1364,7 @@ def _is_built_folder(folder: Path) -> bool:
         raw = json.loads((folder / MANIFEST).read_bytes()[: MAX_MANIFEST_BYTES + 1])
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(raw, dict) and raw.get("built") is True
+    return isinstance(raw, dict) and raw.get("recipe") is True
 
 
 def _clean_temp_files(folder: Path) -> None:

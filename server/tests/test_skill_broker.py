@@ -27,7 +27,7 @@ def manifest(**kw) -> Manifest:
         name="Test",
         spoken_names=("test",),
         description="A test skill.",
-        built=True,
+        recipe=True,
         sites=(SITE, OTHER),
         keys=(KeySpec(KEY_NAME, "the test site", SITE),),
         timeout_seconds=30,

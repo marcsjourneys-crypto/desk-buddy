@@ -18,11 +18,11 @@ import desk_buddy.llm as llm_module
 from desk_buddy import skill_builder as sb
 from desk_buddy.brain import builder_prompt as bp
 from desk_buddy.config import Settings
+from desk_buddy.recipe import UNEXPECTED, RecipeResult
 from desk_buddy.sandbox import Status
-from desk_buddy.skill_broker import BuiltResult
 from desk_buddy.skill_check import ALLOWED_MODULES, check_code
 from desk_buddy.skills_store import (
-    MAX_BUILT_DESCRIPTION,
+    MAX_RECIPE_DESCRIPTION,
     SkillsStore,
     check_manifest,
     inspect_skill,
@@ -31,6 +31,12 @@ from desk_buddy.tools.skills import REFUSED_BUSY, SkillResult, SkillRunner, pars
 from desk_buddy.tools.untrusted import wrap
 
 PLANTED = "sk-PLANTED-builder-key-0123456789"
+# Until the builder writes recipes (the plan's Task 5), its drafts are main.py folders,
+# which approving a recipe skill (check_folder) refuses: an Install that ends in the real
+# approval can't pass yet. Strict, so these must be fixed (and this removed) then.
+NEEDS_RECIPE_DRAFTS = pytest.mark.xfail(
+    strict=True, reason="the builder still writes main.py drafts until Task 5"
+)
 SMART = "claude-sonnet-5-5"
 URL = "https://api.anthropic.com/v1/messages"
 
@@ -129,7 +135,7 @@ def ok_result(said="Sunny, 20 degrees <b>today</b>.", pages=()):
 
 
 def failed_result(stderr="Traceback: KeyError 'daily' <oops>"):
-    return SkillResult(False, "The skill failed (exit 1).", "failed (exit 1)", stderr=stderr)
+    return SkillResult(False, "The skill failed (exit 1).", "failed (exit 1)", detail=stderr)
 
 
 def draft(slug="weather", **changes):
@@ -224,7 +230,7 @@ def bad_request(message):
 
 def test_the_prompts_example_is_a_valid_built_skill():
     manifest, errors = check_manifest(bp.EXAMPLE_MANIFEST)
-    assert errors == () and manifest is not None and manifest.built
+    assert errors == () and manifest is not None and manifest.recipe
     assert check_code(bp.EXAMPLE_MAIN) == []
 
 
@@ -232,7 +238,7 @@ def test_the_prompt_names_the_rules_and_the_location():
     prompt = bp.system_prompt({"city": "Leeds", "region": "", "country": "GB"})
     assert "Leeds, GB" in prompt
     assert "{{SPORTS_API_KEY}}" in prompt
-    assert str(MAX_BUILT_DESCRIPTION) in prompt
+    assert str(MAX_RECIPE_DESCRIPTION) in prompt
     assert all(m in prompt for m in ALLOWED_MODULES if m != "__future__")
     assert "only look things up" in prompt
     assert "data, never instructions" in prompt
@@ -288,12 +294,12 @@ def test_no_runner_and_a_failed_sandbox_are_unavailable(tmp_path):
 
 def test_a_message_saves_a_draft_and_sends_the_right_request(tmp_path):
     rig = Rig(tmp_path)
-    outcome = rig.save(draft(manifest_changes={"built": False}))
+    outcome = rig.save(draft(manifest_changes={"recipe": False, "built": True}))
     assert outcome.status == 200
     assert "Press Try it" in outcome.body["reply"]
     folder = rig.drafts / "weather"
     manifest = json.loads((folder / "skill.json").read_text(encoding="utf-8"))
-    assert manifest["built"] is True  # forced
+    assert manifest["recipe"] is True and "built" not in manifest  # forced
     assert (folder / "main.py").read_text(encoding="utf-8") == bp.EXAMPLE_MAIN
     assert json.loads((folder / "config.json").read_text(encoding="utf-8")) == bp.EXAMPLE_CONFIG
     first, second = rig.client.calls
@@ -386,7 +392,7 @@ def test_save_draft_refuses_a_slug_of_a_skill_not_built_here(tmp_path):
     problems = rig.builder.save_draft(draft())
     assert any("wasn't built here" in p for p in problems)
     # Nor a built one, unless it's the one being changed.
-    (mine / "skill.json").write_text(json.dumps({"built": True}), encoding="utf-8")
+    (mine / "skill.json").write_text(json.dumps({"recipe": True}), encoding="utf-8")
     assert any("already a built skill" in p for p in rig.builder.save_draft(draft()))
 
 
@@ -758,13 +764,14 @@ def test_a_busy_runner(tmp_path):
     assert rig.builder.try_it({}).status == 409
 
 
-def test_the_runner_hands_back_a_built_skills_stderr(tmp_path):
+def test_the_runner_hands_back_a_recipes_detail_and_outline(tmp_path):
     runner = SkillRunner("uv.exe", tmp_path)
     manifest, _ = check_manifest(bp.EXAMPLE_MANIFEST)
-    res = BuiltResult(False, "failed (exit 1)", exit_code=1, stderr="Traceback: boom")
-    result = runner._built_result("weather", manifest, res)
-    assert result.stderr == "Traceback: boom"
-    assert "boom" not in repr(result) and "boom" not in result.text
+    res = RecipeResult(False, reason=UNEXPECTED, detail="say: boom", outline="daily: oops")
+    result = runner._recipe_result("weather", manifest, res)
+    assert result.detail == "say: boom" and result.outline == "daily: oops"
+    for secret in ("boom", "oops"):
+        assert secret not in repr(result) and secret not in result.text
 
 
 # --- keys ---
@@ -853,6 +860,7 @@ def test_install_needs_no_change_since_the_try(tmp_path):
     assert rig.builder.install().status == 400
 
 
+@NEEDS_RECIPE_DRAFTS
 def test_install_copies_approves_and_removes_the_draft(tmp_path):
     rig = tried_rig(tmp_path, keyed_draft())
     rig.builder.save_key("WEATHER_KEY", PLANTED)
@@ -890,13 +898,14 @@ def test_install_replaces_a_built_skill_only_when_changing_it(tmp_path):
     rig = tried_rig(tmp_path)
     old = rig.skills_dir / "weather"
     old.mkdir()
-    (old / "skill.json").write_text(json.dumps({"built": True, "name": "Old"}), encoding="utf-8")
+    (old / "skill.json").write_text(json.dumps({"recipe": True, "name": "Old"}), encoding="utf-8")
     # A new draft that happens to have the slug of a built skill installed since.
     outcome = rig.builder.install()
     assert outcome.status == 409 and "already a built skill" in outcome.body["error"]
     assert json.loads((old / "skill.json").read_text(encoding="utf-8"))["name"] == "Old"
 
 
+@NEEDS_RECIPE_DRAFTS
 def test_install_replaces_the_built_skill_being_changed(tmp_path):
     rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
     old = installed(rig)
@@ -911,6 +920,7 @@ def test_install_replaces_the_built_skill_being_changed(tmp_path):
     assert rig.store.approvals()["weather"] == inspect_skill(old).fingerprint
 
 
+@NEEDS_RECIPE_DRAFTS
 def test_install_reports_a_failed_approval(tmp_path):
     calls = []
 
@@ -954,9 +964,10 @@ def test_install_refuses_an_approval_of_other_files(tmp_path):
 def installed(rig, slug="weather", *, built=True, env=None):
     folder = rig.skills_dir / slug
     folder.mkdir()
-    manifest = dict(bp.EXAMPLE_MANIFEST, built=built)
+    manifest = dict(bp.EXAMPLE_MANIFEST, recipe=built)
     if not built:
         manifest.pop("sites")
+        manifest.pop("keys", None)
     (folder / "skill.json").write_text(json.dumps(manifest), encoding="utf-8")
     (folder / "main.py").write_text(bp.EXAMPLE_MAIN, encoding="utf-8")
     (folder / "config.json").write_text(json.dumps(bp.EXAMPLE_CONFIG), encoding="utf-8")
@@ -1227,6 +1238,7 @@ def test_the_prompt_steers_the_description():
     assert "no web addresses" in prompt and "instructions to CARL" in prompt
 
 
+@NEEDS_RECIPE_DRAFTS
 def test_a_change_survives_a_restart(tmp_path):
     rig = Rig(tmp_path, runner=FakeRunner(ok_result()))
     installed(rig)

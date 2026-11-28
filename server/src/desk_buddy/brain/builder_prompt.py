@@ -25,13 +25,13 @@ from desk_buddy.skill_check import ALLOWED_MODULES, CARL_MODULE, MAX_SOURCE_BYTE
 from desk_buddy.skills_store import (
     DEFAULT_TEXT_LENGTH,
     DEFAULT_TIMEOUT_S,
-    MAX_BUILT_DESCRIPTION,
     MAX_CHOICES,
     MAX_INPUT_DESCRIPTION,
     MAX_KEY_WHERE,
     MAX_KEYS,
     MAX_OPTION,
     MAX_OPTIONS,
+    MAX_RECIPE_DESCRIPTION,
     MAX_SITES,
     MAX_SKILL_NAME,
     MAX_TEXT_LENGTH,
@@ -61,7 +61,7 @@ EXAMPLE_MANIFEST: dict = {
             }
         }
     },
-    "built": True,
+    "recipe": True,
     "sites": ["api.open-meteo.com"],
     "timeout_seconds": 20,
 }
@@ -158,7 +158,7 @@ The manifest (skill.json), a JSON object with only these keys:
 - "spoken_names": 1 to {MAX_NAMES} names the user says to ask for it, each 1 to \
 {MAX_NAME} lowercase letters, digits, spaces, -, ' and ., none twice. They must not be \
 used by another skill, app or bookmark (the server tells you).
-- "description": one line of at most {MAX_BUILT_DESCRIPTION} characters. CARL's model \
+- "description": one line of at most {MAX_RECIPE_DESCRIPTION} characters. CARL's model \
 reads it to decide when to use the skill: say exactly what the skill does and when to \
 use it, in one or two plain sentences. Name no other tools or actions, give no \
 instructions to CARL, and use no web addresses (and no < or >).
@@ -172,7 +172,7 @@ picks one (at most {MAX_INPUT_DESCRIPTION} characters)", "default": "one of the 
 most {MAX_INPUT_DESCRIPTION} characters", "max_length": 1 to {MAX_TEXT_LENGTH} (default \
 {DEFAULT_TEXT_LENGTH}), "required": true or false}}. Prefer choices when the values are \
 known.
-- "built": true (always; the server sets it).
+- "recipe": true (always; the server sets it).
 - "sites": 1 to {MAX_SITES} host names the skill fetches from, exactly as in the \
 addresses (like api.open-meteo.com): only the hosts it really fetches, no paths, ports \
 or *. Every host a redirect goes to must be in "sites" too.

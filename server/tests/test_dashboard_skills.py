@@ -200,7 +200,7 @@ def test_scan_approve_change_and_disable(tmp_path):
                 "description": "Says the time.",
                 "spoken_names": ["hello time"],
                 "needs_yes": False,
-                "built": False,
+                "recipe": False,
                 "sites": [],
                 "timeout_seconds": 30,
                 "choices": [],

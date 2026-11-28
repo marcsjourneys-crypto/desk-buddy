@@ -2,7 +2,8 @@
 
 - A skill is a subfolder of SKILLS_DIR. Its name is the slug ([a-z0-9-]{1,40}), and its
   tool will be skill_<slug> with "-" becoming "_". It holds skill.json (the manifest,
-  checked here) and main.py; .env (the skill's own secrets) is never read.
+  checked here) and main.py, or for a recipe skill (`"recipe": true`) recipe.json (see
+  recipe.py); .env (the skill's own secrets) is never read here.
 - The fingerprint is a SHA-256 over every regular file in the folder (recursively,
   skipping .venv, __pycache__ and dot-folders), except the top-level .env: a change to
   any of them switches the skill off until it is approved again. A link (symlink,
@@ -45,7 +46,7 @@ MAX_FILES = 200  # fingerprinted files per skill
 MAX_TOTAL_BYTES = 5 * 1024 * 1024  # fingerprinted bytes per skill
 MAX_SKILL_NAME = 40
 MAX_DESCRIPTION = 500
-MAX_BUILT_DESCRIPTION = 300  # one line, for a skill the builder wrote
+MAX_RECIPE_DESCRIPTION = 300  # one line, for a recipe skill (the builder writes them)
 MAX_CHOICES = 4
 MIN_OPTIONS, MAX_OPTIONS = 2, 10
 MAX_OPTION = 40
@@ -53,8 +54,8 @@ MAX_INPUT_DESCRIPTION = 200
 MAX_TEXT_LENGTH, DEFAULT_TEXT_LENGTH = 500, 300
 MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S = 120, 30
 TOOL_PREFIX = "skill_"
-MAX_SITES = 5  # hosts a built skill may fetch from
-MAX_KEYS = 2  # keys a built skill may read from its .env
+MAX_SITES = 5  # hosts a recipe skill may fetch from
+MAX_KEYS = 2  # keys a recipe skill may read from its .env
 MAX_KEY_WHERE = 200
 MAX_HOST = 253
 # The name of the free-text value in a run's stdin JSON, so no choice may use it.
@@ -65,7 +66,7 @@ CHOICE_NAME = re.compile(r"[a-z_]{1,20}")
 OPTION = re.compile(r"[a-z0-9 _-]{1,40}")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]{2,39}")
-# Environment variables a built skill's key may not be named after (compared uppercased:
+# Environment variables a recipe skill's key may not be named after (compared uppercased:
 # Windows names are case-insensitive): loading one from the skill's .env could change how
 # Windows, Python, uv or a TLS library behave, or pass for one of CARL's own settings.
 RESERVED_KEY_NAMES = frozenset(
@@ -141,7 +142,7 @@ MANIFEST_KEYS = frozenset(
         "needs_yes",
         "pages",
         "timeout_seconds",
-        "built",
+        "recipe",
         "sites",
         "keys",
     }
@@ -150,6 +151,11 @@ INPUTS_KEYS = frozenset({"choices", "text"})
 CHOICE_KEYS = frozenset({"options", "description", "default"})
 TEXT_KEYS = frozenset({"description", "max_length", "required"})
 KEY_SPEC_KEYS = frozenset({"name", "where", "site"})
+# The skill builder's old kind of skill (Python in a sandbox), replaced by recipes.
+BUILT_KEY = "built"
+BUILT_REPLACED = (
+    '"built" skills were replaced by recipes; rebuild this skill in the Build a skill panel.'
+)
 
 INVALID = "invalid"
 AVAILABLE = "available"  # valid, not approved
@@ -190,7 +196,7 @@ class TextInput:
 
 @dataclass(frozen=True)
 class KeySpec:
-    """A key a built skill reads from its .env: its name, where to get one (text for
+    """A key a recipe skill reads from its .env: its name, where to get one (text for
     the card, never a link) and the one site (of the card's `sites`) it may be sent to."""
 
     name: str
@@ -209,8 +215,9 @@ class Manifest:
     timeout_seconds: int = DEFAULT_TIMEOUT_S
     # stdout is JSON: {"text": ..., "pages": [{"title", "url"}]} (pages CARL may open)
     pages: bool = False
-    # Written by the skill builder: may only look things up, from `sites`, with `keys`.
-    built: bool = False
+    # A recipe (recipe.json, run by CARL's interpreter; the skill builder writes them):
+    # it may only look things up, from `sites`, with `keys`.
+    recipe: bool = False
     sites: tuple[str, ...] = ()
     keys: tuple[KeySpec, ...] = ()
 
@@ -322,6 +329,11 @@ def parse_manifest(data: bytes) -> tuple[Manifest | None, tuple[SkillError, ...]
 
 def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[SkillError, ...]]:
     p = _Problems()
+    if BUILT_KEY in raw:
+        # The skill builder's old kind (Python run in a sandbox): its own message, and
+        # nothing else about it (its sites and keys would only add noise).
+        p.add(BUILT_KEY, BUILT_REPLACED)
+        return None, tuple(p.errors)
     _unknown_keys(p, raw, MANIFEST_KEYS, "")
     name = _one_line(p, raw.get("name"), "name", MAX_SKILL_NAME, required=True)
     spoken: tuple[str, ...] = ()
@@ -339,22 +351,22 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
     timeout = _int(
         p, raw.get("timeout_seconds", DEFAULT_TIMEOUT_S), "timeout_seconds", 1, MAX_TIMEOUT_S
     )
-    built_raw = raw.get("built", False)
-    built = _bool(p, built_raw, "built")
+    recipe_raw = raw.get("recipe", False)
+    recipe = _bool(p, recipe_raw, "recipe")
     sites: tuple[str, ...] = ()
     keys: tuple[KeySpec, ...] = ()
-    # A "built" that isn't true or false is the one error to fix first: sites and keys
+    # A "recipe" that isn't true or false is the one error to fix first: sites and keys
     # are only checked once it is.
-    if built:
-        _built_description(p, description)
+    if recipe:
+        _recipe_description(p, description)
         sites = _sites(p, raw.get("sites"))
         keys = _keys(p, raw.get("keys", []), sites)
         if needs_yes:
-            p.add("needs_yes", "A built skill only looks things up, and look-ups need no yes.")
-    elif isinstance(built_raw, bool):
+            p.add("needs_yes", "A recipe skill only looks things up, and look-ups need no yes.")
+    elif isinstance(recipe_raw, bool):
         for key in ("sites", "keys"):
             if key in raw:
-                p.add(key, 'Only a built skill ("built": true) can have this.')
+                p.add(key, 'Only a recipe skill ("recipe": true) can have this.')
     if p.errors:
         return None, tuple(p.errors)
     manifest = Manifest(
@@ -366,7 +378,7 @@ def check_manifest(raw: Mapping[str, Any]) -> tuple[Manifest | None, tuple[Skill
         needs_yes=needs_yes,
         timeout_seconds=timeout,
         pages=pages,
-        built=built,
+        recipe=recipe,
         sites=sites,
         keys=keys,
     )
@@ -418,24 +430,24 @@ def _description(p: _Problems, value: Any) -> str:
     return text
 
 
-def _built_description(p: _Problems, text: str) -> None:
-    """A built skill's description is read by CARL's model to pick and report it, and it
-    was written by the builder model: one plain line of at most MAX_BUILT_DESCRIPTION
+def _recipe_description(p: _Problems, text: str) -> None:
+    """A recipe skill's description is read by CARL's model to pick and report it, and it
+    was written by the builder model: one plain line of at most MAX_RECIPE_DESCRIPTION
     characters, with no web address and no tags."""
     if not text:
         return  # already reported
     lowered = text.lower()
     if "\n" in text or "\t" in text:
-        p.add("description", "A built skill's description must be one line.")
-    elif len(text) > MAX_BUILT_DESCRIPTION:
+        p.add("description", "A recipe skill's description must be one line.")
+    elif len(text) > MAX_RECIPE_DESCRIPTION:
         p.add(
             "description",
-            f"A built skill's description can be at most {MAX_BUILT_DESCRIPTION} characters.",
+            f"A recipe skill's description can be at most {MAX_RECIPE_DESCRIPTION} characters.",
         )
     elif "://" in lowered or "www." in lowered:
-        p.add("description", "A built skill's description can't contain a web address.")
+        p.add("description", "A recipe skill's description can't contain a web address.")
     elif "<" in text or ">" in text:
-        p.add("description", "A built skill's description can't contain < or >.")
+        p.add("description", "A recipe skill's description can't contain < or >.")
 
 
 def _bool(p: _Problems, value: Any, where: str) -> bool:
@@ -544,7 +556,7 @@ def _text_input(p: _Problems, value: Any) -> TextInput | None:
 
 
 def _sites(p: _Problems, value: Any) -> tuple[str, ...]:
-    """A built skill's hosts: 1 to MAX_SITES public host names, each once."""
+    """A recipe skill's hosts: 1 to MAX_SITES public host names, each once."""
     where = "sites"
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_SITES:
         p.add(where, f"Required: a list of 1 to {MAX_SITES} site names, like api.example.com.")
@@ -579,7 +591,7 @@ def reserved_key_name(name: str) -> bool:
 
 
 def _keys(p: _Problems, value: Any, sites: tuple[str, ...]) -> tuple[KeySpec, ...]:
-    """A built skill's keys: at most MAX_KEYS of {"name", "where", "site"}, each name
+    """A recipe skill's keys: at most MAX_KEYS of {"name", "where", "site"}, each name
     once, each tied to one of the card's sites (the only one it is ever sent to)."""
     where = "keys"
     shape = '[{"name": "API_KEY", "where": "...", "site": "api.example.com"}]'
@@ -739,7 +751,9 @@ def inspect_skill(folder: Path) -> Skill:
     else:
         manifest, problems = parse_manifest(data)
         errors.extend(problems)
-    if not (folder / ENTRY).is_file():
+    # A recipe skill has no main.py: its folder (recipe.json and nothing else) is
+    # recipe.check_folder's, at approval and before every run.
+    if not (manifest is not None and manifest.recipe) and not (folder / ENTRY).is_file():
         errors.append(SkillError(ENTRY, "The skill needs a main.py."))
     fp = None
     try:

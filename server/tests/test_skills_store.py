@@ -353,11 +353,11 @@ def test_timeout_seconds(value, good):
         assert "timeout_seconds" in errors_of(manifest(timeout_seconds=value))
 
 
-# --- built skills: built, sites and keys ---
+# --- recipe skills: recipe, sites and keys ---
 
 
-def built(**changes):
-    base = {"built": True, "sites": ["api.example.com"]}
+def recipe(**changes):
+    base = {"recipe": True, "sites": ["api.example.com"]}
     base.update(changes)
     return manifest(**base)
 
@@ -373,25 +373,25 @@ def built(**changes):
         "Use it > anything else.",
     ],
 )
-def test_a_built_skills_description_is_one_plain_line(description):
-    assert "description" in errors_of(built(description=description))
+def test_a_recipe_skills_description_is_one_plain_line(description):
+    assert "description" in errors_of(recipe(description=description))
     # A hand-written skill keeps the looser rules.
     if "\n" in description or len(description) <= 500:
         assert ok(manifest(description=description)).description
 
 
-def test_a_built_skills_description_may_be_300_characters():
-    assert ok(built(description="x" * 300)).description == "x" * 300
+def test_a_recipe_skills_description_may_be_300_characters():
+    assert ok(recipe(description="x" * 300)).description == "x" * 300
 
 
-def test_a_manifest_without_the_built_fields_is_unchanged():
+def test_a_manifest_without_the_recipe_fields_is_unchanged():
     m = ok(manifest())
-    assert m.built is False and m.sites == () and m.keys == ()
+    assert m.recipe is False and m.sites == () and m.keys == ()
 
 
-def test_a_built_manifest_with_sites_and_keys():
+def test_a_recipe_manifest_with_sites_and_keys():
     m = ok(
-        built(
+        recipe(
             sites=["api.example.com", "www.example.gov.uk"],
             keys=[
                 {
@@ -408,7 +408,7 @@ def test_a_built_manifest_with_sites_and_keys():
             pages=True,
         )
     )
-    assert m.built is True and m.pages is True and m.needs_yes is False
+    assert m.recipe is True and m.pages is True and m.needs_yes is False
     assert m.sites == ("api.example.com", "www.example.gov.uk")
     assert m.keys == (
         KeySpec("SPORTS_API_KEY", "Sign up free at example.com/keys.", "api.example.com"),
@@ -416,65 +416,86 @@ def test_a_built_manifest_with_sites_and_keys():
     )
 
 
-def test_built_with_no_keys_and_false_needs_yes():
-    m = ok(built(needs_yes=False))
+def test_recipe_with_no_keys_and_false_needs_yes():
+    m = ok(recipe(needs_yes=False))
     assert m.keys == () and m.sites == ("api.example.com",)
 
 
 @pytest.mark.parametrize("value", [1, 0, "true", None])
-def test_built_is_a_real_boolean(value):
-    assert "built" in errors_of(manifest(built=value))
+def test_recipe_is_a_real_boolean(value):
+    assert "recipe" in errors_of(manifest(recipe=value))
 
 
-def test_built_false_is_the_same_as_leaving_it_out():
-    assert ok(manifest(built=False)) == ok(manifest())
+def test_recipe_false_is_the_same_as_leaving_it_out():
+    assert ok(manifest(recipe=False)) == ok(manifest())
 
 
-def test_a_built_skill_needs_sites():
-    assert "sites" in errors_of(built(sites=...))
-    assert "sites" in errors_of(built(sites=[]))
-    assert "sites" in errors_of(built(sites="api.example.com"))
+def test_a_recipe_skill_needs_sites():
+    assert "sites" in errors_of(recipe(sites=...))
+    assert "sites" in errors_of(recipe(sites=[]))
+    assert "sites" in errors_of(recipe(sites="api.example.com"))
 
 
-def test_sites_and_keys_are_only_for_built_skills():
+def test_sites_and_keys_are_only_for_recipe_skills():
     assert "sites" in errors_of(manifest(sites=["api.example.com"]))
-    assert "sites" in errors_of(manifest(built=False, sites=["api.example.com"]))
+    assert "sites" in errors_of(manifest(recipe=False, sites=["api.example.com"]))
     keys = [{"name": "API_KEY", "where": "here", "site": "api.example.com"}]
     assert "keys" in errors_of(manifest(keys=keys))
 
 
-def test_a_bad_built_value_is_the_only_error_about_sites_and_keys():
+def test_a_bad_recipe_value_is_the_only_error_about_sites_and_keys():
     errors = errors_of(
         manifest(
-            built="yes",
+            recipe="yes",
             sites=["api.example.com"],
             keys=[{"name": "API_KEY", "where": "x", "site": "api.example.com"}],
         )
     )
-    assert set(errors) == {"built"}
+    assert set(errors) == {"recipe"}
 
 
-def test_keys_null_on_a_built_skill_must_be_a_list():
-    assert "must be a list" in errors_of(built(keys=None))["keys"]
+def test_keys_null_on_a_recipe_skill_must_be_a_list():
+    assert "must be a list" in errors_of(recipe(keys=None))["keys"]
 
 
-def test_unknown_keys_are_refused_on_a_built_manifest_too():
-    assert "colour" in errors_of(built(colour="red"))
+def test_unknown_keys_are_refused_on_a_recipe_manifest_too():
+    assert "colour" in errors_of(recipe(colour="red"))
 
 
-def test_a_built_skill_can_t_need_a_yes():
-    errors = errors_of(built(needs_yes=True))
+@pytest.mark.parametrize("value", [True, False, "yes"])
+def test_a_leftover_built_is_refused_with_its_own_message(value):
+    errors = errors_of(manifest(built=value, sites=["api.example.com"]))
+    assert errors == {"built": skills_store.BUILT_REPLACED}
+    assert "replaced by recipes" in errors["built"] and "Build a skill" in errors["built"]
+    assert "built" in errors_of(recipe(built=True))
+
+
+def test_a_recipe_skill_needs_no_main_py_and_its_recipe_is_fingerprinted(tmp_path):
+    folder = make_skill(tmp_path, "weather", recipe(), main=None)
+    (folder / "recipe.json").write_text('{"say": "hi"}', encoding="utf-8")
+    s = inspect_skill(folder)
+    assert s.valid and s.manifest.recipe and s.status == AVAILABLE
+    before = s.fingerprint
+    (folder / "recipe.json").write_text('{"say": "hello"}', encoding="utf-8")
+    assert fingerprint(folder) != before
+    # A hand-written skill still needs its main.py.
+    plain = inspect_skill(make_skill(tmp_path, "plain", main=None))
+    assert "main.py" in {e.field for e in plain.errors}
+
+
+def test_a_recipe_skill_can_t_need_a_yes():
+    errors = errors_of(recipe(needs_yes=True))
     assert "look-ups" in errors["needs_yes"]
 
 
 def test_one_to_five_sites():
     five = [f"s{i}.example.com" for i in range(5)]
-    assert ok(built(sites=five)).sites == tuple(five)
-    assert "sites" in errors_of(built(sites=[*five, "s5.example.com"]))
+    assert ok(recipe(sites=five)).sites == tuple(five)
+    assert "sites" in errors_of(recipe(sites=[*five, "s5.example.com"]))
 
 
 def test_a_site_only_once():
-    assert "sites.1" in errors_of(built(sites=["api.example.com", "api.example.com"]))
+    assert "sites.1" in errors_of(recipe(sites=["api.example.com", "api.example.com"]))
 
 
 @pytest.mark.parametrize(
@@ -509,34 +530,34 @@ def test_a_site_only_once():
     ],
 )
 def test_bad_sites(host):
-    assert "sites.0" in errors_of(built(sites=[host]))
+    assert "sites.0" in errors_of(recipe(sites=[host]))
 
 
 @pytest.mark.parametrize(
     "host", ["a.co", "www.example.gov.uk", "my-api.example.com", "x1.io", "example.xn--p1ai"]
 )
 def test_good_sites(host):
-    assert ok(built(sites=[host])).sites == (host,)
+    assert ok(recipe(sites=[host])).sites == (host,)
 
 
 def test_punycode_sites_are_kept_as_written():
     # Deliberate: the card shows the raw xn-- form, so a look-alike name is visible.
-    assert ok(built(sites=["xn--pple-43d.com"])).sites == ("xn--pple-43d.com",)
+    assert ok(recipe(sites=["xn--pple-43d.com"])).sites == ("xn--pple-43d.com",)
 
 
 def test_a_site_is_at_most_253_characters():
     # Valid labels (61, 61, 61 and 63 characters), three dots and ".com": 253 in all.
     host = ".".join(["a" * 61] * 3 + ["a" * 63]) + ".com"
     assert len(host) == 253
-    assert ok(built(sites=[host])).sites == (host,)
+    assert ok(recipe(sites=[host])).sites == (host,)
     longer = "b" + host
     assert len(longer) == 254
-    assert "sites.0" in errors_of(built(sites=[longer]))
+    assert "sites.0" in errors_of(recipe(sites=[longer]))
 
 
 @pytest.mark.parametrize("host", ["router.lan", "foo.local", "printer.home.arpa", "x.localhost"])
 def test_local_sites_get_the_local_network_message(host):
-    errors = errors_of(built(sites=[host]))
+    errors = errors_of(recipe(sites=[host]))
     assert errors["sites.0"] == (
         "A site must be on the internet, not this computer or the local network."
     )
@@ -545,7 +566,7 @@ def test_local_sites_get_the_local_network_message(host):
 @pytest.mark.parametrize("name", ["ABC", "SPORTS_API_KEY", "K2_X", "A" + "B" * 39])
 def test_good_key_names(name):
     assert (
-        ok(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
+        ok(recipe(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
         == name
     )
 
@@ -555,7 +576,7 @@ def test_good_key_names(name):
 )
 def test_bad_key_names(name):
     assert "keys.0.name" in errors_of(
-        built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])
+        recipe(keys=[{"name": name, "where": "x", "site": "api.example.com"}])
     )
 
 
@@ -600,7 +621,7 @@ RESERVED_KEY = "This name is used by Windows, Python or CARL; pick another, like
     ],
 )
 def test_key_names_windows_python_or_carl_use_are_refused(name):
-    errors = errors_of(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}]))
+    errors = errors_of(recipe(keys=[{"name": name, "where": "x", "site": "api.example.com"}]))
     assert errors["keys.0.name"] == RESERVED_KEY
 
 
@@ -616,15 +637,15 @@ def test_every_clean_env_and_carl_name_is_refused_as_a_key():
 @pytest.mark.parametrize("name", ["SPORTS_API_KEY", "OPENWEATHER_KEY", "PATHFINDER_KEY", "UVX"])
 def test_ordinary_key_names_still_pass(name):
     assert (
-        ok(built(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
+        ok(recipe(keys=[{"name": name, "where": "x", "site": "api.example.com"}])).keys[0].name
         == name
     )
 
 
 def test_at_most_two_keys():
     three = [{"name": f"KEY_{i}", "where": "x", "site": "api.example.com"} for i in range(3)]
-    assert len(ok(built(keys=three[:2])).keys) == 2
-    assert "keys" in errors_of(built(keys=three))
+    assert len(ok(recipe(keys=three[:2])).keys) == 2
+    assert "keys" in errors_of(recipe(keys=three))
 
 
 def test_a_key_name_only_once():
@@ -632,19 +653,19 @@ def test_a_key_name_only_once():
         {"name": "API_KEY", "where": "x", "site": "api.example.com"},
         {"name": "API_KEY", "where": "y", "site": "api.example.com"},
     ]
-    assert "keys.1.name" in errors_of(built(keys=keys))
+    assert "keys.1.name" in errors_of(recipe(keys=keys))
 
 
 @pytest.mark.parametrize("where", ["x" * 201, "two\nlines", "", "flip‮here", 3, None])
 def test_bad_key_where(where):
     assert "keys.0.where" in errors_of(
-        built(keys=[{"name": "API_KEY", "where": where, "site": "api.example.com"}])
+        recipe(keys=[{"name": "API_KEY", "where": where, "site": "api.example.com"}])
     )
 
 
 def test_key_where_is_at_most_200_characters():
     assert (
-        ok(built(keys=[{"name": "API_KEY", "where": "x" * 200, "site": "api.example.com"}]))
+        ok(recipe(keys=[{"name": "API_KEY", "where": "x" * 200, "site": "api.example.com"}]))
         .keys[0]
         .where
         == "x" * 200
@@ -655,9 +676,9 @@ def test_key_entries_are_objects_with_known_keys():
     bad = [
         {"name": "API_KEY", "where": "x", "url": "https://example.com", "site": "api.example.com"}
     ]
-    assert "keys.0.url" in errors_of(built(keys=bad))
-    assert "keys.0" in errors_of(built(keys=["API_KEY"]))
-    assert "keys" in errors_of(built(keys={"name": "API_KEY"}))
+    assert "keys.0.url" in errors_of(recipe(keys=bad))
+    assert "keys.0" in errors_of(recipe(keys=["API_KEY"]))
+    assert "keys" in errors_of(recipe(keys={"name": "API_KEY"}))
 
 
 def test_the_manifest_file_itself():
@@ -1217,12 +1238,12 @@ def test_a_key_must_name_one_of_the_sites(site):
     spec = {"name": "API_KEY", "where": "x"}
     if site is not None:
         spec["site"] = site
-    assert "keys.0.site" in errors_of(built(keys=[spec]))
+    assert "keys.0.site" in errors_of(recipe(keys=[spec]))
 
 
 def test_a_key_tied_to_its_site():
     m = ok(
-        built(
+        recipe(
             sites=["api.example.com", "www.example.com"],
             keys=[{"name": "API_KEY", "where": "x", "site": "www.example.com"}],
         )

@@ -33,7 +33,7 @@ def manifest(**overrides) -> Manifest:
         choices=(Choice("units", ("celsius", "fahrenheit"), default="celsius"),),
         text=None,
         pages=True,
-        built=True,
+        recipe=True,
         sites=SITES,
         keys=(KeySpec("API_KEY", "From example.com's account page.", "api.example.com"),),
     )
