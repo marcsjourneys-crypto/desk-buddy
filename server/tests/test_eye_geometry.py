@@ -4,8 +4,9 @@ ported to Python (`expressions.lid_points`) and to the page (`dashboard_static/e
 own port is checked against the same numbers in its Unity tests.
 
 The fixture, `tests/fixtures/eye_geometry.json`, holds 6 sample looks, each with its 17
-points per lid (upper, lower) per eye (left, right). The right eye mirrors the left (tilt,
-gaze_x and cut_x negated) unless the look gives `right`, which is used as it is. To make
+points per lid (upper, lower) per eye (left, right). The right eye mirrors the left (only
+its tilt negated, as eyes.cpp draw() does) unless the look gives `right`, which is used as
+it is. To make
 it again after a deliberate change to the maths (inside `server/`):
 
     uv run python -c "import json, sys; sys.path.insert(0, 'tests'); \
@@ -64,8 +65,7 @@ def side_params(look, side):
         return checked.left
     if checked.right is not None:
         return checked.right
-    p = checked.left
-    return dataclasses.replace(p, tilt=-p.tilt, gaze_x=-p.gaze_x, cut_x=-p.cut_x)
+    return dataclasses.replace(checked.left, tilt=-checked.left.tilt)  # draw(): tilt only
 
 
 def points_for(look):
@@ -113,10 +113,15 @@ def test_python_matches_the_fixture():
 
 def test_the_samples_cover_mirroring_clamping_and_a_right_eye():
     by_name = {c["name"]: c["points"] for c in load_fixture()["cases"]}
-    # Mirrored: the right eye's points are the left's reflected about the sprite's centre.
+    # Mirrored: only the tilt turns, so the right eye's points are the left's reflected
+    # about the eye's own centre line (the gaze is the same for both eyes).
     left, right = by_name["mirrored"]["left"]["upper"], by_name["mirrored"]["right"]["upper"]
+    cx = (left[0][0] + left[-1][0]) / 2  # the corners sit either side of the centre
     for (lx, ly), (rx, ry) in zip(left, reversed(right), strict=True):
-        assert abs((200 - lx) - rx) < TOLERANCE and abs(ly - ry) < TOLERANCE
+        assert abs((2 * cx - lx) - rx) < TOLERANCE and abs(ly - ry) < TOLERANCE
+    assert abs(cx - 122) < TOLERANCE  # gaze_x 40, pulled back to 22 by fitInSprite
+    # No tilt: both eyes are the same (the crescent's gaze_x isn't negated).
+    assert by_name["crescent"]["left"] == by_name["crescent"]["right"]
     # fitInSprite pulled the gaze in: radius 70, stroke 14, so |gaze_x| <= 22.
     assert max(x for x, _ in left) <= 100 + 22 + 70 + TOLERANCE
     # The right eye that differs isn't the mirror of the left.

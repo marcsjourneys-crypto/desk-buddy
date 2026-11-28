@@ -8,7 +8,7 @@
 // - firmware/include/ease.h: inOutCubic.
 // One eye is a round 240 px panel with the 200 px sprite in its middle, and everything is
 // drawn in sprite coordinates; a canvas of any size is scaled to fit. The right eye mirrors
-// the left (tilt, gaze_x and cut_x negated) unless the look gives its own `right`.
+// the left (only its tilt negated, as draw() does) unless the look gives its own `right`.
 // Plain JS, no DOM beyond the canvases it is given, and it never renders any text.
 //
 // window.CarlEyes:
@@ -93,7 +93,9 @@
     const left = params(look && look.left);
     if (side !== 1) return left;
     if (look && look.right && typeof look.right === "object") return params(look.right);
-    return { ...left, tilt: -left.tilt, gaze_x: -left.gaze_x, cut_x: -left.cut_x };
+    // eyes.cpp draw(): only the tilt turns the other way, so both eyes still look (and their
+    // crescents open) the same way.
+    return { ...left, tilt: -left.tilt };
   }
 
   function rgb(color) {

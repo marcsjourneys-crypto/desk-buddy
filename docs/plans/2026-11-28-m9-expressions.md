@@ -114,7 +114,7 @@ JSON, as stored, sent and drawn:
  "anim": {"size": 1, "speed": 1, "detail": <kind default>}}
 ```
 
-- **`right`**, when given, is a full `Params` for the right eye. It isn't mirrored again, and the firmware mirrors `left` for the right eye only when `right` is null.
+- **`right`**, when given, is a full `Params` for the right eye. It isn't mirrored again, and the firmware mirrors `left` for the right eye (its `tilt` negated, nothing else) only when `right` is null.
 - **Ranges** (`expressions.RANGES`, mirrored in `eye_model.h` `kRanges`):
 
 | Field | Range |
@@ -338,7 +338,7 @@ This is done through a new `create_app(..., looks: Callable[[], tuple[look, look
 **The module.** `server/src/desk_buddy/dashboard_static/eyes.js` is added to `STATIC_FILES`, loaded before app.js, and exposes `window.CarlEyes`:
 - **`drawLook(ctx, look, side, t)`** draws one 240×240 round eye on a black disc:
   - it ports `drawLid`, keeping the 16 segments and thickness as line width with round caps (`fitInSprite`, the fill and the cut), and the three animations with their `anim` numbers;
-  - `side` 1 mirrors (tilt, gaze_x and cut_x negated) when `right` is null.
+  - `side` 1 mirrors when `right` is null: only `tilt` is negated, as `eyes.cpp` `draw()` does (`gaze_x` and `cut_x` stay as they are, so both eyes look the same way).
 - **`lidPoints(params, bulge)`** returns the 17 points: the same maths as `drawLid`, for the geometry test.
 - **`Animator(canvasL, canvasR)`:**
   - `set(look)` blends shape to shape over `look.ms` with in-out cubic, as `ease.h` does;
@@ -422,7 +422,7 @@ This is done through a new `create_app(..., looks: Callable[[], tuple[look, look
 - check that the server's largest look fits the `JsonDocument` and input buffers (the server test asserts it's under 1 KB, the firmware test parses a 1 KB sample).
 
 **`src/eyes.*`:**
-- `eyes::showLook(const eye::Look&)`: a shape → the left and right tweens (right mirrored from left unless `hasRight`) over `ms`, blinking per `blinks`; an animation → `startSpecial` with the `Anim` and colour;
+- `eyes::showLook(const eye::Look&)`: a shape → the left and right tweens (right mirrored from left unless `hasRight`: only `tilt` negated, as `draw()` does today; `gaze_x` and `cut_x` stay) over `ms`, blinking per `blinks`; an animation → `startSpecial` with the `Anim` and colour;
 - the drawing uses `rgb565` in place of `kCyan`, and the three draw functions use `size` (k scale), `speed` (the periods divided) and `detail`, as specified above;
 - defaults reproduce today's pixels exactly;
 - `show(name)` stays for the serial menu and the fallback.
