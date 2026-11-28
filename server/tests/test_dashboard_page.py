@@ -103,8 +103,8 @@ def test_every_change_sends_the_token_and_reconnects_with_back_off():
     assert "30000" in JS  # back-off cap
 
 
-def test_the_four_tabs_are_there():
-    for tab in ("live", "settings", "personality", "apps"):
+def test_the_tabs_are_there():
+    for tab in ("live", "settings", "personality", "apps", "eyes"):
         assert f'id="tab-{tab}"' in HTML
         assert f'data-tab="{tab}"' in HTML
         assert f'"{tab}"' in JS  # showTab knows it
@@ -429,3 +429,195 @@ def test_the_builder_styles_are_in_the_stylesheet_and_fit_a_phone():
         assert rule in CSS
     phone = CSS[CSS.rindex("@media (max-width: 800px)") :]
     assert ".builder-inputs { grid-template-columns: 1fr; }" in phone
+
+
+# --- The Eyes tab ---
+
+EYES_TAB = HTML[HTML.index('id="tab-eyes"') : HTML.index("</main>")]
+
+
+def test_the_eyes_tab_is_a_hidden_tabpanel_and_whitelisted():
+    assert re.search(r'<button type="button" role="tab" data-tab="eyes"[^>]*>Eyes</button>', HTML)
+    assert '<section id="tab-eyes" class="tab" role="tabpanel" hidden>' in HTML
+    show = _fn("showTab")
+    assert '["live", "settings", "personality", "apps", "eyes"].includes(name)' in show
+    assert "eyes: loadEyes" in JS
+    # Leaving the tab runs its leaver (the preview stops, the animators stop).
+    assert "eyes: leaveEyes" in JS and "leavers[currentTab]()" in show
+    # The grid isn't on the section, where it would beat .tab[hidden].
+    assert ".tab.eyes" not in CSS and ".eyes-layout {" in CSS
+
+
+def test_the_eyes_tab_has_its_list_states_editor_and_buttons():
+    for part in (
+        'id="eyes-list"',
+        'id="eyes-add"',
+        'id="eyes-add-name"',
+        'id="eyes-add-ok"',
+        'id="eyes-edit-left"',
+        'id="eyes-edit-right"',
+        'id="eyes-fields"',
+        'id="eyes-robot"',
+        'id="eyes-msg"',
+    ):
+        assert part in EYES_TAB, part
+    for state in ("idle", "listening", "thinking", "asleep"):
+        assert f'<select id="eyes-state-{state}"></select>' in EYES_TAB
+        assert f'for="eyes-state-{state}"' in EYES_TAB
+    for name, text in (
+        ("save", "Save"),
+        ("revert", "Revert"),
+        ("reset", "Reset to default"),
+        ("delete", "Delete"),
+    ):
+        button = re.search(rf'<button[^>]*id="eyes-{name}"[^>]*>([^<]*)<', EYES_TAB)
+        assert button and button.group(1) == text and 'type="button"' in button.group(0)
+    # Show on robot starts disabled; robot_looks turns it on.
+    assert re.search(r'<input type="checkbox" id="eyes-robot" disabled>', EYES_TAB)
+    assert "robot.disabled = !able" in _fn("renderRobotSwitch")
+    assert "ex.view.robot_looks" in _fn("renderRobotSwitch")
+
+
+def test_the_editor_builds_every_control_from_the_view():
+    editor = _fn("renderEditor")
+    for part in (
+        "readOnly: builtin",  # a built-in keeps its name
+        'id: "eyes-hint"',
+        "maxLength: 80",
+        '"CARL may use it"',
+        'el("select", { id: "eyes-kind" })',
+        'type: "color"',
+        '"Right eye differs"',
+        "CarlEyes.sideParams(look, 1)",  # the copy starts as the right eye draws now
+        "ranges.ms",
+        '"Blinks"',
+        'ranges["anim.size"]',
+        'ranges["anim.speed"]',
+        "ranges[`detail.${look.kind}`]",  # the detail range per kind
+    ):
+        assert part in editor, part
+    row = _fn("numberRow")
+    assert 'type: "range"' in row and 'type: "number"' in row and "min: lo" in row
+    assert "ranges[f]" in _fn("paramRows")
+    assert "const NAME_RULE = /^[a-z]{2,20}$/" in JS  # the server's rule
+    assert "NAME_RULE.test(name)" in _fn("addExpression")
+
+
+def test_thumbnails_are_still_frames_except_the_selected_one():
+    rows = _fn("renderExpressionList")
+    assert "item.key === ex.selected" in rows
+    assert "new CarlEyes.Animator(thumb.left, thumb.right)" in rows
+    assert "drawStill(thumb, item.draft.look)" in rows
+    assert "CarlEyes.drawLook(" in _fn("drawStill")
+
+
+def test_unsaved_edits_are_kept_per_expression_and_marked_with_a_dot():
+    assert "thumb.dot.hidden = !isDirty(item)" in _fn("edited")
+    assert 'class: "dot"' in _fn("renderExpressionList")
+    # A fresh view keeps a saved entry's draft while it has unsaved edits.
+    view = _fn("setEyesView")
+    assert "isDirty(prior)" in view and "prior.base = entry" in view
+    assert "item.saved === null" in view  # added here, not saved yet: kept
+    # Save sends the saved library with only this expression's draft.
+    save = _fn("saveExpression")
+    assert "if (other === item) expressions.push(clone(d))" in save
+    assert "else if (other.saved) expressions.push(other.saved)" in save
+    assert "item.draft = clone(item.base)" in _fn("revertExpression")
+
+
+def test_every_eyes_request_goes_through_api_with_the_token():
+    for call in (
+        'api("GET", "/api/expressions")',
+        'api("PUT", "/api/expressions", body)',
+        'api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`)',
+        'api("POST", "/api/expressions/preview", { look })',
+        'api("POST", "/api/expressions/preview/stop")',
+        'api("POST", "/api/expressions/preview/stop", undefined, { keepalive: true })',
+    ):
+        assert call in JS, call
+    assert JS.count("fetch(") == 1 and 'headers: { "X-CARL-Token": TOKEN }' in JS
+
+
+def test_errors_go_under_their_field_by_the_where_prefix_and_the_rest_in_one_line():
+    show = _fn("showEyesErrors")
+    assert 'text.indexOf(": ")' in show
+    assert "where.startsWith(`${prefix} `)" in show and "ex.fields.get(field)" in show
+    assert "general.push(text)" in show and 'general.join(" ")' in show
+    assert 'eyesFailed(error, d.name, "Not saved: see above.")' in _fn("saveExpression")
+    # A preview's errors start with "look".
+    assert 'showEyesErrors(error.data.errors, "look"' in _fn("sendPreview")
+    # The field keys match the server's wording: "left radius", "anim detail", "hint".
+    assert "`${side} ${f}`" in _fn("paramRows")
+    editor = _fn("renderEditor")
+    for key in ('"anim detail"', '"anim size"', 'fieldRow("hint"', 'fieldRow("name"', '"ms"'):
+        assert key in editor, key
+
+
+def test_previews_are_throttled_to_ten_a_second_one_at_a_time():
+    assert "const PREVIEW_MS = 100" in JS
+    queue = _fn("queuePreview")
+    assert "PREVIEW_MS - (performance.now() - preview.lastSent)" in queue and "setTimeout(" in queue
+    send = _fn("sendPreview")
+    assert "preview.again = true" in send and "preview.queue = preview.queue.then(" in send
+    assert "queuePreview()" in _fn("edited")
+
+
+def test_every_preview_release_trigger_is_listened_to():
+    # The switch going off, the page hiding, leaving the tab, pagehide and the socket.
+    assert 'else previewOff("", true)' in JS[JS.index('$("eyes-robot").addEventListener') :]
+    hidden = JS[JS.rindex('document.addEventListener("visibilitychange"') :].split("});", 1)[0]
+    assert "previewOff(" in hidden and '"hidden"' in hidden
+    assert 'previewOff("", true)' in _fn("leaveEyes")
+    assert 'window.addEventListener("pagehide", stopPreviewNow)' in JS
+    now = _fn("stopPreviewNow")
+    assert "keepalive: true" in now and "preview.queue" not in now
+    close = JS[JS.index('socket.addEventListener("close"') :].split("});", 1)[0]
+    assert "previewOff(" in close
+    off = _fn("previewOff")
+    assert '"/api/expressions/preview/stop"' in off and "if (stop)" in off
+
+
+def test_a_refused_or_ended_preview_turns_the_switch_off():
+    send = _fn("sendPreview")
+    assert "error.status === 409" in send and "previewOff(error.message, false)" in send
+    ended = _fn("eyesLookEvent")
+    assert "event.preview !== false" in ended and "PREVIEW_QUIET_MS" in ended
+    assert 'previewOff("Preview ended", false)' in ended
+    assert "const PREVIEW_QUIET_MS = 1000" in JS
+    assert "eyesLookEvent(event)" in JS.split('case "look":', 1)[1].split("break;", 1)[0]
+
+
+def test_the_eyes_tab_renders_text_only():
+    tab_js = JS[JS.index("-- the eyes tab") :]
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "Function("):
+        assert sink not in tab_js
+    assert ".style." not in tab_js and 'setAttribute("style"' not in tab_js
+    assert not re.search(r"\.on[a-z]+\s*=", tab_js)
+    assert not re.search(r"\son[a-z]+=", EYES_TAB)
+    for dialog in ("confirm(", "alert(", "prompt("):
+        assert dialog not in tab_js
+
+
+# --- Task 6 review follow-ups ---
+
+
+def test_a_failed_look_load_while_online_retries_once_after_five_seconds():
+    load = JS.split("async function loadLook(", 1)[1].split(END, 1)[0]
+    assert "eye.online && eye.retry === null" in load
+    assert "eye.retry = null;" in load and "}, 5000)" in load
+
+
+def test_the_animators_first_set_snaps():
+    setter = EYES.split("    set(look, now = performance.now(), options = {}) {", 1)[1]
+    setter = setter.split("\n    frame(now) {", 1)[0]
+    assert "const first = this.look === null" in setter
+    assert "this._specialStart = now - GROW_MS" in setter  # an animation: already grown
+    assert "if (first || (snap && steady))" in setter
+    assert "this._tweens[0].set(left)" in setter
+
+
+def test_a_settled_tween_returns_its_target_and_still_frames_are_skipped():
+    at = EYES.split("    at(now) {", 1)[1].split("\n    }\n", 1)[0]
+    assert "if (this._duration <= 0) return this._to;" in at
+    frame = EYES.split("    frame(now) {", 1)[1]
+    assert "if (still && this._quiet && !this._dirty) return;" in frame

@@ -16,7 +16,12 @@
 //                                 started (an animation grows in over its first 250 ms)
 //   lidPoints(params, bulge)      drawLid's 17 points, [[x, y], ...], after fitInSprite
 //   sideParams(look, side)        the params one eye draws
-//   Animator(canvasLeft, canvasRight)  .set(look) blends to a look; .stop()
+//   Animator(canvasLeft, canvasRight)  .set(look) blends to a look (the first set() snaps:
+//                                 no blend or blink); .set(look, undefined, {snap: true})
+//                                 jumps to a shape, or retunes the animation shown, at
+//                                 once (the editor's sliders); .stop(); either canvas may
+//                                 be null
+//   DEFAULTS, DETAIL              eye::Params' defaults; each animation's default detail
 //   ASLEEP                        the built-in asleep look, for when nothing else is known
 
 (() => {
@@ -151,7 +156,11 @@
       this._duration = duration;
     }
     at(now) {
+      if (this._duration <= 0) return this._to; // settled: the target itself, nothing made
       return lerpState(this._from, this._to, inOutCubic(progress(now, this._start, this._duration)));
+    }
+    idle() {
+      return this._duration <= 0;
     }
     settle(now) {
       if (this._duration > 0 && now - this._start >= this._duration) {
@@ -410,6 +419,7 @@
       this._specialStart = 0;
       this._drawn = [null, null];
       this._dirty = true;
+      this._quiet = false; // the last frame drew a settled, open pair: nothing moves
       this._raf = null;
       this._stopped = false;
       this.look = null;
@@ -426,24 +436,58 @@
       this._sync();
     }
 
-    set(look, now = performance.now()) {
+    set(look, now = performance.now(), options = {}) {
       if (!look || typeof look !== "object") return;
       const color = rgb(look.color);
+      // The very first look snaps into place: a page that loads mustn't blend (or blink)
+      // from the constructor's placeholder eyes.
+      const first = this.look === null;
+      const snap = options && options.snap === true;
+      const steady = this._special === null && !this._switchPending; // a shape shows now
       if (ANIMATIONS.includes(look.kind)) {
-        // startSpecial: blink the lids shut, then swap at the blink's midpoint.
+        const next = { kind: look.kind, anim: animOf(look), color };
         this._autoBlink = false;
-        if (this._special === null) {
+        if (first) {
+          this._special = next; // already grown in
+          this._pending = null;
+          this._switchPending = false;
+          this._specialStart = now - GROW_MS;
+        } else if (snap && !this._switchPending && this._special && this._special.kind === look.kind) {
+          this._special = next; // retuned in place: no regrow, the phase carries on
+        } else if (this._special === null) {
+          // startSpecial: blink the lids shut, then swap at the blink's midpoint.
           this._blinker.blinkNow(now);
           this._switchAt = now + BLINK_MS / 2;
         } else {
           this._switchAt = now; // from one animation to another: just regrow
         }
-        this._pending = { kind: look.kind, anim: animOf(look), color };
-        this._switchPending = true;
+        if (this._special !== next) {
+          this._pending = next;
+          this._switchPending = true;
+        }
       } else if (look.kind === "shape") {
         const left = withColor(sideParams(look, 0), color);
         const right = withColor(sideParams(look, 1), color);
         let reopening = false;
+        if (first || (snap && steady)) {
+          // Straight to the shape; a blink already under way finishes on its own, and
+          // frame() schedules the next one if the look blinks.
+          this._special = null;
+          this._pending = null;
+          this._switchPending = false;
+          this._tweens[0].set(left);
+          this._tweens[1].set(right);
+          this._autoBlink = look.blinks === true;
+          if (first) {
+            this._blinker = new Blinker(); // not the placeholder's blink: none if it doesn't blink
+            if (this._autoBlink) this._blinker.schedule(now, 3000 + Math.random() * 3000);
+          }
+          this.look = look;
+          this._dirty = true;
+          this._quiet = false;
+          this._sync();
+          return;
+        }
         if (this._special !== null || this._switchPending) {
           // Leaving an animation: the lids appear mid-blink (shut) and open into the look.
           this._special = null;
@@ -465,6 +509,7 @@
       }
       this.look = look;
       this._dirty = true;
+      this._quiet = false;
       this._sync();
     }
 
@@ -488,16 +533,18 @@
         }
         this._drawn = [null, null];
         this._dirty = false;
+        this._quiet = false;
         return;
       }
       if (this._autoBlink && this._blinker.finished(now)) {
         this._blinker.schedule(now, 3000 + Math.random() * 3000);
       }
       const b = this._blinker.amount(now);
+      for (const tween of this._tweens) tween.settle(now);
+      const still = b === 0 && this._tweens[0].idle() && this._tweens[1].idle();
+      if (still && this._quiet && !this._dirty) return; // nothing moves: skip the frame
       for (let side = 0; side < 2; side++) {
-        const tween = this._tweens[side];
-        tween.settle(now);
-        let p = tween.at(now);
+        let p = this._tweens[side].at(now);
         if (b > 0) p = lerpState(p, closedLike(p), b);
         const ctx = this._ctxs[side];
         if (!ctx || (!this._dirty && this._drawn[side] && same(p, this._drawn[side]))) continue;
@@ -510,6 +557,7 @@
         this._drawn[side] = p;
       }
       this._dirty = false;
+      this._quiet = still;
     }
 
     stop() {
@@ -528,5 +576,13 @@
     }
   }
 
-  window.CarlEyes = Object.freeze({ drawLook, lidPoints, sideParams, Animator, ASLEEP });
+  window.CarlEyes = Object.freeze({
+    drawLook,
+    lidPoints,
+    sideParams,
+    Animator,
+    ASLEEP,
+    DEFAULTS,
+    DETAIL: Object.freeze({ ...DETAIL }),
+  });
 })();

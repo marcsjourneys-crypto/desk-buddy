@@ -64,9 +64,13 @@
 
   // ---------------------------------------------------------------- tabs
 
-  const loaders = { settings: loadSettings, personality: loadPersonality, apps: loadApps };
+  const loaders = { settings: loadSettings, personality: loadPersonality, apps: loadApps, eyes: loadEyes };
+  const leavers = { eyes: leaveEyes }; // run when a tab is left for another
+  let currentTab = null;
   function showTab(name) {
-    if (!["live", "settings", "personality", "apps"].includes(name)) name = "live";
+    if (!["live", "settings", "personality", "apps", "eyes"].includes(name)) name = "live";
+    if (currentTab !== null && currentTab !== name && leavers[currentTab]) leavers[currentTab]();
+    currentTab = name;
     for (const button of document.querySelectorAll("[data-tab]")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === name));
     }
@@ -85,7 +89,7 @@
   // The server works out the look (look_driver.py) and sends it as a `look` event; eyes.js
   // draws it with the firmware's maths. Offline, the eyes show the library's asleep look
   // (or eyes.js's built-in copy, if the server was never reached).
-  const eye = { online: false, asleep: CarlEyes.ASLEEP, looks: 0 };
+  const eye = { online: false, asleep: CarlEyes.ASLEEP, looks: 0, retry: null };
   const eyes = new CarlEyes.Animator($("eye-left"), $("eye-right"));
 
   function showLook(look) {
@@ -105,7 +109,14 @@
       if (!eye.online) eyes.set(eye.asleep);
       else if (eye.looks === seen && view.current && view.current.look) showLook(view.current.look);
     } catch (_) {
-      // keep what we have: offline, the socket's retry brings it back
+      // Keep what we have. Offline, the socket's reconnect asks again; online (the
+      // socket is up but the GET failed), ask again in 5 s, one retry per failure.
+      if (eye.online && eye.retry === null) {
+        eye.retry = setTimeout(() => {
+          eye.retry = null;
+          loadLook();
+        }, 5000);
+      }
     }
   }
 
@@ -195,6 +206,7 @@
         break;
       case "look":
         if (event.look && typeof event.look === "object") showLook(event.look);
+        eyesLookEvent(event);
         break;
       case "heard":
         say("you", event.text, `heard in ${ms(event.stt_ms)}`, event.ts);
@@ -236,6 +248,7 @@
         break;
       case "robot":
         loadStatus();
+        refreshRobotLooks();
         break;
       case "builder":
         // The skill builder's progress and its "done": for the Apps tab, never the Live lists.
@@ -289,6 +302,7 @@
     });
     socket.addEventListener("close", () => {
       releaseTalk();
+      previewOff("Preview ended: CARL disconnected.", true);
       setControls(false);
       setOnline(false);
       setTimeout(connect, delay);
@@ -1520,6 +1534,821 @@
     builderRequest("/api/builder/discard", {}, (r) => (r && r.message) || null, builderBusy);
   });
   discardButton.addEventListener("blur", resetDiscard);
+
+  // ---------------------------------------------------------------- the eyes tab
+
+  // The expression library: each expression's look, drawn by eyes.js with the firmware's
+  // maths, edited here and saved as a whole library (one PUT). Unsaved edits stay per
+  // expression, in memory only, until Save or Revert (switching expressions or tabs keeps
+  // them). Names are lowercase letters; hints are the user's text, shown as text only.
+  const NAME_RULE = /^[a-z]{2,20}$/; // expressions._NAME
+  const PREVIEW_MS = 100; // Show on robot: at most 10 previews a second from this page
+  const PREVIEW_QUIET_MS = 1000; // a non-preview look this long after our last preview: ended
+  const KINDS = ["shape", "thinking", "surprised", "excited"];
+  const KIND_LABELS = {
+    shape: "Shape",
+    thinking: "Thinking (spinning rings)",
+    surprised: "Surprised (rays)",
+    excited: "Excited (a sparkle)",
+  };
+  const PARAM_LABELS = {
+    upper: "Upper lid",
+    lower: "Lower lid",
+    radius: "Size",
+    thickness: "Line width",
+    gaze_x: "Look across",
+    gaze_y: "Look up or down",
+    tilt: "Tilt",
+    fill: "Fill",
+    cut: "Cut",
+    cut_x: "Cut across",
+    cut_y: "Cut up or down",
+  };
+  const DETAIL_LABELS = { thinking: "Gap", surprised: "Ray length", excited: "Pinch" };
+  const EYE_STATES = ["idle", "listening", "thinking", "asleep"];
+
+  // items: { key, saved (the saved entry, or null for one added here), base (what Revert
+  // goes back to), draft (the working copy), stash (the last shape, while an animation) }.
+  // A saved entry's key is its saved name; an added one's is "new:N" until it's saved.
+  const ex = {
+    view: null, // the last GET /api/expressions
+    items: [],
+    selected: null,
+    added: 0,
+    busy: false, // a save, reset, delete or states change from this page is running
+    fields: new Map(), // an error's field ("left radius", "hint") -> its message
+    thumbs: new Map(), // key -> { left, right, dot, name }
+    editor: null, // the big eyes' Animator, while the tab shows
+    thumb: null, // the selected thumbnail's Animator; the others are still frames
+    deleteTimer: null,
+  };
+  const preview = {
+    on: false,
+    busy: false, // a preview request is on its way
+    again: false, // an edit came while it was: send the newest when it's done
+    lastSent: -Infinity,
+    timer: null,
+    queue: Promise.resolve(), // previews and stops go out in order
+  };
+
+  function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  // Key order doesn't matter: the page builds looks in its own order, the server in its.
+  function canon(value) {
+    if (Array.isArray(value)) return `[${value.map(canon).join(",")}]`;
+    if (value && typeof value === "object") {
+      const keys = Object.keys(value).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(value[k])}`).join(",")}}`;
+    }
+    return JSON.stringify(value);
+  }
+
+  function exItem(key) {
+    return ex.items.find((item) => item.key === key) || null;
+  }
+
+  function selectedItem() {
+    return exItem(ex.selected);
+  }
+
+  function isBuiltin(item) {
+    return Boolean(ex.view && item.saved && ex.view.builtins.includes(item.saved.name));
+  }
+
+  function isDirty(item) {
+    return item.saved === null || canon(item.draft) !== canon(item.base);
+  }
+
+  function eyesShown() {
+    return currentTab === "eyes" && !document.hidden;
+  }
+
+  async function loadEyes() {
+    if (!ex.editor) ex.editor = new CarlEyes.Animator($("eyes-edit-left"), $("eyes-edit-right"));
+    if (ex.view) renderEyes(); // what we have, while the GET runs
+    try {
+      setEyesView(await api("GET", "/api/expressions"));
+      setBanner("eyes", null);
+    } catch (error) {
+      setBanner("eyes", `Couldn't load the expressions: ${error.message}`);
+    }
+  }
+
+  // Leaving the tab: the preview stops; the edits stay in memory.
+  function leaveEyes() {
+    previewOff("", true);
+    if (ex.editor) ex.editor.stop();
+    if (ex.thumb) ex.thumb.stop();
+    ex.editor = null;
+    ex.thumb = null;
+  }
+
+  // A fresh view from the server. Saved entries are taken as they are now, except those
+  // with unsaved edits here, which keep their draft (Revert then goes to the new one).
+  // Entries added on this page and not saved yet stay at the end.
+  function setEyesView(view) {
+    ex.view = view;
+    setBanner("expressions", view.error || null);
+    const old = new Map(ex.items.map((item) => [item.key, item]));
+    const items = [];
+    for (const entry of view.library.expressions) {
+      const prior = old.get(entry.name);
+      old.delete(entry.name);
+      if (prior && prior.saved !== null && isDirty(prior)) {
+        prior.saved = entry;
+        prior.base = entry;
+        items.push(prior);
+      } else {
+        items.push({ key: entry.name, saved: entry, base: entry, draft: clone(entry), stash: null });
+      }
+    }
+    for (const item of old.values()) if (item.saved === null) items.push(item);
+    ex.items = items;
+    if (!selectedItem()) ex.selected = items.length ? items[0].key : null;
+    renderEyes();
+  }
+
+  function renderEyes() {
+    const view = ex.view;
+    if (!view) return;
+    renderExpressionList();
+    renderStates();
+    renderEditor();
+    $("eyes-count").textContent = `${ex.items.length} / ${view.limit}`;
+    $("eyes-add").disabled = ex.items.length >= view.limit;
+    const invalid = Array.isArray(view.invalid) ? view.invalid : [];
+    const note = $("eyes-note");
+    note.textContent = invalid.length
+      ? `Skipped from the saved file, so the default is used: ${invalid
+          .map((i) => i.errors.join(" "))
+          .join(" ")}`
+      : "";
+    note.hidden = !note.textContent;
+    renderRobotSwitch();
+  }
+
+  function renderRobotSwitch() {
+    const robot = $("eyes-robot");
+    const able = Boolean(ex.view && ex.view.robot_looks);
+    robot.disabled = !able;
+    robot.checked = preview.on;
+    $("eyes-robot-label").title = able ? "Show the edits on the robot's eyes while CARL is idle" : "";
+    const msg = $("eyes-robot-msg");
+    if (!able) {
+      if (preview.on) previewOff("Preview ended: the robot isn't connected.", false);
+      else if (!msg.textContent || msg.dataset.robot === "none") {
+        setPreviewMsg("Connect the robot (with firmware that takes looks) to show it there.", false, "none");
+      }
+    } else if (msg.dataset.robot === "none") {
+      setPreviewMsg("", false);
+    }
+  }
+
+  function drawStill(thumb, look) {
+    CarlEyes.drawLook(thumb.left.getContext("2d"), look, 0, 1000);
+    CarlEyes.drawLook(thumb.right.getContext("2d"), look, 1, 1000);
+  }
+
+  // Every row gets a still frame, except the selected one: its own Animator moves it.
+  function renderExpressionList() {
+    if (ex.thumb) ex.thumb.stop();
+    ex.thumb = null;
+    ex.thumbs.clear();
+    const rows = ex.items.map((item) => {
+      const left = el("canvas", { class: "eye thumb", width: 64, height: 64 });
+      const right = el("canvas", { class: "eye thumb", width: 64, height: 64 });
+      const name = el("span", { class: "expr-name", text: item.draft.name || "(no name)" });
+      const dot = el("span", { class: "dot", text: "●", title: "Not saved yet", hidden: !isDirty(item) });
+      const tags = el("span", { class: "expr-tags", text: item.draft.usable ? "" : "states only" });
+      const button = el(
+        "button",
+        {
+          type: "button",
+          class: "expr",
+          "aria-pressed": String(item.key === ex.selected),
+          on: { click: () => selectExpression(item.key) },
+        },
+        el("span", { class: "thumbs" }, left, right),
+        name,
+        dot,
+        tags,
+      );
+      const thumb = { left, right, dot, name };
+      ex.thumbs.set(item.key, thumb);
+      return el("li", {}, button);
+    });
+    $("eyes-list").replaceChildren(...rows);
+    for (const item of ex.items) {
+      const thumb = ex.thumbs.get(item.key);
+      if (item.key === ex.selected && eyesShown()) {
+        ex.thumb = new CarlEyes.Animator(thumb.left, thumb.right);
+        ex.thumb.set(item.draft.look);
+      } else {
+        drawStill(thumb, item.draft.look);
+      }
+    }
+  }
+
+  function renderStates() {
+    const lib = ex.view.library;
+    for (const state of EYE_STATES) {
+      const select = $(`eyes-state-${state}`);
+      select.replaceChildren(
+        ...lib.expressions.map((e) => el("option", { value: e.name, text: e.name, selected: e.name === lib.states[state] })),
+      );
+      select.disabled = ex.busy;
+    }
+  }
+
+  function selectExpression(key) {
+    if (key === ex.selected) return;
+    ex.selected = key;
+    resetDelete();
+    clearEyesMessages();
+    renderExpressionList();
+    renderEditor();
+    queuePreview();
+  }
+
+  function clearEyesMessages() {
+    for (const msg of ex.fields.values()) {
+      msg.textContent = "";
+      msg.className = "msg";
+    }
+    $("eyes-msg").textContent = "";
+    $("eyes-msg").className = "msg";
+  }
+
+  // One row: label, its controls, and a message line for this field's errors (`key` is
+  // the error's field, as the server words it after the expression's name).
+  function fieldRow(key, label, id, controls, wide = false) {
+    const msg = el("span", { class: "msg" });
+    ex.fields.set(key, msg);
+    return el(
+      "div",
+      { class: `eye-field${wide ? " wide" : ""}` },
+      el("label", { class: "label", htmlFor: id, text: label }),
+      ...controls,
+      msg,
+    );
+  }
+
+  function fieldId(key) {
+    return `eyes-f-${key.replace(/[^a-z0-9]+/g, "-")}`;
+  }
+
+  function rangeText(n) {
+    return String(Number(n.toFixed(2)));
+  }
+
+  // A slider and a number box for obj[prop], with its range from the server's RANGES.
+  // A typed value outside the range is kept, so Save shows the server's reason.
+  function numberRow(key, label, obj, prop, range, integer = false) {
+    const [lo, hi] = range;
+    const step = integer ? 10 : hi - lo > 20 ? 1 : 0.01;
+    const id = fieldId(key);
+    const slider = el("input", {
+      type: "range",
+      min: lo,
+      max: hi,
+      step,
+      value: obj[prop],
+      "aria-label": `${label} (slider)`,
+    });
+    const box = el("input", { type: "number", id, min: lo, max: hi, step: integer ? 1 : step, value: obj[prop] });
+    slider.addEventListener("input", () => {
+      box.value = slider.value;
+      obj[prop] = Number(slider.value);
+      edited();
+    });
+    box.addEventListener("input", () => {
+      const value = Number(box.value);
+      if (box.value.trim() === "" || !Number.isFinite(value)) return;
+      obj[prop] = value;
+      slider.value = String(value);
+      edited();
+    });
+    const span = el("span", { class: "range", text: `${rangeText(lo)} to ${rangeText(hi)}` });
+    return fieldRow(key, label, id, [slider, box, span]);
+  }
+
+  function paramRows(side, params) {
+    const ranges = ex.view.ranges;
+    return Object.keys(PARAM_LABELS).map((f) => numberRow(`${side} ${f}`, PARAM_LABELS[f], params, f, ranges[f]));
+  }
+
+  function renderEditor() {
+    const item = selectedItem();
+    ex.fields.clear();
+    const box = $("eyes-fields");
+    const buttons = ["eyes-save", "eyes-revert", "eyes-reset", "eyes-delete"];
+    if (!item || !ex.view) {
+      box.replaceChildren();
+      $("eyes-title").textContent = "Editor";
+      for (const id of buttons) $(id).disabled = true;
+      return;
+    }
+    const d = item.draft;
+    const look = d.look;
+    const builtin = isBuiltin(item);
+    $("eyes-title").textContent = `${d.name || "(no name)"}${builtin ? " (built-in)" : ""}`;
+    const parts = [];
+
+    const name = el("input", {
+      type: "text",
+      id: "eyes-name",
+      value: d.name,
+      maxLength: 20,
+      spellcheck: false,
+      autocomplete: "off",
+      readOnly: builtin,
+      title: builtin ? "A built-in expression keeps its name." : "2 to 20 lowercase letters: the emotion tag",
+    });
+    name.addEventListener("input", () => {
+      d.name = name.value;
+      edited({ eyes: false });
+    });
+    parts.push(fieldRow("name", "Name (its tag)", "eyes-name", [name], true));
+
+    const hint = el("input", {
+      type: "text",
+      id: "eyes-hint",
+      value: d.hint,
+      maxLength: 80,
+      spellcheck: true,
+      placeholder: "when it fits, like: pleased with itself",
+    });
+    hint.addEventListener("input", () => {
+      d.hint = hint.value;
+      edited({ eyes: false });
+    });
+    parts.push(fieldRow("hint", "Hint for CARL", "eyes-hint", [hint], true));
+
+    const usable = el("input", {
+      type: "checkbox",
+      id: "eyes-usable",
+      checked: d.usable,
+      disabled: d.name === "neutral" && builtin, // the default: always usable
+    });
+    usable.addEventListener("change", () => {
+      d.usable = usable.checked;
+      edited({ eyes: false });
+    });
+    parts.push(fieldRow("usable", "CARL may use it", "eyes-usable", [usable], true));
+
+    const kind = el("select", { id: "eyes-kind" });
+    for (const k of KINDS) kind.append(el("option", { value: k, text: KIND_LABELS[k], selected: k === look.kind }));
+    kind.addEventListener("change", () => changeKind(item, kind.value));
+    parts.push(fieldRow("kind", "Kind", "eyes-kind", [kind], true));
+
+    const color = el("input", { type: "color", id: "eyes-color", value: look.color });
+    color.addEventListener("input", () => {
+      look.color = color.value.toLowerCase();
+      edited();
+    });
+    parts.push(fieldRow("color", "Colour", "eyes-color", [color], true));
+
+    const ranges = ex.view.ranges;
+    if (look.kind === "shape") {
+      const differs = Boolean(look.right);
+      parts.push(el("h3", { text: differs ? "Left eye" : "Both eyes (the right one mirrors the tilt)" }));
+      parts.push(...paramRows("left", look.left));
+      const right = el("input", { type: "checkbox", id: "eyes-right", checked: differs });
+      right.addEventListener("change", () => {
+        // A copy of the left eye as the right one draws it now (its tilt mirrored), so
+        // nothing jumps; unticked, the right eye mirrors the left again.
+        look.right = right.checked ? CarlEyes.sideParams(look, 1) : null;
+        renderEditor();
+        edited({ eyes: false });
+      });
+      parts.push(fieldRow("right", "Right eye differs", "eyes-right", [right], true));
+      if (differs) {
+        parts.push(el("h3", { text: "Right eye" }));
+        parts.push(...paramRows("right", look.right));
+      }
+      parts.push(el("h3", { text: "Moving into it" }));
+      parts.push(numberRow("ms", "Blend (ms)", look, "ms", ranges.ms, true));
+      const blinks = el("input", { type: "checkbox", id: "eyes-blinks", checked: look.blinks });
+      blinks.addEventListener("change", () => {
+        look.blinks = blinks.checked;
+        edited();
+      });
+      parts.push(fieldRow("blinks", "Blinks", "eyes-blinks", [blinks], true));
+    } else {
+      parts.push(el("h3", { text: "The animation" }));
+      parts.push(numberRow("anim size", "Size", look.anim, "size", ranges["anim.size"]));
+      parts.push(numberRow("anim speed", "Speed", look.anim, "speed", ranges["anim.speed"]));
+      parts.push(
+        numberRow("anim detail", DETAIL_LABELS[look.kind], look.anim, "detail", ranges[`detail.${look.kind}`]),
+      );
+    }
+    box.replaceChildren(...parts);
+    if (ex.editor) ex.editor.set(look);
+    updateEditorButtons(item);
+  }
+
+  // Shape to animation keeps the shape aside (back to it, it returns); an animation
+  // takes the saved detail for its kind, else the default (each kind has its own range).
+  function changeKind(item, kind) {
+    const look = item.draft.look;
+    if (look.kind === kind) return;
+    const base = item.base.look;
+    if (look.kind === "shape") item.stash = look;
+    if (kind === "shape") {
+      item.draft.look = item.stash
+        ? { ...clone(item.stash), color: look.color }
+        : base.kind === "shape"
+          ? { ...clone(base), color: look.color }
+          : { kind: "shape", color: look.color, ms: 250, blinks: true, left: { ...CarlEyes.DEFAULTS }, right: null };
+    } else {
+      const anim = look.anim || (base.anim && base.kind === kind ? base.anim : { size: 1, speed: 1 });
+      const detail = base.kind === kind ? base.anim.detail : CarlEyes.DETAIL[kind];
+      item.draft.look = { kind, color: look.color, anim: { size: anim.size, speed: anim.speed, detail } };
+    }
+    renderEditor();
+    edited({ eyes: false });
+  }
+
+  function updateEditorButtons(item) {
+    const builtin = isBuiltin(item);
+    const dirty = isDirty(item);
+    $("eyes-save").disabled = ex.busy || !dirty;
+    $("eyes-revert").disabled = ex.busy || canon(item.draft) === canon(item.base);
+    $("eyes-reset").hidden = !builtin;
+    $("eyes-reset").disabled = ex.busy;
+    $("eyes-delete").hidden = builtin;
+    $("eyes-delete").disabled = ex.busy;
+    for (const state of EYE_STATES) $(`eyes-state-${state}`).disabled = ex.busy;
+  }
+
+  // After every edit: the dot, the thumbnail and the big eyes (at once, no blend), and
+  // the robot when Show on robot is on.
+  function edited(options = {}) {
+    const item = selectedItem();
+    if (!item) return;
+    const thumb = ex.thumbs.get(item.key);
+    if (thumb) {
+      thumb.dot.hidden = !isDirty(item);
+      thumb.name.textContent = item.draft.name || "(no name)";
+    }
+    const builtin = isBuiltin(item);
+    $("eyes-title").textContent = `${item.draft.name || "(no name)"}${builtin ? " (built-in)" : ""}`;
+    if (options.eyes !== false && ex.editor) ex.editor.set(item.draft.look, undefined, { snap: true });
+    if (ex.thumb) ex.thumb.set(item.draft.look, undefined, { snap: true });
+    updateEditorButtons(item);
+    queuePreview();
+  }
+
+  // The server's "where: problem" sentences: one starting with this expression's name
+  // (or "look", for a preview) and a field shown here goes under that field; the rest
+  // go in the general line.
+  function showEyesErrors(errors, prefix, fallback) {
+    const general = [];
+    for (const text of errors) {
+      const cut = text.indexOf(": ");
+      const where = cut > 0 ? text.slice(0, cut) : "";
+      const field = where.startsWith(`${prefix} `) ? where.slice(prefix.length + 1) : null;
+      const msg = field !== null ? ex.fields.get(field) : undefined;
+      if (msg) {
+        msg.textContent = msg.textContent ? `${msg.textContent} ${text}` : text;
+        msg.className = "msg error";
+      } else {
+        general.push(text);
+      }
+    }
+    const line = $("eyes-msg");
+    line.textContent = general.length ? general.join(" ") : fallback;
+    line.className = "msg error";
+  }
+
+  function eyesFailed(error, prefix, fallback) {
+    const errors = error.data && Array.isArray(error.data.errors) ? error.data.errors : null;
+    if (errors) showEyesErrors(errors, prefix, fallback);
+    else {
+      $("eyes-msg").textContent = error.message;
+      $("eyes-msg").className = "msg error";
+    }
+  }
+
+  function eyesSaved(text) {
+    $("eyes-msg").textContent = text;
+    $("eyes-msg").className = "msg";
+  }
+
+  // One change to the whole library; `done(view)` runs before the view is shown. A save
+  // that went through but couldn't send the view back ({ok, saved}) loads it again.
+  async function putLibrary(body, done) {
+    ex.busy = true;
+    const item = selectedItem();
+    if (item) updateEditorButtons(item);
+    try {
+      let view = await api("PUT", "/api/expressions", body);
+      if (!view || !view.library) view = await api("GET", "/api/expressions");
+      if (done) done(view);
+      setEyesView(view);
+      return true;
+    } finally {
+      ex.busy = false;
+      const now = selectedItem();
+      if (now) updateEditorButtons(now);
+      if (ex.view) renderStates();
+    }
+  }
+
+  async function saveExpression() {
+    const item = selectedItem();
+    if (!item || ex.busy) return;
+    clearEyesMessages();
+    const d = item.draft;
+    const taken = ex.items.some((other) => other !== item && (other.draft.name === d.name || (other.saved && other.saved.name === d.name)));
+    if (!NAME_RULE.test(d.name) || taken) {
+      const msg = ex.fields.get("name");
+      msg.textContent = taken ? `There's already an expression called ${d.name}.` : "Use 2 to 20 lowercase letters, a to z.";
+      msg.className = "msg error";
+      return;
+    }
+    // The saved library with this one expression's draft in its place (other drafts
+    // stay unsaved).
+    const expressions = [];
+    for (const other of ex.items) {
+      if (other === item) expressions.push(clone(d));
+      else if (other.saved) expressions.push(other.saved);
+    }
+    try {
+      await putLibrary({ expressions, states: ex.view.library.states }, () => {
+        ex.items = ex.items.filter((other) => other !== item); // its draft is saved now
+        ex.selected = d.name;
+      });
+      eyesSaved("Saved: the eyes use it at once, and CARL's tags from the next question.");
+    } catch (error) {
+      eyesFailed(error, d.name, "Not saved: see above.");
+    }
+  }
+
+  function revertExpression() {
+    const item = selectedItem();
+    if (!item) return;
+    item.draft = clone(item.base);
+    item.stash = null;
+    clearEyesMessages();
+    renderEditor();
+    edited({ eyes: false });
+  }
+
+  async function resetExpression() {
+    const item = selectedItem();
+    if (!item || !isBuiltin(item) || ex.busy) return;
+    clearEyesMessages();
+    ex.busy = true;
+    updateEditorButtons(item);
+    try {
+      let view = await api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`);
+      if (!view || !view.library) view = await api("GET", "/api/expressions");
+      ex.items = ex.items.filter((other) => other !== item);
+      ex.selected = item.saved.name;
+      ex.busy = false;
+      setEyesView(view);
+      eyesSaved("Back to the default.");
+    } catch (error) {
+      eyesFailed(error, item.saved.name, "Not reset.");
+    } finally {
+      ex.busy = false;
+      const now = selectedItem();
+      if (now) updateEditorButtons(now);
+    }
+  }
+
+  // Delete asks twice on the page (no dialog): a second press within 5 s.
+  function resetDelete() {
+    if (ex.deleteTimer !== null) clearTimeout(ex.deleteTimer);
+    ex.deleteTimer = null;
+    $("eyes-delete").textContent = "Delete";
+    $("eyes-delete").classList.remove("confirm");
+  }
+
+  async function deleteExpression() {
+    const item = selectedItem();
+    if (!item || isBuiltin(item) || ex.busy) return;
+    if (item.saved === null) {
+      // Never saved: it only lives on this page.
+      ex.items = ex.items.filter((other) => other !== item);
+      ex.selected = ex.items.length ? ex.items[0].key : null;
+      resetDelete();
+      clearEyesMessages();
+      renderEyes();
+      return;
+    }
+    if (ex.deleteTimer === null) {
+      $("eyes-delete").textContent = `Sure? Delete ${item.saved.name}`;
+      $("eyes-delete").classList.add("confirm");
+      ex.deleteTimer = setTimeout(resetDelete, 5000);
+      return;
+    }
+    resetDelete();
+    clearEyesMessages();
+    const expressions = ex.items.filter((other) => other !== item && other.saved).map((other) => other.saved);
+    try {
+      await putLibrary({ expressions, states: ex.view.library.states }, () => {
+        ex.items = ex.items.filter((other) => other !== item);
+        ex.selected = null;
+      });
+      eyesSaved(`Deleted ${item.saved.name}.`);
+    } catch (error) {
+      eyesFailed(error, item.saved.name, "Not deleted.");
+    }
+  }
+
+  async function saveState(state, value) {
+    const message = $("eyes-states-msg");
+    if (!ex.view || ex.busy) return;
+    const states = { ...ex.view.library.states, [state]: value };
+    try {
+      await putLibrary({ expressions: ex.view.library.expressions, states });
+      message.textContent = "Saved: the eyes use it at once.";
+      message.className = "msg";
+    } catch (error) {
+      const errors = error.data && Array.isArray(error.data.errors) ? error.data.errors : [error.message];
+      message.textContent = errors.join(" ");
+      message.className = "msg error";
+      if (ex.view) renderStates(); // back to what's saved
+    }
+  }
+
+  function addExpression() {
+    const input = $("eyes-add-name");
+    const message = $("eyes-add-msg");
+    const name = input.value.trim();
+    const fail = (text) => {
+      message.textContent = text;
+      message.className = "msg error";
+    };
+    if (!ex.view) return;
+    if (!NAME_RULE.test(name)) return fail("Use 2 to 20 lowercase letters, a to z.");
+    if (ex.items.some((item) => item.draft.name === name || (item.saved && item.saved.name === name))) {
+      return fail(`There's already an expression called ${name}.`);
+    }
+    if (ex.items.length >= ex.view.limit) return fail(`At most ${ex.view.limit} expressions.`);
+    // It starts as a copy of the look in the editor.
+    const from = selectedItem() || exItem("neutral");
+    const look = from ? clone(from.draft.look) : clone(CarlEyes.ASLEEP);
+    ex.added += 1;
+    const base = { name, hint: "", usable: true, look };
+    const item = { key: `new:${ex.added}`, saved: null, base, draft: clone(base), stash: null };
+    ex.items.push(item);
+    ex.selected = item.key;
+    input.value = "";
+    message.textContent = "Added: give it a hint, shape it, then Save.";
+    message.className = "msg";
+    $("eyes-add-row").hidden = true;
+    $("eyes-add").hidden = false;
+    clearEyesMessages();
+    renderEyes();
+    queuePreview();
+  }
+
+  // ---- Show on robot
+
+  function setPreviewMsg(text, error, robot) {
+    const msg = $("eyes-robot-msg");
+    msg.textContent = text;
+    msg.className = error ? "msg error" : "msg";
+    msg.dataset.robot = robot || "";
+  }
+
+  function previewOn() {
+    preview.on = true;
+    preview.lastSent = -Infinity;
+    $("eyes-robot").checked = true;
+    setPreviewMsg("On: edits show on the robot while CARL is idle.", false);
+    queuePreview();
+  }
+
+  // `stop`: ask the server to put the real look back (not needed when it ended there).
+  function previewOff(message, stop) {
+    if (!preview.on) return;
+    preview.on = false;
+    preview.again = false;
+    if (preview.timer !== null) clearTimeout(preview.timer);
+    preview.timer = null;
+    $("eyes-robot").checked = false;
+    setPreviewMsg(message, false);
+    if (stop) {
+      preview.queue = preview.queue.then(() => api("POST", "/api/expressions/preview/stop").catch(() => {}));
+    }
+  }
+
+  // The page is going away: stop at once, not behind the queue (keepalive: it still goes).
+  function stopPreviewNow() {
+    if (!preview.on) return;
+    preview.on = false;
+    api("POST", "/api/expressions/preview/stop", undefined, { keepalive: true }).catch(() => {});
+  }
+
+  // At most one preview every 100 ms, and one request at a time: the newest edit wins.
+  function queuePreview() {
+    if (!preview.on || preview.timer !== null) return;
+    const wait = PREVIEW_MS - (performance.now() - preview.lastSent);
+    if (wait <= 0) sendPreview();
+    else {
+      preview.timer = setTimeout(() => {
+        preview.timer = null;
+        sendPreview();
+      }, wait);
+    }
+  }
+
+  function sendPreview() {
+    const item = selectedItem();
+    if (!preview.on || !item) return;
+    if (preview.busy) {
+      preview.again = true;
+      return;
+    }
+    preview.busy = true;
+    preview.lastSent = performance.now();
+    const look = clone(item.draft.look);
+    preview.queue = preview.queue.then(async () => {
+      try {
+        await api("POST", "/api/expressions/preview", { look });
+        if (preview.on && $("eyes-robot-msg").className.includes("error")) {
+          setPreviewMsg("On: edits show on the robot while CARL is idle.", false);
+        }
+      } catch (error) {
+        if (!preview.on) return;
+        if (error.status === 409) previewOff(error.message, false);
+        else if (error.data && Array.isArray(error.data.errors)) {
+          setPreviewMsg("Not shown on the robot: fix the values marked below.", true);
+          showEyesErrors(error.data.errors, "look", "Not shown on the robot.");
+        } else setPreviewMsg(error.message, true);
+      } finally {
+        preview.busy = false;
+        if (preview.again) {
+          preview.again = false;
+          queuePreview();
+        }
+      }
+    });
+  }
+
+  // Another page's socket closing, a wake, the 60 s cap: the server ended the preview
+  // and says so with a look that isn't one. Ours if we sent nothing for a second.
+  function eyesLookEvent(event) {
+    if (event.preview !== false || !preview.on) return;
+    if (performance.now() - preview.lastSent > PREVIEW_QUIET_MS) previewOff("Preview ended", false);
+  }
+
+  // A robot came or went: only whether it takes looks; the library isn't reloaded.
+  async function refreshRobotLooks() {
+    if (ex.view === null) return;
+    try {
+      const view = await api("GET", "/api/expressions");
+      ex.view.robot_looks = Boolean(view && view.robot_looks);
+      renderRobotSwitch();
+    } catch (_) {
+      // the next load tries again
+    }
+  }
+
+  $("eyes-robot").addEventListener("change", () => {
+    if ($("eyes-robot").checked) previewOn();
+    else previewOff("", true);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") previewOff("Stopped: the page was hidden.", true);
+  });
+  window.addEventListener("pagehide", stopPreviewNow);
+
+  $("eyes-save").addEventListener("click", saveExpression);
+  $("eyes-revert").addEventListener("click", revertExpression);
+  $("eyes-reset").addEventListener("click", resetExpression);
+  $("eyes-delete").addEventListener("click", deleteExpression);
+  $("eyes-delete").addEventListener("blur", resetDelete);
+  for (const state of EYE_STATES) {
+    const select = $(`eyes-state-${state}`);
+    select.addEventListener("change", () => saveState(state, select.value));
+  }
+  $("eyes-add").addEventListener("click", () => {
+    $("eyes-add").hidden = true;
+    $("eyes-add-row").hidden = false;
+    $("eyes-add-msg").textContent = "";
+    $("eyes-add-name").focus();
+  });
+  $("eyes-add-ok").addEventListener("click", addExpression);
+  $("eyes-add-cancel").addEventListener("click", () => {
+    $("eyes-add-row").hidden = true;
+    $("eyes-add").hidden = false;
+    $("eyes-add-msg").textContent = "";
+  });
+  $("eyes-add-name").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addExpression();
+    } else if (event.key === "Escape") {
+      $("eyes-add-cancel").click();
+    }
+  });
 
   // ---------------------------------------------------------------- start
 

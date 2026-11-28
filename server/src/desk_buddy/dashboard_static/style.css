@@ -85,7 +85,7 @@ code, pre, textarea, input, select { font-family: "Cascadia Mono", Consolas, ui-
 
 /* ------------------------------------------------------------------ tabs */
 
-.tabs { display: flex; gap: 4px; margin: 14px 0; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 14px 0; }
 .tabs button {
   background: none;
   border: 1px solid transparent;
@@ -359,6 +359,62 @@ button[hidden] { display: none; }
 .builder-result .preview { max-height: 240px; }
 .builder-result.failed { color: var(--red); }
 .builder-pages { margin: 4px 0; padding-left: 18px; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------------ eyes */
+/* The grid is on an inner div: on the section it would beat .tab[hidden]. */
+.eyes-layout { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.eyes-list { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow-y: auto; }
+.eyes-list .expr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: none;
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 6px;
+  text-align: left;
+}
+.eyes-list .expr:hover { background: var(--panel-2); }
+.eyes-list .expr[aria-pressed="true"] { background: var(--panel-2); border-color: var(--teal); }
+.thumbs { display: flex; gap: 3px; flex: none; }
+.eye.thumb { width: 30px; height: 30px; box-shadow: 0 0 0 1px #8a7a5c; }
+.expr-name { flex: 1; overflow-wrap: anywhere; }
+.expr-tags { font-size: 12px; color: var(--muted); }
+.dot { color: var(--brass); font-size: 12px; }
+#eyes-add-row[hidden], #eyes-note[hidden] { display: none; }
+#eyes-add-row input { flex: 1; }
+.eyes-states { display: grid; grid-template-columns: minmax(0, 1fr) 140px; gap: 6px 10px; align-items: center; }
+.eyes-big { display: flex; gap: 16px; justify-content: center; margin: 4px 0 10px; }
+.eye.big { width: 180px; height: 180px; box-shadow: 0 0 0 5px #8a7a5c; }
+.switch { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.eye-field {
+  display: grid;
+  grid-template-columns: 140px minmax(100px, 1fr) 84px 90px;
+  gap: 2px 10px;
+  align-items: center;
+  padding: 3px 0;
+}
+.eye-field.wide > :nth-child(2) { grid-column: 2 / -1; }
+/* .msg is also the transcript's row class: no grid, border or padding here. */
+#tab-eyes .msg { display: block; border: 0; padding: 0; margin: 4px 0; }
+#tab-eyes .msg:empty { display: none; }
+.eye-field .msg { grid-column: 2 / -1; font-size: 12px; }
+.eye-field .msg:empty { display: none; }
+.eye-field .range { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.eye-field input[type="range"] { width: 100%; accent-color: var(--teal); }
+.eye-field input[type="color"] { width: 64px; height: 30px; padding: 0; border: 1px solid var(--line); background: var(--bg); }
+.eyes-fields h3 { margin-top: 12px; }
+#eyes-delete.confirm { background: var(--red); color: #2a1210; border-color: var(--red); }
+
+@media (max-width: 800px) {
+  .eyes-layout { grid-template-columns: 1fr; }
+  .eye-field { grid-template-columns: 1fr 84px; }
+  .eye-field .label, .eye-field input[type="range"], .eye-field .msg,
+  .eye-field.wide > :nth-child(2) { grid-column: 1 / -1; }
+  .eye.big { width: 130px; height: 130px; }
+}
 
 @media (max-width: 800px) {
   .builder-inputs { grid-template-columns: 1fr; }

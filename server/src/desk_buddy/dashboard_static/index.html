@@ -33,6 +33,7 @@
   <button type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
   <button type="button" role="tab" data-tab="personality" aria-selected="false">Personality</button>
   <button type="button" role="tab" data-tab="apps" aria-selected="false">Apps</button>
+  <button type="button" role="tab" data-tab="eyes" aria-selected="false">Eyes</button>
 </nav>
 
 <p id="banner" class="banner" hidden></p>
@@ -146,6 +147,59 @@
       </div>
       <ul id="skills" class="app-list" aria-label="Your skills"></ul>
       <p id="skills-empty" class="empty">No skills found.</p>
+    </div>
+  </section>
+
+  <section id="tab-eyes" class="tab" role="tabpanel" hidden>
+    <p class="hint">CARL's eyes, drawn here with the robot's own maths. Each expression's name is also an emotion tag CARL may start a reply with (from the next question); the robot shows a saved change at once.</p>
+    <p id="eyes-note" class="hint skills-note" hidden></p>
+    <div class="eyes-layout">
+      <div class="panel eyes-side">
+        <h2>Expressions</h2>
+        <ul id="eyes-list" class="eyes-list" aria-label="Expressions"></ul>
+        <div class="row">
+          <button type="button" id="eyes-add" class="secondary">Add expression</button>
+          <span id="eyes-count" class="count"></span>
+        </div>
+        <div id="eyes-add-row" class="row" hidden>
+          <input id="eyes-add-name" type="text" maxlength="20" spellcheck="false" autocomplete="off" placeholder="a name, like smug" aria-label="The new expression's name (2 to 20 lowercase letters)">
+          <button type="button" id="eyes-add-ok">Add</button>
+          <button type="button" id="eyes-add-cancel" class="secondary">Cancel</button>
+        </div>
+        <p id="eyes-add-msg" class="msg"></p>
+        <h3>Each state shows</h3>
+        <div class="eyes-states">
+          <label class="label" for="eyes-state-idle">Idle</label>
+          <select id="eyes-state-idle"></select>
+          <label class="label" for="eyes-state-listening">Listening</label>
+          <select id="eyes-state-listening"></select>
+          <label class="label" for="eyes-state-thinking">Thinking</label>
+          <select id="eyes-state-thinking"></select>
+          <label class="label" for="eyes-state-asleep">Asleep (the robot keeps a copy)</label>
+          <select id="eyes-state-asleep"></select>
+        </div>
+        <p id="eyes-states-msg" class="msg"></p>
+      </div>
+      <div class="panel eyes-editor">
+        <h2 id="eyes-title">Editor</h2>
+        <div class="eyes-big" role="img" aria-label="The expression, as the robot draws it">
+          <canvas id="eyes-edit-left" class="eye big" width="240" height="240"></canvas>
+          <canvas id="eyes-edit-right" class="eye big" width="240" height="240"></canvas>
+        </div>
+        <div class="row">
+          <label id="eyes-robot-label" class="switch"><input type="checkbox" id="eyes-robot" disabled> Show on robot</label>
+          <span id="eyes-robot-msg" class="msg"></span>
+        </div>
+        <div id="eyes-fields" class="eyes-fields"></div>
+        <p id="eyes-msg" class="msg" role="status" aria-live="polite"></p>
+        <div class="row">
+          <button type="button" id="eyes-save" disabled>Save</button>
+          <button type="button" id="eyes-revert" class="secondary" disabled>Revert</button>
+          <span class="spacer"></span>
+          <button type="button" id="eyes-reset" class="secondary" hidden>Reset to default</button>
+          <button type="button" id="eyes-delete" class="secondary" hidden>Delete</button>
+        </div>
+      </div>
     </div>
   </section>
 </main>
