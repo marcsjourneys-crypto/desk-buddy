@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
+from desk_buddy.expressions import Look
 from desk_buddy.link import protocol
 from desk_buddy.loop import Mic, Player, State
 
@@ -27,6 +28,8 @@ class Robot(Protocol):
     player: Player
 
     def send(self, item: Any) -> None: ...
+    def send_look(self, look: Look | Mapping[str, Any]) -> bool: ...
+    def send_sleep_look(self, look: Look | Mapping[str, Any]) -> bool: ...
 
 
 class DeviceSwitch:
@@ -52,6 +55,17 @@ class DeviceSwitch:
     def send_emotion(self, name: str) -> None:
         if self.robot is not None:
             self.robot.send(protocol.emotion(name))
+
+    def send_look(self, look: Look | Mapping[str, Any]) -> bool:
+        """To the attached robot (which sends it only if it announced looks). False if
+        nothing was sent. Raises ValueError for a bad look."""
+        robot = self.robot
+        return robot.send_look(look) if robot is not None else False
+
+    def send_sleep_look(self, look: Look | Mapping[str, Any]) -> bool:
+        """As send_look(), for the look the robot shows with no link."""
+        robot = self.robot
+        return robot.send_sleep_look(look) if robot is not None else False
 
 
 class SwitchedMic:

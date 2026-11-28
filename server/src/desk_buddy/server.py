@@ -214,7 +214,9 @@ def create_app(
             failed(ip)
             return
         throttle.succeeded(ip)
-        link = RobotLink(ws, asyncio.get_running_loop(), hello.data["fw_version"])
+        link = RobotLink(
+            ws, asyncio.get_running_loop(), hello.data["fw_version"], hello.data["looks"]
+        )
         # Queue welcome and state before attaching, so no state or emotion from the
         # orchestrator can reach the robot ahead of them.
         link.send(protocol.welcome())

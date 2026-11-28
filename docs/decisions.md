@@ -385,3 +385,10 @@ Design: `docs/plans/2026-11-27-recipe-skills-design.md`; plan: `docs/plans/2026-
 - **Removed, not kept behind a setting:** `sandbox.py`, `skill_broker.py`'s pipe side, `skill_check.py`, the runner's built path and their live tests; the pending registry deny-entry decision went with them. The fetch rules moved unchanged into `skill_fetch.py`. The spike stays in `docs/spikes/` as history. A leftover `"built": true` skill shows as invalid ("rebuild this skill in the Build a skill panel"). The old sandbox's files (`%LOCALAPPDATA%\desk-buddy\sandbox-python` and the `DeskBuddy.Skills` profile) stay on the PC unless the user removes them (`server/README.md`).
 - **The interpreter's own safety:** templates are parsed by a small scanner of our own and filled in one pass (never `str.format`, `string.Template` or eval), so a fetched value can't expand a placeholder or a key; the scheme and host are literal and on the card, and every filled-in value is percent-encoded; keys go only to their own site over https and are scrubbed from everything that comes back; feeds with a DOCTYPE or ENTITY are refused; it never raises into the runner.
 - **The builder no longer needs a sandbox self-test,** but still needs uv: CARL only makes its skill runner when `uv.exe` is found (the plan expected that condition to go too; kept, since without a runner no skill runs).
+
+## 2026-11-28 — Looks on the robot link (M9)
+
+Plan: `docs/plans/2026-11-28-m9-expressions.md`, Task 3.
+
+- **A robot opts in to looks with `"looks": 1` in its hello; the server then sends `look` and `sleep_look` as numbers** (checked by `expressions.check_look` before sending) — the server holds the expression library, so the robot only draws · a version number per message, or sending looks to every robot (an older firmware would just ignore them, but there's no reason to send it a stream it can't use). `state` and `emotion` still go to every robot, so an older robot keeps working unchanged.
+- **The reserved servo message is renamed from `look` to `pose`** — `look` now means the eyes' look; nothing used the servo one yet (the servos aren't wired).

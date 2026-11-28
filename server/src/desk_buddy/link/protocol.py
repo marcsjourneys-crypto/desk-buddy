@@ -7,10 +7,12 @@ ProtocolError, and error messages never include field values (the token must not
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from desk_buddy.audio import SAMPLE_RATE
+from desk_buddy.expressions import Look, check_look
 
 MAX_TOKEN_CHARS = 256
 BUTTON_ACTIONS = ("down", "up")
@@ -58,7 +60,11 @@ def parse(text: str) -> Message:
         if not isinstance(fw, str):
             raise ProtocolError("fw_version must be a string")
         fw = fw[:64].encode("utf-8", "replace").decode()
-        return Message(kind, {"token": token, "fw_version": fw})
+        # Never an error: an older robot sends no looks. Only a real int counts (not a
+        # bool, a float or "1"), and anything from 1 up means 1.
+        looks = obj.get("looks")
+        looks = 1 if type(looks) is int and looks >= 1 else 0
+        return Message(kind, {"token": token, "fw_version": fw, "looks": looks})
     if kind == "button":
         action = obj.get("action")
         if action not in BUTTON_ACTIONS:
@@ -120,3 +126,22 @@ def wake_config(enabled: bool, threshold: float | None = None) -> dict[str, Any]
         raise ValueError(f"threshold must be from {WAKE_THRESHOLD_MIN} to {WAKE_THRESHOLD_MAX}")
     msg["threshold"] = float(threshold)
     return msg
+
+
+def _checked_look(kind: str, look: Look | Mapping[str, Any]) -> dict[str, Any]:
+    raw = look.to_json() if isinstance(look, Look) else look
+    checked, errors = check_look(raw)
+    if checked is None:
+        raise ValueError(f"{kind}: {' '.join(errors)}")
+    return {"type": kind, **checked.to_json()}
+
+
+def look(look: Look | Mapping[str, Any]) -> dict[str, Any]:
+    """The look to show now (only for a robot whose hello said "looks": 1). Checked by
+    expressions.check_look; raises ValueError for a bad look (never sent)."""
+    return _checked_look("look", look)
+
+
+def sleep_look(look: Look | Mapping[str, Any]) -> dict[str, Any]:
+    """The look the robot shows with no link (it keeps it in NVS). Checked like look()."""
+    return _checked_look("sleep_look", look)

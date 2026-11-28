@@ -3,6 +3,7 @@ a real server on 127.0.0.1 with fake audio devices and a fake key."""
 
 import asyncio
 import contextlib
+import json
 import socket
 import threading
 import time
@@ -10,6 +11,7 @@ import time
 import pytest
 
 import desk_buddy.fake_robot as fake_robot
+from desk_buddy import expressions
 from desk_buddy.config import Settings
 from desk_buddy.fake_robot import FakeRobot, Playback, close_reason, handle_frame, robot_url
 from desk_buddy.link.switch import DeviceSwitch
@@ -17,6 +19,8 @@ from desk_buddy.loop import State
 from desk_buddy.server import CLOSE_BAD_TOKEN, CLOSE_REPLACED, create_app, start_server
 
 TOKEN = "t" * 20
+HAPPY = expressions.BUILTINS[1].look
+ASLEEP = expressions.default_library().look("asleep")
 
 
 def test_robot_url_uses_loopback_for_wildcard_host():
@@ -235,6 +239,80 @@ def test_handle_frame(caplog):
     assert "Robot state: thinking" in caplog.text
     assert "Robot emotion: happy" in caplog.text
     assert "Wake word: True, threshold 0.97" in caplog.text
+
+
+def test_handle_frame_logs_looks(caplog):
+    caplog.set_level("INFO")
+    playback = RecordingPlayback()
+    handle_frame({"type": "look", **HAPPY.to_json()}, playback)
+    handle_frame({"type": "sleep_look", **ASLEEP.to_json()}, playback)
+    assert "Robot look: shape #2ee6e6" in caplog.text
+    assert "Robot sleep look: shape #2ee6e6" in caplog.text
+    assert playback.fed == [] and playback.stops == 0
+
+
+class FramesConnection:
+    def __init__(self, frames):
+        self.frames, self.sent = list(frames), []
+
+    async def recv(self):
+        return self.frames.pop(0)
+
+    async def send(self, text):
+        self.sent.append(json.loads(text))
+
+
+def test_the_hello_announces_looks_unless_told_not_to():
+    robot = FakeRobot("ws://unused", TOKEN)
+    robot.ws = FramesConnection([])
+    asyncio.run(robot.send_hello())
+    assert robot.ws.sent == [
+        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1}
+    ]
+    old = FakeRobot("ws://unused", TOKEN, looks=False)
+    old.ws = FramesConnection([])
+    asyncio.run(old.send_hello())
+    assert old.ws.sent == [{"type": "hello", "token": TOKEN, "fw_version": "fake-robot"}]
+
+
+def test_the_fake_robot_keeps_the_last_look_of_each_kind():
+    look = {"type": "look", **HAPPY.to_json()}
+    later = {"type": "look", **expressions.BUILTINS[2].look.to_json()}
+    sleep = {"type": "sleep_look", **ASLEEP.to_json()}
+    robot = FakeRobot("ws://unused", TOKEN)
+    assert robot.last_look is None and robot.last_sleep_look is None
+    robot.ws = FramesConnection([json.dumps(f) for f in (look, sleep, later)])
+
+    async def run():
+        return [await robot.recv() for _ in range(3)]
+
+    assert asyncio.run(run()) == [look, sleep, later]
+    assert robot.last_look == later
+    assert robot.last_sleep_look == sleep
+
+
+def test_looks_reach_the_fake_robot_through_a_real_server():
+    async def run():
+        switch = DeviceSwitch(object(), object())
+        app = create_app(
+            token=TOKEN, switch=switch, events=asyncio.Queue(), current_state=lambda: "idle"
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert switch.robot.looks == 1
+            assert switch.send_look(HAPPY) is True
+            assert switch.send_sleep_look(ASLEEP) is True
+            await robot.recv_until("sleep_look")
+            assert robot.last_look == {"type": "look", **HAPPY.to_json()}
+            assert robot.last_sleep_look == {"type": "sleep_look", **ASLEEP.to_json()}
+            await robot.close()
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    asyncio.run(run())
 
 
 def test_main_without_token_is_a_clear_error(monkeypatch, capsys):

@@ -40,15 +40,28 @@ _WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 
 
 class FakeRobot:
-    def __init__(self, url: str, token: str, fw_version: str = "fake-robot") -> None:
+    def __init__(
+        self, url: str, token: str, fw_version: str = "fake-robot", *, looks: bool = True
+    ) -> None:
+        """`looks` False acts like an older robot: its hello leaves "looks" out."""
         self.url, self.token, self.fw_version = url, token, fw_version
+        self.looks = looks
         self.ws: ClientConnection | None = None
         self.close_code: int | None = None
+        # The last look and sleep_look received, as sent (for tests).
+        self.last_look: dict[str, Any] | None = None
+        self.last_sleep_look: dict[str, Any] | None = None
 
     async def connect(self, *, hello: bool = True) -> None:
         self.ws = await connect(self.url, max_size=2**16)
         if hello:
-            await self.send({"type": "hello", "token": self.token, "fw_version": self.fw_version})
+            await self.send_hello()
+
+    async def send_hello(self) -> None:
+        msg: dict[str, Any] = {"type": "hello", "token": self.token, "fw_version": self.fw_version}
+        if self.looks:
+            msg["looks"] = 1
+        await self.send(msg)
 
     async def send(self, msg: dict[str, Any]) -> None:
         await self.ws.send(json.dumps(msg))
@@ -99,9 +112,16 @@ class FakeRobot:
             if isinstance(frame, bytes):
                 return frame
             try:
-                return json.loads(frame)
+                msg = json.loads(frame)
             except ValueError:
                 log.warning("Ignored a bad frame from CARL (not JSON)")
+                continue
+            if isinstance(msg, dict):
+                if msg.get("type") == "look":
+                    self.last_look = msg
+                elif msg.get("type") == "sleep_look":
+                    self.last_sleep_look = msg
+            return msg
 
     async def recv_until(self, kind: str, timeout: float = 5.0) -> list[Any]:
         """Frames up to and including the first {"type": kind}. Raises if closed first."""
@@ -160,6 +180,10 @@ def handle_frame(frame: dict[str, Any] | bytes, playback: _Playback) -> None:
         log.info("CARL says welcome")
     elif kind == "wake_config":
         log.info("Wake word: %s, threshold %s", frame.get("enabled"), frame.get("threshold"))
+    elif kind == "look":
+        log.info("Robot look: %s %s", frame.get("kind"), frame.get("color"))
+    elif kind == "sleep_look":
+        log.info("Robot sleep look: %s %s", frame.get("kind"), frame.get("color"))
     else:
         log.debug("Frame %s", kind)
 

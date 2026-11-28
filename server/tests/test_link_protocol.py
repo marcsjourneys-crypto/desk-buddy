@@ -1,5 +1,9 @@
+import json
+
 import pytest
 
+from desk_buddy import expressions
+from desk_buddy.expressions import PARAM_FIELDS
 from desk_buddy.link import protocol
 from desk_buddy.link.protocol import ProtocolError, parse
 
@@ -7,8 +11,7 @@ from desk_buddy.link.protocol import ProtocolError, parse
 def test_hello():
     msg = parse('{"type": "hello", "token": "t", "fw_version": "0.1"}')
     assert msg.type == "hello"
-    assert msg.data["token"] == "t"
-    assert msg.data["fw_version"] == "0.1"
+    assert msg.data == {"token": "t", "fw_version": "0.1", "looks": 0}
 
 
 def test_hello_fw_version_is_optional():
@@ -141,3 +144,105 @@ def test_wake_config(enabled, threshold):
 def test_wake_config_refuses_bad_values(enabled, threshold):
     with pytest.raises(ValueError):
         protocol.wake_config(enabled, threshold)
+
+
+# --- looks (M9) ---
+
+
+def test_hello_without_looks_means_0():
+    assert parse('{"type": "hello", "token": "t"}').data["looks"] == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "looks"),
+    [
+        ("1", 1),
+        ("2", 1),
+        ("1" + "0" * 400, 1),  # a huge int still just means 1
+        ("0", 0),
+        ("-1", 0),
+        ('"1"', 0),  # a string
+        ("true", 0),  # a bool is an int in Python, but not here
+        ("false", 0),
+        ("1.0", 0),  # a float isn't an int
+        ("null", 0),
+        ("[1]", 0),
+    ],
+)
+def test_hello_looks(value, looks):
+    msg = parse('{"type": "hello", "token": "t", "looks": ' + value + "}")
+    assert msg.data["looks"] == looks
+    assert type(msg.data["looks"]) is int
+
+
+def shape_json(**over):
+    look = {
+        "kind": "shape",
+        "color": "#2EE6E6",
+        "ms": 300,
+        "blinks": True,
+        "left": {name: 0 for name in PARAM_FIELDS} | {"radius": 70, "thickness": 14},
+        "right": None,
+    }
+    return look | over
+
+
+def test_look_from_a_dict_is_checked_and_normalised():
+    msg = protocol.look(shape_json())
+    assert msg["type"] == "look"
+    assert msg["kind"] == "shape"
+    assert msg["color"] == "#2ee6e6"  # lowercased by check_look
+    assert msg["left"]["radius"] == 70 and msg["right"] is None
+    assert set(msg) == {"type", "kind", "color", "ms", "blinks", "left", "right"}
+
+
+def test_look_and_sleep_look_from_a_look_object():
+    look = expressions.BUILTINS[1].look  # happy
+    assert protocol.look(look) == {"type": "look", **look.to_json()}
+    asleep = expressions.default_library().look("asleep")
+    assert protocol.sleep_look(asleep) == {"type": "sleep_look", **asleep.to_json()}
+
+
+def test_an_animation_look():
+    look = {"kind": "thinking", "color": "#ff0000", "anim": {"size": 1, "speed": 2, "detail": 0.5}}
+    assert protocol.look(look) == {"type": "look", **look}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "shape",
+        {},
+        {"kind": "wobble", "color": "#2ee6e6"},
+        shape_json(ms=2001),
+        shape_json(color="cyan"),
+        shape_json(blinks=1),
+        shape_json(extra=1),
+        shape_json(left={name: 0 for name in PARAM_FIELDS} | {"radius": 91, "thickness": 14}),
+        shape_json(anim={"size": 1, "speed": 1, "detail": 1}),
+        {"kind": "thinking", "color": "#2ee6e6"},  # no anim
+        {"kind": "thinking", "color": "#2ee6e6", "anim": {"size": 1, "speed": 1, "detail": 9}},
+    ],
+)
+@pytest.mark.parametrize("builder", [protocol.look, protocol.sleep_look])
+def test_look_builders_refuse_bad_looks(builder, bad):
+    with pytest.raises(ValueError):
+        builder(bad)
+
+
+def test_the_largest_look_fits_in_1_kb():
+    """Both eyes, every value at an extreme with 4 decimals: the longest numbers JSON can
+    carry after check_look's rounding (the robot's JsonDocument reads up to 1 KB)."""
+    eye = {}
+    for name in PARAM_FIELDS:
+        lo, _hi = expressions.RANGES[name]
+        # The most characters: the negative end (or 0.9999 when it can't be negative),
+        # with 4 decimals and the most integer digits.
+        eye[name] = lo + 0.0001 if lo < 0 else expressions.RANGES[name][1] - 0.0001
+    look = shape_json(color="#ABCDEF", ms=2000, blinks=False, left=eye, right=dict(eye))
+    for builder in (protocol.look, protocol.sleep_look):
+        msg = builder(look)
+        assert msg["right"] is not None
+        encoded = json.dumps(msg).encode()
+        assert len(encoded) < 1024, len(encoded)

@@ -1,3 +1,9 @@
+import asyncio
+
+import pytest
+
+from desk_buddy import expressions
+from desk_buddy.link.robot import RobotLink
 from desk_buddy.link.switch import DeviceSwitch
 from desk_buddy.loop import State
 
@@ -142,3 +148,81 @@ def test_state_and_emotion_go_to_the_robot_only_when_attached():
         {"type": "state", "name": "thinking"},
         {"type": "emotion", "name": "happy"},
     ]
+
+
+HAPPY = expressions.BUILTINS[1].look
+ASLEEP = expressions.default_library().look("asleep")
+
+
+class LookRobot(Robot):
+    """A robot double that records the looks it is asked to send."""
+
+    def __init__(self, result=True):
+        super().__init__()
+        self.looks, self.result = [], result
+
+    def send_look(self, look):
+        self.looks.append(("look", look))
+        return self.result
+
+    def send_sleep_look(self, look):
+        self.looks.append(("sleep_look", look))
+        return self.result
+
+
+def test_looks_without_a_robot_do_nothing():
+    switch, _, _ = make()
+    assert switch.send_look(HAPPY) is False
+    assert switch.send_sleep_look(ASLEEP) is False
+
+
+def test_looks_pass_through_to_the_attached_robot():
+    switch, _, _ = make()
+    robot = LookRobot()
+    switch.attach(robot)
+    assert switch.send_look(HAPPY) is True
+    assert switch.send_sleep_look(ASLEEP) is True
+    assert robot.looks == [("look", HAPPY), ("sleep_look", ASLEEP)]
+    switch.detach(robot)
+    assert switch.send_look(HAPPY) is False
+    assert len(robot.looks) == 2
+
+
+def test_a_robot_that_declines_a_look_is_reported():
+    switch, _, _ = make()
+    switch.attach(LookRobot(result=False))
+    assert switch.send_look(HAPPY) is False
+    assert switch.send_sleep_look(ASLEEP) is False
+
+
+class FakeWebSocket:
+    def __init__(self):
+        self.sent = []
+
+    async def send_json(self, data):
+        self.sent.append(data)
+
+    async def send_bytes(self, data):
+        self.sent.append(data)
+
+    async def close(self, code=1000):
+        pass
+
+
+@pytest.mark.parametrize(("looks", "expected"), [(0, []), (1, ["look", "sleep_look"])])
+def test_a_real_link_gets_looks_only_if_it_announced_them(looks, expected):
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), looks=looks)
+        sender = asyncio.create_task(link.run_sender())
+        switch, _, _ = make()
+        switch.attach(link)
+        switch.send_look(HAPPY)
+        switch.send_sleep_look(ASLEEP)
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert [m["type"] for m in ws.sent] == expected

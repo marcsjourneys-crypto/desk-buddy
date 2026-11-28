@@ -7,12 +7,13 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fastapi import WebSocketDisconnect
 
 from desk_buddy.audio import BYTES_PER_SECOND, PcmBuffer
+from desk_buddy.expressions import Look
 from desk_buddy.link import protocol
 
 log = logging.getLogger(__name__)
@@ -159,11 +160,18 @@ class RobotLink:
     """One connected robot. All sends go through one outbox and one sender task, so frames
     keep their order and never interleave."""
 
-    def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, fw_version: str = "") -> None:
+    def __init__(
+        self,
+        ws: Any,
+        loop: asyncio.AbstractEventLoop,
+        fw_version: str = "",
+        looks: int = 0,
+    ) -> None:
         self._ws = ws
         self._loop = loop
         self._outbox: asyncio.Queue[Any] = asyncio.Queue()
         self.fw_version = fw_version
+        self.looks = looks  # from the hello: 1 if the robot takes look and sleep_look
         self.closed = False
         self.mic = RobotMic()
         self.player = RobotPlayer(self.send)
@@ -185,6 +193,22 @@ class RobotLink:
         the robot's own) until it restarts. Raises ValueError for a bad value, before
         anything is sent."""
         self.send(protocol.wake_config(enabled, threshold))
+
+    def send_look(self, look: Look | Mapping[str, Any]) -> bool:
+        """Show this look now. False (nothing sent) for a robot that didn't announce
+        looks: it keeps its own state and emotion looks. Raises ValueError for a bad
+        look, before anything is sent."""
+        if self.looks < 1:
+            return False
+        self.send(protocol.look(look))
+        return True
+
+    def send_sleep_look(self, look: Look | Mapping[str, Any]) -> bool:
+        """The look to show with no link (the robot saves it). As send_look()."""
+        if self.looks < 1:
+            return False
+        self.send(protocol.sleep_look(look))
+        return True
 
     def _enqueue(self, item: Any) -> None:
         """On the event loop. A full outbox means the robot stopped reading: close the link

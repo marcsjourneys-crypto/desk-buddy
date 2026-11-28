@@ -19,10 +19,11 @@ Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-2
 1. The robot opens the WebSocket.
 2. Within **5 s**, its first frame must be a `hello` text frame:
    ```json
-   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6"}
+   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6", "looks": 1}
    ```
    - `token`: the same value as `ROBOT_TOKEN` in the server's `.env` (at least 16 characters, at most 256). It is compared in constant time and never logged. The firmware also refuses tokens with spaces, quotes or backslashes.
    - `fw_version`: optional, any string. The server keeps the first 64 characters for its log.
+   - `looks`: optional. `1` means the robot takes [`look` and `sleep_look`](#looks). Only a JSON integer counts: any integer of 1 or more means 1, and anything else (missing, `0`, `true`, `1.0`, `"1"`) means 0. It's never an error.
 3. The server replies `welcome`, then `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`), then the current `state`:
    ```json
    {"type": "welcome"}
@@ -52,7 +53,7 @@ If `ROBOT_TOKEN` is blank, the server doesn't listen at all and logs `Robot link
 
 | Message | Example | Notes |
 |---|---|---|
-| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6"}` | First frame only. A later `hello` is logged and ignored. |
+| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6", "looks": 1}` | First frame only. A later `hello` is logged and ignored. `looks` is optional (see [Connecting](#connecting)). |
 | `button` | `{"type": "button", "action": "down"}` / `{"type": "button", "action": "up"}` | **Optional** push-to-talk on the robot (the M6 robot has none; the PC key does this). Down starts a recording; up ends it and starts the turn. Down while CARL is thinking or speaking interrupts it. Rate-limited (see [Hardening](#hardening)). |
 | `touch` | `{"type": "touch"}` | The head touch pad. Logged only (not used yet). |
 | `stats` | `{"type": "stats", "data": {"rssi": -58, "heap": 123456}}` | Free-form diagnostics. `data` must be an object; it is logged at debug level. |
@@ -90,12 +91,36 @@ After a reply to a question that started with the wake word (or with a follow-up
 | `audio_start` | `{"type": "audio_start", "rate": 16000}` | One sentence of speech follows as binary frames. |
 | `audio_end` | `{"type": "audio_end"}` | The sentence's audio is complete; play out what is buffered. |
 | `audio_stop` | `{"type": "audio_stop"}` | Interrupted: drop everything buffered and stop playing now. |
-| `look` | `{"type": "look", "pan": 20, "tilt": -5, "speed": 0.5}` | **Reserved** for the servos (not wired yet). |
+| `look` | `{"type": "look", "kind": "shape", "color": "#2ee6e6", …}` | The eyes' look to show now, as numbers (see [Looks](#looks)). Only to a robot whose `hello` said `"looks": 1`. |
+| `sleep_look` | `{"type": "sleep_look", "kind": "shape", …}` | The look to show with no link; the robot keeps it (NVS). Same fields as `look`, and the same rule. |
+| `pose` | `{"type": "pose", "pan": 20, "tilt": -5, "speed": 0.5}` | **Reserved** for the servos (not wired yet). Called `look` before M9, which gave that name to the eyes. |
 | `led` | `{"type": "led", "mode": "pulse"}` | **Reserved** for the antenna LED (not wired yet). |
 | `volume` | `{"type": "volume", "level": 70}` | **Reserved.** |
 | `wake_config` | `{"type": "wake_config", "enabled": true, "threshold": 0.97}` | The wake word on or off, and optionally its detection threshold (a number from 0.5 to 0.99). Both fields are optional for the robot; the server always sends `enabled` and leaves `threshold` out when `WAKE_THRESHOLD` is blank, so the robot keeps whatever it has. A threshold the server sent earlier stays in force until the robot restarts: blanking `WAKE_THRESHOLD` brings back the robot's own (NVS) threshold only after a robot restart. Sent right after `welcome`, and again at once when either setting changes on the dashboard. It overrides the robot's own NVS settings until the robot restarts. With `WAKE_WORD` off the server also ignores any `wake` that still arrives. |
 
 The robot should ignore any message type it doesn't know, so new ones can be added without breaking old firmware.
+
+### Looks
+
+Since M9 the server holds CARL's expression library (the dashboard's Eyes tab) and works out which look the eyes should show; a robot that announces `"looks": 1` just draws the numbers it gets. The fields, as `expressions.py` (`check_look`, `RANGES`) checks them before anything is sent:
+
+```json
+{"type": "look", "kind": "shape", "color": "#2ee6e6", "ms": 300, "blinks": true,
+ "left":  {"upper": -1, "lower": 1, "radius": 70, "thickness": 14, "gaze_x": 0, "gaze_y": 0,
+           "tilt": 0, "fill": 0, "cut": 0, "cut_x": 0, "cut_y": 0},
+ "right": null}
+{"type": "look", "kind": "thinking", "color": "#2ee6e6",
+ "anim": {"size": 1, "speed": 1, "detail": 0.55}}
+```
+
+- **`kind`:** `shape`, or one of the animations `thinking`, `surprised`, `excited`.
+- **`color`:** `#rrggbb`, lowercase.
+- **A shape** has `ms` (the blend time, a whole number 0–2000), `blinks` (true or false), `left` (one eye, the firmware's `eye::Params`) and `right` (`null`: the right eye mirrors `left`; or a full set of its own, used as it is, not mirrored again).
+- **Each eye:** `upper`, `lower` −1..1; `radius` 20..90; `thickness` 2..30; `gaze_x`, `gaze_y` −60..60; `tilt` −0.8..0.8; `fill`, `cut` 0..1; `cut_x`, `cut_y` −1..1.
+- **An animation** has only `anim`: `size` 0.5..1.25, `speed` 0.25..3, and `detail`, which depends on the kind: the thinking gap in radians, 0.2..1.2 (default 0.55); the surprised ray length in px, 4..30 (default 14); the excited pinch, 1.2..3.5 (default 2.2).
+- Every value is a real number (never a bool, NaN or infinity), rounded to 4 decimals; unknown keys are never sent. The largest legal message is about 500 bytes, well under the robot's 1 KB.
+
+**Compatibility.** An older robot (no `looks` in its hello) gets no `look` or `sleep_look` and keeps choosing its own looks from `state` and `emotion`. `state` and `emotion` are still sent to every robot, so the firmware keeps using them for everything that isn't a look (it streams its mic while the state is `listening`, for one).
 
 A typical turn, as the robot sees it:
 

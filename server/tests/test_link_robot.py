@@ -2,8 +2,10 @@ import asyncio
 import logging
 import threading
 
+import pytest
 from fastapi import WebSocketDisconnect
 
+from desk_buddy import expressions
 from desk_buddy.audio import BYTES_PER_SECOND, CHUNK_BYTES
 from desk_buddy.link.robot import ROBOT_CHUNK_BYTES, RobotLink, RobotMic, RobotPlayer
 
@@ -309,3 +311,73 @@ def test_a_send_to_a_disconnected_robot_is_not_a_warning(caplog):
     assert link.closed
     robot_logs = [r for r in caplog.records if r.name.startswith("desk_buddy")]
     assert robot_logs and all(r.levelno == logging.DEBUG for r in robot_logs)
+
+
+# --- looks (M9) ---
+
+HAPPY = expressions.BUILTINS[1].look
+ASLEEP = expressions.default_library().look("asleep")
+
+
+def sent_by(looks, *sends):
+    """What a link with this `looks` value puts on the socket for each send, and what
+    each send returned."""
+    ws = FakeWebSocket()
+
+    async def run():
+        kw = {} if looks is None else {"looks": looks}
+        link = RobotLink(ws, asyncio.get_running_loop(), "1.0", **kw)
+        sender = asyncio.create_task(link.run_sender())
+        results = [send(link) for send in sends]
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+        return link, results
+
+    link, results = asyncio.run(run())
+    return link, ws.sent, results
+
+
+def test_a_link_has_no_looks_by_default():
+    link, sent, results = sent_by(
+        None, lambda link: link.send_look(HAPPY), lambda link: link.send_sleep_look(ASLEEP)
+    )
+    assert link.looks == 0
+    assert sent == [] and results == [False, False]
+
+
+def test_a_link_without_looks_sends_none():
+    _link, sent, results = sent_by(
+        0, lambda link: link.send_look(HAPPY), lambda link: link.send_sleep_look(ASLEEP)
+    )
+    assert sent == [] and results == [False, False]
+
+
+def test_a_link_with_looks_sends_both():
+    link, sent, results = sent_by(
+        1, lambda link: link.send_look(HAPPY), lambda link: link.send_sleep_look(ASLEEP)
+    )
+    assert link.looks == 1
+    assert results == [True, True]
+    assert sent == [
+        {"type": "look", **HAPPY.to_json()},
+        {"type": "sleep_look", **ASLEEP.to_json()},
+    ]
+
+
+def test_a_bad_look_raises_before_anything_is_sent():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), looks=1)
+        sender = asyncio.create_task(link.run_sender())
+        with pytest.raises(ValueError):
+            link.send_look({"kind": "shape"})
+        with pytest.raises(ValueError):
+            link.send_sleep_look({"kind": "shape"})
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert ws.sent == []

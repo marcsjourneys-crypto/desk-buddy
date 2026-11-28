@@ -83,6 +83,20 @@ def test_good_hello_gets_welcome_and_state():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("announce", "looks"), [(True, 1), (False, 0)])
+def test_the_hello_looks_value_reaches_the_link(announce, looks):
+    async def run():
+        async with running() as (url, switch, events):
+            robot = FakeRobot(url, TOKEN, looks=announce)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert isinstance(switch.robot, RobotLink)
+            assert switch.robot.looks == looks
+            await robot.close()
+
+    asyncio.run(run())
+
+
 def test_on_connect_runs_after_the_reset_is_queued():
     async def run():
         switch = DeviceSwitch(NullMic(), NullPlayer())
