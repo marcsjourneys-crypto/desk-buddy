@@ -53,7 +53,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from desk_buddy import recipe as recipes
-from desk_buddy.skill_fetch import Fetcher, FetchSession
+from desk_buddy.skill_fetch import MIN_SCRUBBED_KEY, Fetcher, FetchSession
 from desk_buddy.skills_store import (
     ENTRY,
     SECRETS_FILE,
@@ -425,7 +425,12 @@ def read_keys(
     if bad:
         lines = ", ".join(str(n) for n in bad[:5])
         logger.warning("Skills: %s .env line(s) %s aren't NAME=value (ignored)", slug, lines)
-    return values
+    # A value this short can't be scrubbed or tracked to its own site (FetchSession
+    # ignores it), so it counts as no key saved at all: never sent anywhere.
+    short = sorted(n for n, v in values.items() if v and len(v) < MIN_SCRUBBED_KEY)
+    if short:
+        logger.warning("Skills: %s key(s) %s too short; not used", slug, ", ".join(short))
+    return {n: v for n, v in values.items() if n not in short}
 
 
 # --- a recipe skill's checks ---

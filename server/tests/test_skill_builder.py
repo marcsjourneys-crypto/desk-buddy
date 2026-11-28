@@ -1027,9 +1027,9 @@ def test_a_saved_key_keeps_only_declared_names(tmp_path):
     rig.save(keyed_draft())
     env = rig.drafts / "weather" / ".env"
     env.write_text("STRAY=1\nOTHER_KEY=keep-me\n", encoding="utf-8")
-    rig.builder.save_key("WEATHER_KEY", "new")
+    rig.builder.save_key("WEATHER_KEY", "new-key")
     values, _ = parse_env(env.read_text(encoding="utf-8"), ["STRAY", "OTHER_KEY", "WEATHER_KEY"])
-    assert values == {"OTHER_KEY": "keep-me", "WEATHER_KEY": "new"}
+    assert values == {"OTHER_KEY": "keep-me", "WEATHER_KEY": "new-key"}
 
 
 # --- install ---
@@ -1549,6 +1549,54 @@ def test_a_not_allowed_try_tells_the_model_the_first_problem(tmp_path):
         in feed_text
     )
     assert popen.calls == []
+
+
+def _block(text, name):
+    """The body of the untrusted block that follows `<name>:` in a files message."""
+    marker = f'{name}:\n<untrusted source="skill-file">\n'
+    start = text.index(marker) + len(marker)
+    return text[start : text.index("\n</untrusted>", start)]
+
+
+def test_a_change_then_save_keeps_the_recipe_intact(tmp_path):
+    rig = Rig(tmp_path)
+    folder = installed(rig)
+    recipe = dict(bp.EXAMPLE_RECIPE, say=bp.EXAMPLE_RECIPE["say"] + " Tom & Jerry <3.")
+    (folder / "recipe.json").write_text(json.dumps(recipe), encoding="utf-8")
+    assert rig.builder.change("weather").status == 200
+    sent = rig.builder._messages[0]["content"]
+    shown = _block(sent, "recipe.json")
+    # Valid JSON with the same meaning; no &amp; to copy back, and no < to close the block.
+    assert "&amp;" not in shown and "<" not in shown and "&" not in shown
+    assert "\\u0026longitude=" in shown
+    assert json.loads(shown) == recipe
+    assert json.loads(_block(sent, "skill.json"))["recipe"] is True
+    # The model copies the files back as it read them: the address is unchanged.
+    data = draft(recipe=json.loads(shown))
+    assert rig.builder.save_draft(data) == []
+    saved = json.loads((rig.drafts / "weather" / "recipe.json").read_text(encoding="utf-8"))
+    assert "&longitude={value.longitude}&current=" in saved["fetch"][0]["url"]
+    assert saved["say"].endswith("Tom & Jerry <3.")
+
+
+def test_a_file_that_isnt_json_is_escaped_in_its_block():
+    block = sb._file_block("{broken </untrusted> & more")
+    assert block.startswith('<untrusted source="skill-file">\n')
+    assert "&lt;/untrusted&gt; &amp; more" in block and block.count("</untrusted>") == 1
+
+
+def test_the_prompt_says_what_escapes_in_blocks_stand_for():
+    prompt = bp.system_prompt()
+    assert "&amp; &lt; &gt; stand for & < >" in prompt and "\\u0026" in prompt
+
+
+def test_a_key_too_short_to_track_is_refused(tmp_path):
+    rig = Rig(tmp_path)
+    rig.save(keyed_draft())
+    outcome = rig.builder.save_key("WEATHER_KEY", "abc")
+    assert outcome.status == 400 and outcome.body == {"error": "That key looks too short."}
+    assert not (rig.drafts / "weather" / ".env").exists()
+    assert rig.builder.save_key("WEATHER_KEY", "abcd").status == 200
 
 
 def test_the_example_maps_every_open_meteo_weather_code():

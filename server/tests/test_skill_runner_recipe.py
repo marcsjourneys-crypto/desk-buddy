@@ -295,6 +295,20 @@ def test_a_not_allowed_run_carries_its_first_problem_scrubbed(tmp_path):
     assert PLANTED not in repr(result)
 
 
+def test_a_key_too_short_to_track_counts_as_no_key(tmp_path, caplog):
+    folder = write_recipe_skill(tmp_path / "skills", env=f"{KEY_NAME}=abc\n")
+    skill = inspect_skill(folder)
+    caplog.set_level(logging.WARNING)
+    assert read_keys(folder, skill.manifest, slug="weather") == {}
+    assert "too short" in caplog.text and "abc" not in caplog.text.replace(KEY_NAME, "")
+    fetcher = weather_fetcher()
+    result = make_runner(tmp_path, fetcher).run(skill, {})
+    assert result.summary == recipes.NO_KEY and fetcher.sent == []
+    # Four characters are enough.
+    (folder / ".env").write_text(f"{KEY_NAME}=abcd\n", encoding="utf-8")
+    assert read_keys(folder, skill.manifest) == {KEY_NAME: "abcd"}
+
+
 def test_run_draft_runs_a_recipe(tmp_path):
     popen = FakePopen()
     fetcher = weather_fetcher()

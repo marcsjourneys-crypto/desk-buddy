@@ -58,6 +58,7 @@ from desk_buddy.recipe import (
     load_recipe,
     parse_template,
 )
+from desk_buddy.skill_fetch import MIN_SCRUBBED_KEY
 from desk_buddy.skills_setup import NO_FOLDER, NO_UV, Outcome
 from desk_buddy.skills_setup import approve as approve_skill
 from desk_buddy.skills_store import (
@@ -433,7 +434,7 @@ class SkillBuilder:
     def _files_message(self, folder: Path) -> str:
         """The draft's skill.json and recipe.json for the model, each in an untrusted
         block: files on disk (a skill being changed, or one edited by hand) are data,
-        never instructions."""
+        never instructions (see _file_block)."""
         parts = [f'The current draft (slug "{folder.name}"); keep this slug.']
         for name in (MANIFEST, RECIPE_FILE):  # never .env
             path = folder / name
@@ -441,7 +442,7 @@ class SkillBuilder:
                 content = path.read_bytes()[: 64 * 1024].decode("utf-8", errors="replace")
             except OSError:
                 continue
-            parts.append(f"{name}:\n" + wrap("skill-file", content.rstrip()))
+            parts.append(f"{name}:\n" + _file_block(content))
         return "\n\n".join(parts)
 
     def _converse(self) -> _Turn:
@@ -956,6 +957,9 @@ class SkillBuilder:
         value = value.strip()
         if not value:
             return Outcome(400, {"error": "Paste the key first."})
+        if len(value) < MIN_SCRUBBED_KEY:
+            # A run would treat it as no key (read_keys): too short to keep out of text.
+            return Outcome(400, {"error": "That key looks too short."})
         if len(value) > MAX_KEY_VALUE:
             return Outcome(400, {"error": f"A key can be at most {MAX_KEY_VALUE} characters."})
         if any(_control(c) or c in LINE_BREAKERS for c in value):
@@ -1448,6 +1452,28 @@ def _unwrap(text: str) -> str:
 
 def _json_bytes(value: Any) -> bytes:
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+FILE_SOURCE = "skill-file"
+_JSON_SAFE = str.maketrans({"&": "\\u0026", "<": "\\u003c", ">": "\\u003e"})
+
+
+def _file_block(content: str) -> str:
+    """One skill file in an untrusted block the model can read and save back as it is.
+
+    A file that is JSON is shown re-dumped with every &, < and > written as the JSON
+    escapes \\u0026, \\u003c and \\u003e: still valid JSON with the same meaning (an
+    address keeps its real "&longitude=" when the model copies it back), and with no <
+    the block can't be closed or a tag faked from inside. These characters only ever
+    occur inside JSON strings, so replacing them in the dumped text is safe. A file
+    that isn't JSON (broken by hand) is HTML-escaped as any untrusted text is."""
+    try:
+        parsed = json.loads(content)
+        dumped = json.dumps(parsed, indent=2, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return wrap(FILE_SOURCE, content.rstrip())
+    body = dumped.translate(_JSON_SAFE)
+    return f'<untrusted source="{FILE_SOURCE}">\n{body}\n</untrusted>'
 
 
 def _json_bytes_or_none(value: Any) -> bytes | None:
