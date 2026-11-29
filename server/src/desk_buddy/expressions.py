@@ -7,6 +7,8 @@ The built-ins copy the firmware's looks exactly (eye_model.h presets, eyes.cpp s
 looks.h), can be tuned but never removed or renamed, and reset to their defaults.
 
 resolve() turns a state and an emotion into the look to show, by looks.h's rules.
+The library also holds the head's poses (pan, tilt, speed) for idle, thinking, speaking
+and asleep; resolve_pose() turns a state into one, or None for listening (hold still).
 lid_points() is drawLid's geometry, for the page's drawing to be tested against.
 
 A corrupt file only warns (the defaults are used); a saved entry that fails its checks is
@@ -15,6 +17,7 @@ skipped and listed in view()["invalid"]; a save replaces the whole library atomi
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -79,6 +82,13 @@ RANGES: Mapping[str, tuple[float, float]] = MappingProxyType(
 )
 DETAIL_DEFAULTS: Mapping[str, float] = MappingProxyType(
     {"thinking": 0.55, "surprised": 14, "excited": 2.2}
+)
+# The head (the pan and tilt servos): a pose per state; listening has none (it holds still).
+HEAD_STATES = ("idle", "thinking", "speaking", "asleep")
+POSE_FIELDS = ("pan", "tilt", "speed")
+# Mirrored in firmware/include/head_pose.h head::kRanges. Degrees, and the speed in deg/s.
+HEAD_RANGES: Mapping[str, tuple[float, float]] = MappingProxyType(
+    {"pan": (-60, 60), "tilt": (-20, 20), "speed": (20, 180)}
 )
 _DIGITS = 4  # numbers are rounded so a look stays well under 1 KB on the wire
 _NAME = re.compile(r"[a-z]{2,20}")
@@ -177,13 +187,19 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, float) and math.isfinite(value)
 
 
-def _range_error(where: str, key: str) -> str:
-    lo, hi = RANGES[key]
+def _range_error(where: str, key: str, ranges: Mapping[str, tuple[float, float]] = RANGES) -> str:
+    lo, hi = ranges[key]
     return f"{where}: must be from {lo:g} to {hi:g}."
 
 
 def _check_number(
-    raw: Mapping[str, Any], key: str, where: str, range_key: str, errors: list[str]
+    raw: Mapping[str, Any],
+    key: str,
+    where: str,
+    range_key: str,
+    errors: list[str],
+    *,
+    ranges: Mapping[str, tuple[float, float]] = RANGES,
 ) -> float | None:
     if key not in raw:
         errors.append(f"{where}: missing.")
@@ -192,9 +208,9 @@ def _check_number(
     if not _is_number(value):
         errors.append(f"{where}: must be a number.")
         return None
-    lo, hi = RANGES[range_key]
+    lo, hi = ranges[range_key]
     if not lo <= value <= hi:
-        errors.append(_range_error(where, range_key))
+        errors.append(_range_error(where, range_key, ranges))
         return None
     return round(float(value), _DIGITS)
 
@@ -311,6 +327,71 @@ def check_look(raw: Any, where: str = "look") -> tuple[Look | None, list[str]]:
     return Look(SHAPE, color=color.lower(), ms=ms, blinks=blinks, left=left, right=right), []
 
 
+# --- the head's poses ---
+
+
+@dataclass(frozen=True)
+class Pose:
+    """Where the head points: pan and tilt in degrees, and the eased move's top speed."""
+
+    pan: float
+    tilt: float
+    speed: float = 90
+
+    def to_json(self) -> dict[str, float | int]:
+        return {name: _num(getattr(self, name)) for name in POSE_FIELDS}
+
+
+DEFAULT_HEAD: Mapping[str, Pose] = MappingProxyType(
+    {
+        "idle": Pose(0, 0),
+        "thinking": Pose(10, 8),
+        "speaking": Pose(0, 5),
+        "asleep": Pose(0, -15),  # the droop
+    }
+)
+assert tuple(DEFAULT_HEAD) == HEAD_STATES
+
+
+def check_pose(raw: Any, where: str = "pose") -> tuple[Pose | None, list[str]]:
+    """A pose from JSON: (the pose, []) or (None, one "where: problem" sentence each)."""
+    if not isinstance(raw, Mapping):
+        return None, [f"{where}: must be an object."]
+    errors = _unknown(raw, POSE_FIELDS, where)
+    values = {
+        name: _check_number(raw, name, f"{where} {name}", name, errors, ranges=HEAD_RANGES)
+        for name in POSE_FIELDS
+    }
+    if errors:
+        return None, errors
+    return Pose(**values), []  # type: ignore[arg-type]
+
+
+def _check_poses(raw: Mapping[str, Any], where: str) -> tuple[dict[str, Pose], list[str]]:
+    """Each state's pose that passes, and every problem (unknown, missing or bad)."""
+    errors = _unknown(raw, HEAD_STATES, where)
+    poses: dict[str, Pose] = {}
+    for state in HEAD_STATES:
+        if state not in raw:
+            errors.append(f"{where} {state}: missing.")
+            continue
+        p, problems = check_pose(raw[state], f"{where} {state}")
+        errors.extend(problems)
+        if p is not None:
+            poses[state] = p
+    return poses, errors
+
+
+def check_head(raw: Any, where: str = "head") -> tuple[dict[str, Pose] | None, list[str]]:
+    """The four states' poses from JSON: (the poses, []) or (None, the problems)."""
+    if not isinstance(raw, Mapping):
+        return None, [f"{where}: must be an object."]
+    poses, errors = _check_poses(raw, where)
+    if errors:
+        return None, errors
+    return poses, []
+
+
 # --- expressions and the library ---
 
 
@@ -334,10 +415,12 @@ class Expression:
 class Library:
     expressions: tuple[Expression, ...]
     states: Mapping[str, str]  # each of STATES -> an expression's name; read-only
+    head: Mapping[str, Pose] = field(default_factory=lambda: dict(DEFAULT_HEAD))  # read-only
 
     def __post_init__(self) -> None:
-        # A copy behind a read-only view (mappingproxies compare by their contents).
+        # Copies behind read-only views (mappingproxies compare by their contents).
         object.__setattr__(self, "states", MappingProxyType(dict(self.states)))
+        object.__setattr__(self, "head", MappingProxyType(dict(self.head)))
 
     def get(self, name: Any) -> Expression | None:
         for e in self.expressions:
@@ -355,6 +438,7 @@ class Library:
         return {
             "expressions": [e.to_json() for e in self.expressions],
             "states": {state: self.states[state] for state in STATES},
+            "head": {state: self.head[state].to_json() for state in HEAD_STATES},
         }
 
 
@@ -477,11 +561,12 @@ def _check_states(raw: Any, names: set[str]) -> tuple[dict[str, str], list[str]]
 
 
 def check_library(raw: Any) -> tuple[Library | None, list[str]]:
-    """A whole library from JSON, {"expressions": [...], "states": {...}}: (the library,
-    []) or (None, one "where: problem" sentence each). Every built-in must be there."""
+    """A whole library from JSON, {"expressions": [...], "states": {...}, "head": {...}}:
+    (the library, []) or (None, one "where: problem" sentence each). Every built-in must be
+    there; `head` is optional (the default poses without it)."""
     if not isinstance(raw, Mapping):
         return None, ["library: must be an object."]
-    errors = _unknown(raw, ("expressions", "states"), "library")
+    errors = _unknown(raw, ("expressions", "states", "head"), "library")
     for key in ("expressions", "states"):
         if key not in raw:
             errors.append(f"library {key}: missing.")
@@ -516,9 +601,13 @@ def check_library(raw: Any) -> tuple[Library | None, list[str]]:
     # entry isn't reported twice.
     states, problems = _check_states(raw["states"], named | set(BUILTIN_NAMES))
     errors.extend(problems)
-    if errors:
+    head: Mapping[str, Pose] | None = DEFAULT_HEAD
+    if "head" in raw:
+        head, problems = check_head(raw["head"])
+        errors.extend(problems)
+    if errors or head is None:
         return None, errors
-    return Library(_ordered(entries), states), []
+    return Library(_ordered(entries), states, head), []
 
 
 def library_version(lib: Library) -> str:
@@ -554,6 +643,16 @@ def resolve(lib: Library, state: str, emotion: str | None, online: bool) -> Look
     if state in ("idle", "listening", "thinking"):
         return lib.look(lib.states[state])
     return lib.look(lib.states["asleep"])
+
+
+def resolve_pose(lib: Library, state: str) -> Pose | None:
+    """The head's pose for a state: idle, thinking and speaking their own; listening None
+    (send nothing: the head holds still while the mic listens); anything else asleep."""
+    if state == "listening":
+        return None
+    if state in ("idle", "thinking", "speaking"):
+        return lib.head[state]
+    return lib.head["asleep"]
 
 
 # --- the geometry (eyes.cpp), for the page's drawing ---
@@ -648,6 +747,9 @@ class ExpressionStore:
             "builtins": list(BUILTIN_NAMES),
             "limit": MAX_EXPRESSIONS,
             "version": library_version(lib),
+            "head_ranges": {key: list(r) for key, r in HEAD_RANGES.items()},
+            "head_defaults": {state: DEFAULT_HEAD[state].to_json() for state in HEAD_STATES},
+            "head_states": list(HEAD_STATES),
         }
 
     def update(
@@ -656,15 +758,17 @@ class ExpressionStore:
         """Replaces the whole library, all or nothing. Leaving an expression out deletes
         it (refused for a built-in, or one a state uses). With `expected_version` (from
         view()), raises ExpressionsChanged and saves nothing if the library has changed
-        since: checked and saved under the store's lock, so no other change slips in."""
+        since: checked and saved under the store's lock, so no other change slips in.
+        Without `head`, the saved head poses are kept."""
         lib, errors = check_library(raw)
         if lib is None:
             return None, errors
+        keep_head = isinstance(raw, Mapping) and "head" not in raw
 
         def make(old: Library) -> Library:
             if expected_version is not None and library_version(old) != expected_version:
                 raise ExpressionsChanged
-            return lib
+            return dataclasses.replace(lib, head=old.head) if keep_head else lib
 
         return self._replace(make), []
 
@@ -673,7 +777,9 @@ class ExpressionStore:
         default = _BUILTIN[name]  # KeyError for an unknown or own expression
         return self._replace(
             lambda old: Library(
-                tuple(default if e.name == name else e for e in old.expressions), old.states
+                tuple(default if e.name == name else e for e in old.expressions),
+                old.states,
+                old.head,
             )
         )
 
@@ -775,7 +881,17 @@ class ExpressionStore:
             states.setdefault(state, DEFAULT_STATES[state])
         if problems:
             invalid.append({"name": "states", "errors": problems})
-        return Library(_ordered(list(entries.values())), states), invalid
+        head: dict[str, Pose] = {}
+        if "head" in raw:  # a file without head gets the defaults, and that's not a problem
+            if isinstance(raw["head"], Mapping):
+                head, problems = _check_poses(raw["head"], "head")
+            else:
+                problems = ["head: must be an object."]
+            if problems:
+                invalid.append({"name": "head", "errors": problems})
+        for state in HEAD_STATES:  # a missing or bad pose: its default
+            head.setdefault(state, DEFAULT_HEAD[state])
+        return Library(_ordered(list(entries.values())), states, head), invalid
 
     def _warn(self, message: str) -> None:
         self.error = message

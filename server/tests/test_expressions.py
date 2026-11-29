@@ -13,22 +13,29 @@ from desk_buddy.expressions import (
     BUILTIN_NAMES,
     BUILTINS,
     CYAN,
+    DEFAULT_HEAD,
     DEFAULT_STATES,
     DETAIL_DEFAULTS,
+    HEAD_RANGES,
+    HEAD_STATES,
     MAX_EXPRESSIONS,
     RANGES,
     ExpressionsChanged,
     ExpressionStore,
     Library,
     Params,
+    Pose,
+    check_head,
     check_library,
     check_look,
+    check_pose,
     default_library,
     expressions_path,
     hints,
     library_version,
     lid_points,
     resolve,
+    resolve_pose,
     usable_names,
 )
 
@@ -1024,3 +1031,257 @@ def test_lid_points_fit_in_the_sprite_first():
     # a big ring can't move down: it's clamped back to the centre plus the room left
     pts = lid_points(Params(radius=84, thickness=12, gaze_y=60), 1)
     assert pts[8][1] == pytest.approx(200 - 7)  # 100 - (84 + 7) = 9 px of room
+
+
+# --- head poses ---
+
+
+def pose(**changes):
+    p = {"pan": 0, "tilt": 0, "speed": 90}
+    p.update(changes)
+    return p
+
+
+def head_json(**changes):
+    h = {state: DEFAULT_HEAD[state].to_json() for state in HEAD_STATES}
+    h.update(changes)
+    return h
+
+
+def pose_ok(raw):
+    p, errors = check_pose(raw)
+    assert errors == [], errors
+    assert p is not None
+    return p
+
+
+def pose_refused(raw):
+    p, errors = check_pose(raw)
+    assert p is None
+    assert errors
+    return errors
+
+
+def test_the_head_ranges_match_the_plan():
+    assert HEAD_RANGES == {"pan": (-60, 60), "tilt": (-20, 20), "speed": (20, 180)}
+    assert HEAD_STATES == ("idle", "thinking", "speaking", "asleep")
+    assert RANGES["tilt"] == (-0.8, 0.8)  # the eyes' tilt is a different thing
+    with pytest.raises(TypeError):
+        HEAD_RANGES["pan"] = (-90, 90)  # type: ignore[index]
+
+
+@pytest.mark.parametrize("key", ["pan", "tilt", "speed"])
+def test_every_pose_range_edge(key):
+    lo, hi = HEAD_RANGES[key]
+    span = hi - lo
+    for value in (lo, hi):
+        assert getattr(pose_ok(pose(**{key: value})), key) == value
+    for value in (lo - span * 0.001, hi + span * 0.001):
+        assert pose_refused(pose(**{key: value})) == [f"pose {key}: must be from {lo:g} to {hi:g}."]
+
+
+@pytest.mark.parametrize(
+    "bad", [True, False, math.nan, math.inf, -math.inf, "1", None, [1], 10**400, 2**53 + 1]
+)
+def test_pose_numbers_must_be_real_numbers(bad):
+    for key in ("pan", "tilt", "speed"):
+        assert pose_refused(pose(**{key: bad})) == [f"pose {key}: must be a number."]
+
+
+def test_a_pose_needs_every_key_and_no_others():
+    for key in ("pan", "tilt", "speed"):
+        raw = pose()
+        del raw[key]
+        assert pose_refused(raw) == [f"pose {key}: missing."]
+    assert pose_refused({**pose(), "roll": 3}) == ["pose roll: unknown key."]
+    assert pose_refused({**pose(), "\x1bevil": 3}) == ["pose: an unknown key."]
+    for bad in (None, [], "pose", 5):
+        assert pose_refused(bad) == ["pose: must be an object."]
+
+
+def test_a_pose_is_rounded_and_serialises_to_the_plan_shape():
+    p = pose_ok(pose(pan=10.123456, tilt=-7.00004, speed=90.0))
+    assert p == Pose(10.1235, -7.0, 90)
+    assert p.to_json() == {"pan": 10.1235, "tilt": -7, "speed": 90}
+    assert Pose(1, 2).speed == 90
+
+
+def test_the_default_head_matches_the_design():
+    assert {s: (p.pan, p.tilt, p.speed) for s, p in DEFAULT_HEAD.items()} == {
+        "idle": (0, 0, 90),
+        "thinking": (10, 8, 90),
+        "speaking": (0, 5, 90),
+        "asleep": (0, -15, 90),
+    }
+    assert tuple(DEFAULT_HEAD) == HEAD_STATES
+    with pytest.raises(TypeError):
+        DEFAULT_HEAD["idle"] = Pose(5, 5)  # type: ignore[index]
+
+
+def test_check_head():
+    head, errors = check_head(head_json(thinking=pose(pan=12)))
+    assert errors == []
+    assert head["thinking"] == Pose(12, 0, 90)
+    assert head["idle"] == DEFAULT_HEAD["idle"]
+    raw = head_json()
+    del raw["speaking"]
+    assert check_head(raw) == (None, ["head speaking: missing."])
+    assert check_head(head_json(listening=pose())) == (None, ["head listening: unknown key."])
+    assert check_head(head_json(thinking=pose(pan=61))) == (
+        None,
+        ["head thinking pan: must be from -60 to 60."],
+    )
+    assert check_head(head_json(idle=[])) == (None, ["head idle: must be an object."])
+    assert check_head([]) == (None, ["head: must be an object."])
+
+
+def test_a_library_without_head_gets_the_default_head():
+    raw = library_json()
+    del raw["head"]
+    lib = lib_ok(raw)
+    assert dict(lib.head) == dict(DEFAULT_HEAD)
+    assert default_library().head == DEFAULT_HEAD
+
+
+def test_a_library_with_head_is_checked():
+    lib = lib_ok({**library_json(), "head": head_json(asleep=pose(tilt=-20, speed=20))})
+    assert lib.head["asleep"] == Pose(0, -20, 20)
+    assert lib.to_json()["head"]["asleep"] == {"pan": 0, "tilt": -20, "speed": 20}
+    assert lib_refused({**library_json(), "head": head_json(idle=pose(speed=500))}) == [
+        "head idle speed: must be from 20 to 180."
+    ]
+    assert lib_refused({**library_json(), "head": 5}) == ["head: must be an object."]
+
+
+def test_library_head_is_read_only_and_serialised_in_state_order():
+    lib = default_library()
+    with pytest.raises(TypeError):
+        lib.head["idle"] = Pose(5, 5)  # type: ignore[index]
+    assert list(lib.to_json()["head"]) == list(HEAD_STATES)
+    assert lib.to_json()["head"] == head_json()
+
+
+def test_a_file_without_head_gets_the_default_head(path):
+    raw = library_json()
+    del raw["head"]
+    write_raw(path, json.dumps(raw))
+    store = ExpressionStore(path)
+    assert store.current().head == DEFAULT_HEAD
+    assert store.view()["invalid"] == []
+
+
+def test_a_bad_pose_in_the_file_falls_back_to_its_default(path, caplog):
+    raw = library_json()
+    raw["head"] = head_json(idle=pose(pan=20), thinking=pose(pan=99), speaking=pose(tilt=3))
+    write_raw(path, json.dumps(raw))
+    with caplog.at_level(logging.WARNING):
+        store = ExpressionStore(path)
+        store.view()
+        store.view()
+    head = store.current().head
+    assert head["idle"] == Pose(20, 0, 90)
+    assert head["thinking"] == DEFAULT_HEAD["thinking"]
+    assert head["speaking"] == Pose(0, 3, 90)
+    assert store.view()["invalid"] == [
+        {"name": "head", "errors": ["head thinking pan: must be from -60 to 60."]}
+    ]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "head thinking pan" in warnings[0].getMessage()
+
+
+def test_a_head_in_the_file_that_isnt_an_object_gives_the_defaults(path):
+    raw = library_json()
+    raw["head"] = [1, 2]
+    write_raw(path, json.dumps(raw))
+    store = ExpressionStore(path)
+    assert store.current().head == DEFAULT_HEAD
+    assert store.view()["invalid"] == [{"name": "head", "errors": ["head: must be an object."]}]
+
+
+def test_unknown_and_missing_poses_in_the_file_are_listed(path):
+    raw = library_json()
+    raw["head"] = {"idle": pose(pan=5), "listening": pose()}
+    write_raw(path, json.dumps(raw))
+    store = ExpressionStore(path)
+    head = store.current().head
+    assert head["idle"] == Pose(5, 0, 90)
+    assert head["asleep"] == DEFAULT_HEAD["asleep"]
+    [item] = store.view()["invalid"]
+    assert item["name"] == "head"
+    assert "head listening: unknown key." in item["errors"]
+    assert "head thinking: missing." in item["errors"]
+
+
+def test_update_without_head_keeps_the_saved_head(store, path):
+    store.update({**library_json(), "head": head_json(idle=pose(pan=30))})
+    raw = library_json(entry("smug"))
+    del raw["head"]
+    lib, errors = store.update(raw, expected_version=store.view()["version"])
+    assert errors == []
+    assert lib.head["idle"] == Pose(30, 0, 90)
+    assert lib.get("smug") is not None
+    assert ExpressionStore(path).current().head["idle"] == Pose(30, 0, 90)
+
+
+def test_update_with_head_replaces_it(store, path):
+    store.update({**library_json(), "head": head_json(idle=pose(pan=30))})
+    lib, _ = store.update({**library_json(), "head": head_json()})
+    assert lib.head == DEFAULT_HEAD
+    assert ExpressionStore(path).current().head == DEFAULT_HEAD
+
+
+def test_update_without_head_still_checks_the_version(store):
+    stale = store.view()["version"]
+    store.update({**library_json(), "head": head_json(idle=pose(pan=30))})
+    raw = library_json()
+    del raw["head"]
+    with pytest.raises(ExpressionsChanged):
+        store.update(raw, expected_version=stale)
+    assert store.current().head["idle"] == Pose(30, 0, 90)
+
+
+def test_reset_one_built_in_keeps_the_saved_head(store):
+    store.update({**library_json(), "head": head_json(thinking=pose(pan=-40))})
+    lib = store.reset("happy")
+    assert lib.head["thinking"] == Pose(-40, 0, 90)
+    assert ExpressionStore(store.path).current().head["thinking"] == Pose(-40, 0, 90)
+
+
+def test_reset_all_resets_the_head(store):
+    store.update({**library_json(), "head": head_json(thinking=pose(pan=-40))})
+    assert store.reset_all().head == DEFAULT_HEAD
+
+
+def test_a_head_only_change_notifies_and_changes_the_version(store):
+    calls = []
+    store.on_change.append(lambda old, new: calls.append((old, new)))
+    before = store.view()["version"]
+    lib, _ = store.update({**library_json(), "head": head_json(asleep=pose(tilt=-10))})
+    assert len(calls) == 1
+    assert calls[0][1] == lib
+    assert store.view()["version"] != before
+
+
+def test_the_view_has_the_head_ranges_defaults_and_states(store):
+    v = store.view()
+    assert v["head_ranges"] == {"pan": [-60, 60], "tilt": [-20, 20], "speed": [20, 180]}
+    assert v["head_defaults"] == head_json()
+    assert v["head_states"] == list(HEAD_STATES)
+    assert v["library"]["head"] == head_json()
+    json.dumps(v)
+
+
+def test_resolve_pose():
+    lib = lib_ok(
+        {
+            **library_json(),
+            "head": head_json(idle=pose(pan=1), thinking=pose(pan=2), speaking=pose(pan=3)),
+        }
+    )
+    assert resolve_pose(lib, "idle") == Pose(1, 0, 90)
+    assert resolve_pose(lib, "thinking") == Pose(2, 0, 90)
+    assert resolve_pose(lib, "speaking") == Pose(3, 0, 90)
+    assert resolve_pose(lib, "listening") is None
+    for state in ("asleep", "sleeping", "", "head"):
+        assert resolve_pose(lib, state) == DEFAULT_HEAD["asleep"]
