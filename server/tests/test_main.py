@@ -796,16 +796,73 @@ def test_the_state_reaches_the_look_driver_before_the_robot(fakes, calls, looks)
     assert order == [("driver emotion", "happy"), ("switch emotion", "happy")]
 
 
-def test_create_app_gets_the_welcome_looks_and_the_robot_hook(monkeypatch, fakes, calls, looks):
+@pytest.fixture
+def poses(monkeypatch, looks):
+    """The pose driver __main__ makes, its state calls in the looks fixture's order list,
+    and its on_robot calls."""
+    _, order, _ = looks
+    made, robots = [], []
+
+    class SpyPoseDriver(entry.PoseDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+        def on_state(self, state):
+            order.append(("pose driver", state))
+            super().on_state(state)
+
+        def on_robot(self, connected, poses):
+            robots.append((connected, poses))
+            super().on_robot(connected, poses)
+
+    monkeypatch.setattr(entry, "PoseDriver", SpyPoseDriver)
+    return made, robots
+
+
+def test_main_makes_one_pose_driver_on_the_same_store_and_switch(fakes, calls, looks, poses):
+    assert entry.main() == 0
+    (look_driver,), _, _ = looks
+    (pose_driver,), _ = poses
+    assert pose_driver._switch is look_driver._switch
+    assert pose_driver._bus is orchestrator_kwargs(calls)["bus"]
+    assert pose_driver._on_store_change in look_driver._store.on_change  # the one store
+
+
+def test_the_state_reaches_both_drivers_before_the_robot(fakes, calls, looks, poses):
+    _, order, _ = looks
+    entry.main()
+    kwargs = orchestrator_kwargs(calls)
+    order.clear()
+    kwargs["on_state"](entry.State.THINKING)
+    assert order == [
+        ("driver", entry.State.THINKING),
+        ("pose driver", entry.State.THINKING),
+        ("switch", entry.State.THINKING),
+    ]
+
+
+def test_create_app_gets_the_welcome_looks_and_poses_and_the_robot_hook(
+    monkeypatch, fakes, calls, looks, poses
+):
     made, _, _ = looks
+    pose_made, robots = poses
+    seen = []
     monkeypatch.setattr(
         entry, "load_settings", lambda: Settings(anthropic_api_key="k", robot_token=TOKEN)
     )
     entry.main()
     (app_kwargs,) = [c[1] for c in calls if isinstance(c, tuple) and c[0] == "create_app"]
     (driver,) = made
+    (pose_driver,) = pose_made
     assert app_kwargs["looks"] == driver.welcome_looks
-    assert app_kwargs["on_robot"] == driver.on_robot
+    assert app_kwargs["poses"] == pose_driver.welcome_poses
+    monkeypatch.setattr(driver, "on_robot", lambda *args: seen.append(args))
+    robots.clear()
+    app_kwargs["on_robot"](True, True, False)
+    app_kwargs["on_robot"](False, False, False)
+    assert seen == [(True, True), (False, False)]
+    assert robots == [(True, False), (False, False)]
 
 
 def test_the_loops_emotions_are_the_brains_hints_snapshot(fakes, calls, looks, tmp_path):

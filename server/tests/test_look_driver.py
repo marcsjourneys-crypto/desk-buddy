@@ -626,7 +626,8 @@ def test_a_broken_store_snapshot_never_raises(rig, caplog):
     driver._lib = None  # as if something went badly wrong
     driver.on_state(State.LISTENING)
     assert driver.welcome_looks() == (ASLEEP, NEUTRAL)  # the built-in defaults
-    assert "Looks:" in caplog.text
+    assert "Looks: LookDriver.on_state failed" in caplog.messages
+    assert "Looks: LookDriver.welcome_looks failed" in caplog.messages
     assert switch.take() == []
 
 

@@ -76,6 +76,8 @@ def _default_welcome() -> tuple[Pose, Pose | None]:
 
 
 class PoseDriver:
+    LOG_PREFIX = "Poses"
+
     def __init__(
         self,
         store: ExpressionStore,
@@ -85,7 +87,6 @@ class PoseDriver:
         clock: Callable[[], float] = time.monotonic,
         call_later: CallLater,
     ) -> None:
-        self._store = store
         self._switch = switch
         self._bus = bus
         self._clock = clock

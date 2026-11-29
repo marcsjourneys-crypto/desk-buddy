@@ -80,14 +80,20 @@ def loop_call_later(loop: asyncio.AbstractEventLoop) -> CallLater:
 
 
 def _never_raises(fallback: Any = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Logs and swallows any exception, returning `fallback` (or what it returns, if it's
+    callable). The log line's prefix is the class's LOG_PREFIX ("Looks", "Poses"), and it
+    goes to the method's own module's logger, as pose_driver.py uses this too."""
+
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
+        method_log = logging.getLogger(method.__module__)
+
         @functools.wraps(method)
-        def safe(self: LookDriver, *args: Any) -> Any:
+        def safe(self: Any, *args: Any) -> Any:
             try:
                 return method(self, *args)
             except Exception:
-                # The qualname names the class, as pose_driver.py uses this too.
-                log.exception("Looks: %s failed", method.__qualname__)
+                prefix = getattr(self, "LOG_PREFIX", type(self).__name__)
+                method_log.exception("%s: %s failed", prefix, method.__qualname__)
                 return fallback() if callable(fallback) else fallback
 
         return safe
@@ -101,6 +107,8 @@ def _default_welcome() -> tuple[Look, Look]:
 
 
 class LookDriver:
+    LOG_PREFIX = "Looks"
+
     def __init__(
         self,
         store: ExpressionStore,

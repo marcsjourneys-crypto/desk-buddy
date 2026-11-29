@@ -17,7 +17,7 @@ import uvicorn
 from fastapi import FastAPI, WebSocket
 
 from desk_buddy.events import NULL_BUS
-from desk_buddy.expressions import Look
+from desk_buddy.expressions import Look, Pose
 from desk_buddy.link import protocol
 from desk_buddy.link.protocol import ProtocolError
 from desk_buddy.link.robot import RobotLink
@@ -162,7 +162,8 @@ def create_app(
     on_wake: Callable[[float], None] = lambda score: None,
     wake_config: Callable[[], WakeConfig | None] = lambda: None,
     looks: Callable[[], tuple[Look, Look]] | None = None,
-    on_robot: Callable[[bool, bool], None] | None = None,
+    poses: Callable[[], tuple[Pose, Pose | None]] | None = None,
+    on_robot: Callable[[bool, bool, bool], None] | None = None,
 ) -> FastAPI:
     """on_connect runs on the event loop each time a robot is attached (CARL greets it).
     Connects and disconnects are published on `bus` for the dashboard.
@@ -171,13 +172,16 @@ def create_app(
     order with the button events it puts on `events` (the loop subscribes here).
     wake_config() is asked at each connect: (enabled, threshold) is sent to the robot right
     after `welcome`; None sends nothing, so the robot keeps its own NVS settings.
-    looks(), if given, is asked at each connect too: (the asleep look, the look to show)
-    goes out after wake_config as `sleep_look` then `look`, before `state`, to a robot
-    that announced looks (LookDriver.welcome_looks).
-    on_robot(connected, looks), if given, runs on the event loop: (True, whether the robot
-    announced looks) right after it is attached, with no await since its welcome looks;
-    (False, False) only when the link that goes was still the attached one, so a replaced
-    link's teardown never clears its successor (LookDriver.on_robot)."""
+    looks(), if given, is asked at each connect too, only for a robot that announced looks:
+    (the asleep look, the look to show) (LookDriver.welcome_looks). poses(), likewise only
+    for a robot that announced poses: (the asleep pose, the pose to take, or None while
+    listening) (PoseDriver.welcome_poses). The welcome goes out in this order: `welcome`,
+    `wake_config`, `sleep_look`, `sleep_pose`, `look`, `pose` (none while listening),
+    `state`; each robot gets only the looks and poses it announced.
+    on_robot(connected, looks, poses), if given, runs on the event loop: (True, whether the
+    robot announced looks, whether it announced poses) right after it is attached, with no
+    await since its welcome; (False, False, False) only when the link that goes was still
+    the attached one, so a replaced link's teardown never clears its successor."""
     app = FastAPI(title="Desk Buddy", docs_url=None, redoc_url=None, openapi_url=None)
     expected = token.encode()
     throttle = _AuthThrottle(clock)
@@ -235,11 +239,11 @@ def create_app(
         # orchestrator can reach the robot ahead of them.
         link.send(protocol.welcome())
         _send_wake_config(link, wake_config)
-        _send_looks(link, looks)
+        _send_welcome_extras(link, looks, poses)
         link.send(protocol.state(current_state()))
         sender = asyncio.create_task(link.run_sender())
         old = switch.attach(link)
-        _call_on_robot(on_robot, True, link.looks >= 1)
+        _call_on_robot(on_robot, True, link.looks >= 1, link.poses >= 1)
         events.put_nowait("reset")
         try:
             on_connect()  # after the reset, so whatever it queues comes after it
@@ -267,7 +271,7 @@ def create_app(
             finally:
                 sender.cancel()  # no-op if it finished; never leak it if we were cancelled
                 if switch.detach(link):
-                    _call_on_robot(on_robot, False, False)
+                    _call_on_robot(on_robot, False, False, False)
                     log.info("Robot disconnected")
                     bus.publish("robot", connected=False, fw_version=link.fw_version)
                     events.put_nowait("reset")
@@ -286,32 +290,55 @@ def _send_wake_config(link: RobotLink, wake_config: Callable[[], WakeConfig | No
 
 
 def _call_on_robot(
-    on_robot: Callable[[bool, bool], None] | None, connected: bool, looks: bool
+    on_robot: Callable[[bool, bool, bool], None] | None,
+    connected: bool,
+    looks: bool,
+    poses: bool,
 ) -> None:
     """Never fatal, like _send_wake_config."""
     if on_robot is None:
         return
     try:
-        on_robot(connected, looks)
+        on_robot(connected, looks, poses)
     except Exception:
-        log.exception("Robot looks hook failed")
+        log.exception("Robot looks and poses hook failed")
 
 
-def _send_looks(link: RobotLink, looks: Callable[[], tuple[Look, Look]] | None) -> None:
-    """Never fatal: a broken hook or a bad look only skips the message (both if the hook
-    fails; a bad asleep look still lets the look through)."""
-    if looks is None or link.looks < 1:
-        return
+def _ask(hook: Callable[[], tuple[Any, Any]] | None, announced: int, what: str) -> tuple:
+    """(asleep, now) from a welcome hook, or (None, None): no hook, a robot that didn't
+    announce it (the hook isn't asked), or a hook that failed (logged)."""
+    if hook is None or announced < 1:
+        return None, None
     try:
-        asleep, look = looks()
+        asleep, now = hook()
     except Exception:
-        log.exception("Couldn't work out the robot's looks")
-        return
-    for send, value in ((link.send_sleep_look, asleep), (link.send_look, look)):
+        log.exception("Couldn't work out the robot's %s", what)
+        return None, None
+    return asleep, now
+
+
+def _send_welcome_extras(
+    link: RobotLink,
+    looks: Callable[[], tuple[Look, Look]] | None,
+    poses: Callable[[], tuple[Pose, Pose | None]] | None,
+) -> None:
+    """sleep_look, sleep_pose, look, pose: each only to a robot that announced it.
+    Never fatal: a broken hook skips its own two messages, a bad value only its own one,
+    and a pose of None (listening) sends no `pose`."""
+    asleep_look, look = _ask(looks, link.looks, "looks")
+    asleep_pose, pose = _ask(poses, link.poses, "poses")
+    for send, value, what in (
+        (link.send_sleep_look, asleep_look, "look"),
+        (link.send_sleep_pose, asleep_pose, "pose"),
+        (link.send_look, look, "look"),
+        (link.send_pose, pose, "pose"),
+    ):
+        if value is None:
+            continue
         try:
             send(value)
         except Exception:
-            log.exception("Couldn't send a look to the robot")
+            log.exception("Couldn't send a %s to the robot", what)
 
 
 async def _close(ws: WebSocket, code: int) -> None:

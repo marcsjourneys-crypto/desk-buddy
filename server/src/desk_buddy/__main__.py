@@ -35,6 +35,7 @@ from desk_buddy.llm import create_chat, prompt_for, web_search_blocked
 from desk_buddy.look_driver import LookDriver, loop_call_later
 from desk_buddy.loop import HandsFree, Orchestrator, State
 from desk_buddy.personality_store import PersonalityStore
+from desk_buddy.pose_driver import PoseDriver
 from desk_buddy.ptt import KeyWatcher, parse_key
 from desk_buddy.server import ServerStartError, create_app, start_server
 from desk_buddy.settings_store import LiveSettings, SettingsStore
@@ -156,6 +157,16 @@ async def _run(settings: Settings) -> None:
         look_driver = LookDriver(
             expression_store, switch, bus, call_later=loop_call_later(main_loop)
         )
+        # ...and the head's pose, sent to a robot that takes poses.
+        pose_driver = PoseDriver(
+            expression_store, switch, bus, call_later=loop_call_later(main_loop)
+        )
+
+        def on_robot(connected: bool, looks: bool, poses: bool) -> None:
+            # Robots coming and going, for both drivers (each never raises).
+            look_driver.on_robot(connected, looks)
+            pose_driver.on_robot(connected, poses)
+
         live = LiveSettings(settings)
 
         def on_question() -> None:
@@ -165,9 +176,11 @@ async def _run(settings: Settings) -> None:
             brain.guard.new_question()
 
         def on_state(state: State) -> None:
-            # The look first, then the state: the robot gets the new look before the
-            # state message (each never blocks or raises).
+            # The look and the pose first, then the state: the robot gets them before the
+            # state message (each never blocks or raises). The robot holds a pose that
+            # comes while it still streams, so the pose's place is only for tidiness.
             look_driver.on_state(state)
+            pose_driver.on_state(state)
             switch.send_state(state)
             brain.on_state(state)  # ducking; never blocks or raises
 
@@ -221,9 +234,10 @@ async def _run(settings: Settings) -> None:
                 on_wake=lambda score: _on_wake(on_key, events, score),
                 # Sent after each welcome; a blank threshold leaves the robot's own.
                 wake_config=lambda: (live.latest.wake_word, live.latest.wake_threshold),
-                # The welcome's looks (sleep_look, then look), and robots coming and going.
+                # The welcome's looks and poses, and robots coming and going.
                 looks=look_driver.welcome_looks,
-                on_robot=look_driver.on_robot,
+                poses=pose_driver.welcome_poses,
+                on_robot=on_robot,
             )
             try:
                 server = await start_server(app, settings.server_host, settings.server_port)

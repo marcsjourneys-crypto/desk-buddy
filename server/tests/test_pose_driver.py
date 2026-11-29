@@ -179,14 +179,14 @@ def test_the_page_gets_the_pose_with_no_robot(rig):
     assert bus.take() == [event(THINKING)]
 
 
-def test_a_robot_without_poses_gets_nothing(rig):
+def test_a_robot_without_poses_gets_nothing(rig, store):
     driver, switch, _, timers, _ = rig
     assert driver.welcome_poses() == (ASLEEP, IDLE)
     driver.on_robot(True, False)
     timers.advance()
     assert driver.robot_poses is False
     driver.on_state(State.THINKING)
-    save(driver._store, timers, asleep=TRY_A)
+    save(store, timers, asleep=TRY_A)
     assert switch.take() == []
     assert driver.preview(TRY_B) == (False, NO_ROBOT)
     assert switch.take() == []
@@ -683,5 +683,11 @@ def test_a_broken_driver_never_raises(rig, caplog):
     driver._lib = None  # as if something went badly wrong
     driver.on_state(State.THINKING)
     assert driver.welcome_poses() == (ASLEEP, IDLE)  # the built-in defaults
-    assert "Poses:" in caplog.text
+    assert "Poses: PoseDriver.on_state failed" in caplog.messages
+    assert "Poses: PoseDriver.welcome_poses failed" in caplog.messages
+    assert not any(m.startswith("Looks:") for m in caplog.messages)
+    # Logged under this module's own logger, not look_driver's.
+    assert {r.name for r in caplog.records if "failed" in r.getMessage()} == {
+        "desk_buddy.pose_driver"
+    }
     assert switch.take() == []

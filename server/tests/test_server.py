@@ -1004,10 +1004,16 @@ ASLEEP_LOOK = LOOK_LIB.look("asleep")
 HAPPY_LOOK = LOOK_LIB.look("happy")
 
 
-def test_the_welcome_order_is_welcome_wake_config_sleep_look_look_state():
+ASLEEP_POSE = LOOK_LIB.head["asleep"]
+THINKING_POSE = LOOK_LIB.head["thinking"]
+
+
+def test_the_welcome_order_is_welcome_wake_config_sleep_look_sleep_pose_look_pose_state():
     async def run():
         async with running_with(
-            wake_config=lambda: (True, 0.97), looks=lambda: (ASLEEP_LOOK, HAPPY_LOOK)
+            wake_config=lambda: (True, 0.97),
+            looks=lambda: (ASLEEP_LOOK, HAPPY_LOOK),
+            poses=lambda: (ASLEEP_POSE, THINKING_POSE),
         ) as (url, _, _):
             robot = FakeRobot(url, TOKEN)
             await robot.connect()
@@ -1019,9 +1025,124 @@ def test_the_welcome_order_is_welcome_wake_config_sleep_look_look_state():
         {"type": "welcome"},
         {"type": "wake_config", "enabled": True, "threshold": 0.97},
         {"type": "sleep_look", **ASLEEP_LOOK.to_json()},
+        {"type": "sleep_pose", **ASLEEP_POSE.to_json()},
+        {"type": "look", **HAPPY_LOOK.to_json()},
+        {"type": "pose", **THINKING_POSE.to_json()},
+        {"type": "state", "name": "idle"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("announce_looks", "announce_poses"), [(True, False), (False, True), (False, False)]
+)
+def test_each_robot_gets_only_the_welcome_messages_it_announced(announce_looks, announce_poses):
+    asked = []
+
+    def looks():
+        asked.append("looks")
+        return ASLEEP_LOOK, HAPPY_LOOK
+
+    def poses():
+        asked.append("poses")
+        return ASLEEP_POSE, THINKING_POSE
+
+    async def run():
+        async with running_with(looks=looks, poses=poses) as (url, _, _):
+            robot = FakeRobot(url, TOKEN, looks=announce_looks, poses=announce_poses)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    expected = [{"type": "welcome"}]
+    if announce_looks:
+        expected.append({"type": "sleep_look", **ASLEEP_LOOK.to_json()})
+    if announce_poses:
+        expected.append({"type": "sleep_pose", **ASLEEP_POSE.to_json()})
+    if announce_looks:
+        expected.append({"type": "look", **HAPPY_LOOK.to_json()})
+    if announce_poses:
+        expected.append({"type": "pose", **THINKING_POSE.to_json()})
+    expected.append({"type": "state", "name": "idle"})
+    assert asyncio.run(run()) == expected
+    assert asked == [k for k, on in (("looks", announce_looks), ("poses", announce_poses)) if on]
+
+
+def test_no_pose_while_listening_still_sends_the_sleep_pose():
+    async def run():
+        async with running_with(poses=lambda: (ASLEEP_POSE, None)) as (url, _, _):
+            robot = FakeRobot(url, TOKEN, looks=False)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [
+        {"type": "welcome"},
+        {"type": "sleep_pose", **ASLEEP_POSE.to_json()},
+        {"type": "state", "name": "idle"},
+    ]
+
+
+def test_a_broken_poses_hook_skips_only_the_poses(caplog):
+    async def run():
+        async with running_with(looks=lambda: (ASLEEP_LOOK, HAPPY_LOOK), poses=lambda: 1 / 0) as (
+            url,
+            _,
+            _,
+        ):
+            robot = FakeRobot(url, TOKEN)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [
+        {"type": "welcome"},
+        {"type": "sleep_look", **ASLEEP_LOOK.to_json()},
         {"type": "look", **HAPPY_LOOK.to_json()},
         {"type": "state", "name": "idle"},
     ]
+    assert "Couldn't work out the robot's poses" in caplog.messages
+
+
+def test_a_bad_welcome_pose_skips_only_that_message(caplog):
+    async def run():
+        async with running_with(poses=lambda: ({"pan": 99}, THINKING_POSE)) as (url, _, _):
+            robot = FakeRobot(url, TOKEN, looks=False)
+            await robot.connect()
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+
+    assert asyncio.run(run()) == [
+        {"type": "welcome"},
+        {"type": "pose", **THINKING_POSE.to_json()},
+        {"type": "state", "name": "idle"},
+    ]
+    assert "Couldn't send a pose to the robot" in caplog.messages
+
+
+@pytest.mark.parametrize(
+    ("announce_looks", "announce_poses"),
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+def test_on_robot_gets_what_the_robot_announced_and_all_false_when_it_goes(
+    announce_looks, announce_poses
+):
+    seen = []
+
+    async def run():
+        async with running_with(on_robot=lambda *args: seen.append(args)) as (url, switch, _):
+            robot = FakeRobot(url, TOKEN, looks=announce_looks, poses=announce_poses)
+            await robot.connect()
+            await robot.recv_until("state")
+            await robot.close()
+            await poll(lambda: switch.robot is None)
+            await poll(lambda: len(seen) == 2)
+
+    asyncio.run(run())
+    assert seen == [(True, announce_looks, announce_poses), (False, False, False)]
 
 
 def test_an_older_robot_gets_no_welcome_looks_and_the_hook_is_not_asked():
@@ -1089,7 +1210,7 @@ def test_a_replaced_looks_robot_hands_over_to_the_new_one_cleanly(tmp_path):
             events=asyncio.Queue(),
             current_state=lambda: "idle",
             looks=driver.welcome_looks,
-            on_robot=driver.on_robot,
+            on_robot=lambda connected, looks, poses: driver.on_robot(connected, looks),
         )
         server = await start_server(app, "127.0.0.1", 0)
         try:
@@ -1123,7 +1244,7 @@ def test_a_replaced_looks_robot_hands_over_to_the_new_one_cleanly(tmp_path):
 
 
 def test_a_failing_on_robot_hook_is_not_fatal(caplog):
-    def broken(connected, looks):
+    def broken(connected, looks, poses):
         raise RuntimeError("boom")
 
     async def run():
@@ -1138,7 +1259,7 @@ def test_a_failing_on_robot_hook_is_not_fatal(caplog):
             await poll(lambda: switch.robot is None)
 
     asyncio.run(run())
-    assert caplog.messages.count("Robot looks hook failed") == 2
+    assert caplog.messages.count("Robot looks and poses hook failed") == 2
 
 
 def test_wake_config_can_be_sent_to_a_connected_robot():
