@@ -1613,6 +1613,8 @@
     active: "idle",
     busy: false, // a head save or reset from this page is running
     fields: new Map(), // an error's field ("thinking pan") -> its message
+    inputs: new Map(), // "thinking pan" -> { state, field, slider, box }
+    shape: null, // the states and ranges the rows were built for
   };
   // Move on robot: the same queue as Show on robot, with the pose endpoints.
   const headPreview = createPreview({
@@ -2138,6 +2140,7 @@
     clearEyesMessages();
     ex.busy = true;
     updateEditorButtons(item);
+    updateHeadButtons();
     try {
       let view = await api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`);
       if (!view || !view.library) view = await api("GET", "/api/expressions");
@@ -2152,6 +2155,7 @@
       ex.busy = false;
       const now = selectedItem();
       if (now) updateEditorButtons(now);
+      updateHeadButtons();
     }
   }
 
@@ -2283,7 +2287,12 @@
   }
 
   function previewFailed(error) {
-    if (error.status === 409) previewOff(error.message, false);
+    if (error.status === 403) {
+      // A stale page (CARL restarted with a new token): reload it. Only while the user
+      // has the switch on, so it can't loop.
+      previewOff("", false);
+      location.reload();
+    } else if (error.status === 409) previewOff(error.message, false);
     else if (error.data && Array.isArray(error.data.errors)) {
       setPreviewMsg("Not shown on the robot: fix the values marked below.", true);
       showEyesErrors(error.data.errors, "look", "Not shown on the robot.");
@@ -2368,15 +2377,31 @@
     return Boolean(hd.draft) && canon(hd.draft) !== canon(hd.base);
   }
 
+  // The rows are built once per set of states and ranges. Any other library load (an
+  // expression's save, a 409 reload) only sets the values from the draft in place,
+  // skipping the input being used, so a drag in progress and the rows' error messages
+  // stay (a head save, reset or revert clears those itself).
   function renderHead() {
     const view = ex.view;
     const box = $("head-fields");
-    hd.fields.clear();
     if (!view || !hd.draft || !view.head_ranges) {
+      hd.fields.clear();
+      hd.inputs.clear();
+      hd.shape = null;
       box.replaceChildren();
       updateHeadButtons();
       return;
     }
+    const shape = JSON.stringify([view.head_states, HEAD_FIELDS.map((field) => view.head_ranges[field])]);
+    if (shape === hd.shape && box.firstChild) {
+      updateHeadInputs();
+      updateHeadButtons();
+      renderHeadSwitch();
+      return;
+    }
+    hd.shape = shape;
+    hd.fields.clear();
+    hd.inputs.clear();
     const groups = view.head_states.map((state) =>
       el(
         "div",
@@ -2424,11 +2449,30 @@
     });
     const msg = el("span", { class: "msg" });
     hd.fields.set(`${state} ${field}`, msg);
+    hd.inputs.set(`${state} ${field}`, { state, field, slider, box });
     return el("div", { class: "eye-field" }, el("label", { class: "label", htmlFor: id, text: label }), slider, box, msg);
   }
 
+  // The draft's values into the existing rows, never into the input in use.
+  function updateHeadInputs() {
+    const focused = document.activeElement;
+    for (const { state, field, slider, box } of hd.inputs.values()) {
+      const pose = hd.draft && hd.draft[state];
+      if (!pose || pose[field] === undefined) continue;
+      const value = String(pose[field]);
+      if (slider !== focused && slider.value !== value) slider.value = value;
+      if (box !== focused && box.value !== value) box.value = value;
+    }
+  }
+
+  // While a head save or reset (or any library change from this page) runs, the rows
+  // wait too, so no edit made meanwhile is dropped when its answer comes back.
   function updateHeadButtons() {
     const busy = hd.busy || ex.busy;
+    for (const { slider, box } of hd.inputs.values()) {
+      slider.disabled = busy;
+      box.disabled = busy;
+    }
     const ready = Boolean(ex.view && hd.draft);
     const atDefaults = ready && canon(hd.saved) === canon(ex.view.head_defaults) && !headDirty();
     $("head-save").disabled = busy || !ready || !headDirty();
@@ -2480,6 +2524,7 @@
     clearHeadMessages();
     const sent = clone(hd.draft);
     hd.busy = true;
+    updateHeadButtons();
     try {
       await putLibrary({ expressions: ex.view.library.expressions, states: ex.view.library.states, head: sent }, () => {
         hd.base = sent;
@@ -2508,6 +2553,7 @@
     if (!ex.view || hd.busy || ex.busy) return;
     clearHeadMessages();
     hd.busy = true;
+    updateHeadButtons();
     try {
       await putLibrary(
         { expressions: ex.view.library.expressions, states: ex.view.library.states, head: clone(ex.view.head_defaults) },

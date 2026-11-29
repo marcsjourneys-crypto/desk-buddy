@@ -222,7 +222,11 @@ def test_a_failed_press_is_never_released_and_a_stale_token_reloads_the_page():
     assert "error.status === 403" in builder and "location.reload()" in builder
     head = JS.split("function headPreviewFailed", 1)[1].split(END, 1)[0]
     assert head.index('headPreviewOff("", false)') < head.index("location.reload()")
-    assert JS.count("location.reload()") == 3
+    # Show on robot's (the eyes) does the same.
+    eyes = JS.split("function previewFailed", 1)[1].split(END, 1)[0]
+    assert "error.status === 403" in eyes
+    assert eyes.index('previewOff("", false)') < eyes.index("location.reload()")
+    assert JS.count("location.reload()") == 4
 
 
 def test_leaving_the_page_sends_the_release_at_once_not_through_the_queue():
@@ -723,6 +727,52 @@ def test_revert_copies_the_saved_poses_so_edits_never_touch_them():
     # mergeHead's base is the view's own object: the draft must be a copy of it.
     assert "hd.draft = clone(hd.base)" in _fn("revertHead")
     assert not re.search(r"\bdraft\s*=\s*hd\.(base|saved)\b", JS)
+
+
+def test_the_head_rows_wait_while_a_save_or_reset_runs():
+    # A reset's answer replaces the draft: the rows are disabled meanwhile, so no edit
+    # made during it can be dropped.
+    buttons = _fn("updateHeadButtons")
+    assert "const busy = hd.busy || ex.busy" in buttons
+    assert "for (const { slider, box } of hd.inputs.values())" in buttons
+    assert "slider.disabled = busy" in buttons and "box.disabled = busy" in buttons
+    assert "hd.inputs.set(`${state} ${field}`, { state, field, slider, box })" in _fn("headRow")
+    # Disabled before the request, enabled again on every path (finally, after busy).
+    for name in ("saveHead", "resetHead"):
+        body = _fn(name)
+        assert body.index("hd.busy = true;\n    updateHeadButtons();") < body.index("putLibrary(")
+        finally_ = body.split("} finally {", 1)[1]
+        assert finally_.index("hd.busy = false") < finally_.index("updateHeadButtons()")
+    put = _fn("putLibrary")
+    assert put.index("updateHeadButtons()") < put.index("try {")
+    assert "updateHeadButtons()" in put.split("} finally {", 1)[1]
+    # A 409 reloads inside putLibrary; its finally and the caller's still re-enable.
+    reset_expr = _fn("resetExpression")
+    assert "updateHeadButtons()" in reset_expr.split("} finally {", 1)[1]
+
+
+def test_a_library_load_updates_the_head_rows_in_place():
+    render = _fn("renderHead")
+    # Rebuilt only for a new set of states or ranges (or no rows yet).
+    assert (
+        "JSON.stringify([view.head_states, HEAD_FIELDS.map((field) => view.head_ranges[field])])"
+        in render
+    )
+    assert "if (shape === hd.shape && box.firstChild) {" in render
+    in_place = render.split("if (shape === hd.shape && box.firstChild) {", 1)[1].split("}", 1)[0]
+    assert "updateHeadInputs();" in in_place and "return;" in in_place
+    assert "hd.fields.clear()" not in in_place and "replaceChildren" not in in_place
+    assert render.index("hd.shape = shape;") > render.index("updateHeadInputs();")
+    # The values come from the draft, never into the input being used.
+    inputs = _fn("updateHeadInputs")
+    assert "const focused = document.activeElement" in inputs
+    assert "slider !== focused" in inputs and "box !== focused" in inputs
+    assert "hd.draft[state]" in inputs
+    # The rows' error messages are cleared only by the head's own save, reset or revert.
+    assert "clearHeadMessages()" not in render
+    for name in ("saveHead", "resetHead", "revertHead"):
+        assert "clearHeadMessages()" in _fn(name), name
+    assert "inputs: new Map()" in JS and "shape: null" in JS
 
 
 def test_head_errors_go_under_their_row():
