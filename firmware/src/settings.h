@@ -1,7 +1,7 @@
 #pragma once
 // The robot's settings (Wi-Fi, server address, token, and the wake word), typed once over
 // serial and kept in NVS, so they survive reflashing and nothing secret goes into the build.
-// The wake word's settings and the asleep look live in their own NVS namespaces, so `forget`
+// The wake word's settings and the asleep look and pose live in their own NVS namespaces, so `forget`
 // leaves them alone.
 //
 // Not thread-safe: the getters return static buffers that the setters overwrite, so read
@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "eye_model.h"
+#include "head_pose.h"
 
 namespace settings {
 
@@ -45,6 +46,14 @@ const char* setWakeThreshold(uint8_t hundredths);
 bool sleepLook(eye::Look* out);
 void setSleepLook(const eye::Look& look);
 bool sleepLookPending();   // a newer look waits to be written
-void loop(uint32_t now);   // call from loop(): writes a waiting look when allowed
+
+// The head's asleep pose (the server's sleep_pose), the same way: namespace `looks`, key
+// `pose`, not wiped by `forget`, written only when the bytes differ, at most once a minute
+// (its own timer). sleepPose() is false if none is saved (use head::Pose{}, the droop).
+bool sleepPose(head::Pose* out);
+void setSleepPose(const head::Pose& pose);
+bool sleepPosePending();   // a newer pose waits to be written
+
+void loop(uint32_t now);   // call from loop(): writes a waiting look or pose when allowed
 
 }  // namespace settings

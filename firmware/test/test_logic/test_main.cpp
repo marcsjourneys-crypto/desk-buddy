@@ -1219,6 +1219,68 @@ void test_axis_across_millis_wrap() {
   TEST_ASSERT_EQUAL_UINT32(0, duty);
 }
 
+void test_pose_blob_refuses_tilt_speed_and_inf() {
+  head::Pose back = poseOf(1, 2, 30);
+  const float cases[][3] = {
+      {0, 21, 90},  {0, -21, 90},       {0, 0, 19},  {0, 0, 181},  // tilt, speed out of range
+      {INFINITY, 0, 90}, {-INFINITY, 0, 90}, {0, INFINITY, 90}, {0, -INFINITY, 90},
+      {0, 0, INFINITY},  {0, 0, -INFINITY}, {0, NAN, 90},  {0, 0, NAN},
+  };
+  for (const auto& c : cases) {
+    uint8_t bytes[head::kPoseBlobSize];
+    bytes[0] = head::kPoseBlobVersion;
+    memcpy(bytes + 1, c, sizeof(c));
+    TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes), &back));
+  }
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, back.pan);
+  TEST_ASSERT_EQUAL_FLOAT(2.0f, back.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(30.0f, back.speed);
+}
+
+void test_axis_stop_during_settle() {
+  servo::Axis a;
+  uint32_t duty = 0;
+  a.moveTo(10, 60, 0, 100);  // 100 ms
+  TEST_ASSERT_TRUE(a.update(100, &duty));  // arrived: the settle begins
+  TEST_ASSERT_TRUE(a.update(150, &duty));
+  TEST_ASSERT_NOT_EQUAL(0, duty);
+  a.stop();  // within the 200 ms settle
+  TEST_ASSERT_FALSE(a.moving(160));
+  TEST_ASSERT_TRUE(a.update(160, &duty));
+  TEST_ASSERT_EQUAL_UINT32(0, duty);
+  TEST_ASSERT_EQUAL_FLOAT(10.0f, a.angle);
+  TEST_ASSERT_FALSE(a.update(300, &duty));  // nothing more, not even the settle's end
+  TEST_ASSERT_FALSE(a.update(400, &duty));
+}
+
+void test_axis_refuses_non_finite() {
+  servo::Axis a;
+  uint32_t duty = 0;
+  a.moveTo(NAN, 60, 0, 90);
+  a.moveTo(INFINITY, 60, 0, 90);
+  a.moveTo(10, 60, 0, NAN);
+  a.moveTo(10, 60, 0, INFINITY);
+  a.jumpTo(NAN, 60, 0);
+  a.jumpTo(-INFINITY, 60, 0);
+  TEST_ASSERT_FALSE(a.moving(0));
+  TEST_ASSERT_FALSE(a.update(10, &duty));  // nothing started
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, a.angle);
+  // Mid-move, a bad target leaves the move as it was.
+  a.moveTo(40, 60, 0, 80);  // 500 ms
+  a.moveTo(NAN, 60, 100, 80);
+  a.moveTo(20, 60, 100, NAN);
+  TEST_ASSERT_TRUE(a.update(500, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(40.0f, a.angle);
+  // clampAngle: a negative or NaN limit counts as 0, and a NaN angle becomes 0.
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, servo::clampAngle(10, -5));
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, servo::clampAngle(-10, -5));
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, servo::clampAngle(10, NAN));
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, servo::clampAngle(NAN, 60));
+  TEST_ASSERT_EQUAL_FLOAT(60.0f, servo::clampAngle(INFINITY, 60));
+  TEST_ASSERT_EQUAL_FLOAT(-60.0f, servo::clampAngle(-INFINITY, 60));
+  TEST_ASSERT_EQUAL_UINT32(1500, servo::angleToPulseUs(NAN));
+}
+
 void test_look_for_emotion() {
   TEST_ASSERT_EQUAL_STRING("idle", lookForEmotion("neutral"));
   TEST_ASSERT_EQUAL_STRING("happy", lookForEmotion("happy"));
@@ -1755,6 +1817,9 @@ void setup() {
   RUN_TEST(test_axis_stop_keeps_angle);
   RUN_TEST(test_axis_jump_and_limit);
   RUN_TEST(test_axis_across_millis_wrap);
+  RUN_TEST(test_pose_blob_refuses_tilt_speed_and_inf);
+  RUN_TEST(test_axis_stop_during_settle);
+  RUN_TEST(test_axis_refuses_non_finite);
   RUN_TEST(test_look_for_emotion);
   RUN_TEST(test_look_for_state);
   RUN_TEST(test_wake_window_mean);

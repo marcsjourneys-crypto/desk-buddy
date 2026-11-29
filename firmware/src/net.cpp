@@ -9,7 +9,9 @@
 #include "eyes.h"
 #include "link_msg.h"
 #include "link_policy.h"
+#include "head_pose.h"
 #include "looks.h"
+#include "servos.h"
 #include "settings.h"
 #include "wake.h"
 #include "wake_mode.h"
@@ -113,6 +115,8 @@ char emotion[16] = "neutral";
 // emotion no longer pick a look here.
 bool serverLooks = false;
 eye::Look lastLook;  // the server's latest, to go back to after an unanswered wake
+// The head's newest pose, held while the mic streams (applyMic).
+head::Hold hold;
 
 // Wake mode (main loop only). The server's wake_config overrides the saved settings, field by
 // field, until restart.
@@ -145,11 +149,23 @@ audio::MicMode micModeFor(wake::Mic m) {
   }
 }
 
-// The mic goes where the gate says, and the wake engine runs only in Wake mode.
+// The mic goes where the gate says, and the wake engine runs only in Wake mode. The head
+// never moves while the mic streams (Hold: a wake's pre-roll waits; Stream: audio goes to the
+// server): the servos freeze before anything else, and the newest pose is held until the mic
+// stops. Wake mode doesn't count.
 void applyMic() {
   const wake::Mic m = gate.mic();
+  const bool busy = m == wake::Mic::Hold || m == wake::Mic::Stream;
+  if (busy) {
+    const bool wasMoving = servos::freeze(true);
+    hold.mic(true, wasMoving);
+  }
   audio::setMicMode(micModeFor(m));
   wake::run(m == wake::Mic::Wake);
+  if (!busy) {
+    servos::freeze(false);
+    if (hold.mic(false, false)) servos::moveTo(hold.target);
+  }
 }
 
 bool elapsed(uint32_t from, uint32_t ms) { return elapsedMs(millis(), from, ms); }
@@ -169,11 +185,14 @@ bool open() {
          state == State::Linked;
 }
 
-// The link is gone: stop the audio and put the eyes to sleep (the server's asleep look, if
-// one is saved).
+// The link is gone: stop the audio and put the eyes and head to sleep (the server's asleep
+// look and pose, if saved; else the built-in ones).
 void linkDown() {
   gate.onLink(false, millis());
-  applyMic();  // Off: the mic reader lets go, the wake engine pauses
+  applyMic();  // Off: the mic reader lets go, the wake engine pauses, the servos thaw
+  head::Pose droop;  // the built-in droop unless one is saved
+  settings::sleepPose(&droop);
+  if (hold.offer(droop)) servos::moveTo(droop);
   audio::dropPreRoll();
   audio::streamStop();
   serverState[0] = '\0';
@@ -260,6 +279,12 @@ void onText(const char* text, size_t len) {
       break;
     case Msg::SleepLook:
       settings::setSleepLook(m.look);
+      break;
+    case Msg::Pose:
+      if (hold.offer(m.pose)) servos::moveTo(m.pose);
+      break;
+    case Msg::SleepPose:
+      settings::setSleepPose(m.pose);
       break;
     case Msg::WakeConfig:
       if (m.hasEnabled) {

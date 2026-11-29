@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr char kFwVersion[] = "0.4.0-looks";
+constexpr char kFwVersion[] = "0.5.0-poses";
 
 char line[301];  // room for "token " plus a 256-char token
 size_t lineLen = 0;
@@ -99,6 +99,7 @@ void printHelp() {
   Serial.println("  forget                    wipe the Wi-Fi, server and token");
   Serial.println("  net                       Wi-Fi, link state, reconnects, mic frames, wake, heap");
   Serial.println("  look                      the asleep look the server saved (read only)");
+  Serial.println("  pose                      the asleep head pose the server saved (read only)");
 }
 
 void printParams(const char* side, const eye::Params& p) {
@@ -134,6 +135,21 @@ void printSleepLook() {
     }
   }
   if (settings::sleepLookPending()) {
+    Serial.println("  (a newer one waits to be saved: at most one write a minute)");
+  }
+}
+
+// `pose`: the saved asleep pose (the server's sleep_pose). Poses hold no secrets.
+void printSleepPose() {
+  head::Pose p;
+  if (settings::sleepPose(&p)) {
+    Serial.printf("Asleep pose: pan %.4g, tilt %.4g, speed %.4g\n", p.pan, p.tilt, p.speed);
+  } else {
+    const head::Pose d;
+    Serial.printf("Asleep pose: none saved (the built-in droop: pan %.4g, tilt %.4g)\n", d.pan,
+                  d.tilt);
+  }
+  if (settings::sleepPosePending()) {
     Serial.println("  (a newer one waits to be saved: at most one write a minute)");
   }
 }
@@ -258,6 +274,8 @@ bool handleSettings(const char* name, char* raw) {
     net::printStatus();
   } else if (!strcmp(name, "look")) {
     printSleepLook();
+  } else if (!strcmp(name, "pose")) {
+    printSleepPose();
   } else {
     return false;
   }
@@ -560,7 +578,15 @@ void setup() {
   }
   if (!audio::beginSpeaker()) Serial.println("Speaker: not started");
   if (!audio::beginMic()) Serial.println("Mic: not started");
-  if (!servos::begin()) Serial.println("Servos: not started");
+  if (servos::begin()) {
+    // The real position is unknown at power-on: straight to the asleep pose (the server's,
+    // if one is saved; else the built-in droop), the one move that isn't eased.
+    head::Pose asleepPose;
+    settings::sleepPose(&asleepPose);
+    servos::jumpTo(asleepPose);
+  } else {
+    Serial.println("Servos: not started");
+  }
   // The wake engine takes ~30 KB of internal RAM: claim it before Wi-Fi does, if it's on.
   if (wake::haveModel() && settings::wakeOn()) {
     if (const char* error = wake::begin()) Serial.printf("Wake word off: %s\n", error);
@@ -573,6 +599,7 @@ void setup() {
 void loop() {
   net::loop();
   settings::loop(millis());
+  servos::update(millis());
   eyes::update(millis());
   pollSerial();
   delay(1);

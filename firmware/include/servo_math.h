@@ -11,7 +11,11 @@ constexpr uint32_t kFreqHz = 50;
 constexpr uint8_t kBits = 14;
 constexpr uint32_t kPeriodUs = 1000000 / kFreqHz;  // 20 ms
 
+// Clamps to +-limit. A limit that isn't positive (or is NaN) counts as 0, and a NaN angle
+// becomes 0, so nothing NaN reaches the float-to-int casts below.
 inline float clampAngle(float deg, float limit) {
+  if (!(limit > 0)) limit = 0;
+  if (deg != deg) return 0;
   return deg > limit ? limit : (deg < -limit ? -limit : deg);
 }
 
@@ -59,15 +63,18 @@ struct Axis {
   uint32_t arrivedAt = 0;
   bool resting = false;  // a stop() whose duty 0 isn't written yet
 
-  // An eased move to `target` (clamped to +-limit) at `degPerSec` at most.
+  // An eased move to `target` (clamped to +-limit) at `degPerSec` at most (0 or less: at
+  // once). A target or speed that isn't finite changes nothing.
   void moveTo(float target, float limit, uint32_t now, float degPerSec) {
+    if (!isfinite(target) || !isfinite(degPerSec)) return;
     motion.moveTo(angle, clampAngle(target, limit), now, degPerSec);
     arrived = false;
     driving = true;
     resting = false;
   }
 
-  // At once, then the settle (for boot, where the real position is unknown).
+  // At once, then the settle (for boot, where the real position is unknown). A target that
+  // isn't finite changes nothing.
   void jumpTo(float target, float limit, uint32_t now) { moveTo(target, limit, now, 0); }
 
   // Stop where it is: the next update writes duty 0. Stopping at rest writes nothing.

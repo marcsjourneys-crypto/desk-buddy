@@ -23,37 +23,77 @@ bool wakeOnVal = true;
 uint8_t wakeThresholdVal = 0;
 
 constexpr char kLooksNamespace[] = "looks";  // not wiped by forget()
-constexpr char kSleepKey[] = "asleep";
+constexpr char kSleepKey[] = "asleep";  // the asleep look
+constexpr char kPoseKey[] = "pose";     // the asleep pose
 constexpr uint32_t kLookWriteGapMs = 60000;
-uint8_t savedLook[eye::kLookBlobSize];    // what NVS holds
-bool haveSavedLook = false;
-uint8_t pendingLook[eye::kLookBlobSize];  // newer, waiting to be written
-bool havePendingLook = false;
-bool lookWritten = false;  // since boot; the first write may go at once
-uint32_t lookWrittenAt = 0;
-bool lookErrorLogged = false;
 
-// Writes the waiting look if a minute has passed since the last write (or try).
-void flushLook(uint32_t now) {
-  if (!havePendingLook) return;
-  if (lookWritten && now - lookWrittenAt < kLookWriteGapMs) return;
-  lookWritten = true;
-  lookWrittenAt = now;  // a failed write waits a minute too
-  Preferences p;
-  bool saved = false;
-  if (p.begin(kLooksNamespace, false)) {
-    saved = p.putBytes(kSleepKey, pendingLook, sizeof(pendingLook)) == sizeof(pendingLook);
-    p.end();
+// One blob in the `looks` namespace, written from loop() at most once a minute and only when
+// its bytes differ from what NVS holds: the asleep look and the asleep pose each have one.
+template <size_t N>
+struct SavedBlob {
+  const char* key;
+  const char* what;  // for the error line
+  uint8_t saved[N];    // what NVS holds
+  bool haveSaved = false;
+  uint8_t pending[N];  // newer, waiting to be written
+  bool havePending = false;
+  bool written = false;  // since boot; the first write may go at once
+  uint32_t writtenAt = 0;
+  bool errorLogged = false;
+
+  // Reads the saved bytes; `valid` checks them (an older version or a damaged blob counts
+  // as none saved).
+  void load(Preferences& p, bool (*valid)(const uint8_t*, size_t)) {
+    if (p.isKey(key) && p.getBytesLength(key) == N && p.getBytes(key, saved, N) == N) {
+      haveSaved = valid(saved, N);
+    }
   }
-  if (!saved) {
-    if (!lookErrorLogged) Serial.println("Couldn't save the asleep look (NVS error)");
-    lookErrorLogged = true;
-    return;
+
+  // Only marked here (this runs in the WebSocket callback); flush() writes it.
+  void set(const uint8_t* bytes) {
+    if (haveSaved && !memcmp(bytes, saved, N)) {
+      havePending = false;  // back to what's saved: nothing to write
+      return;
+    }
+    memcpy(pending, bytes, N);
+    havePending = true;
   }
-  memcpy(savedLook, pendingLook, sizeof(savedLook));
-  haveSavedLook = true;
-  havePendingLook = false;
+
+  // Writes the waiting blob if a minute has passed since the last write (or try).
+  void flush(uint32_t now) {
+    if (!havePending) return;
+    if (written && now - writtenAt < kLookWriteGapMs) return;
+    written = true;
+    writtenAt = now;  // a failed write waits a minute too
+    Preferences p;
+    bool ok = false;
+    if (p.begin(kLooksNamespace, false)) {
+      ok = p.putBytes(key, pending, N) == N;
+      p.end();
+    }
+    if (!ok) {
+      if (!errorLogged) Serial.printf("Couldn't save the asleep %s (NVS error)\n", what);
+      errorLogged = true;
+      return;
+    }
+    memcpy(saved, pending, N);
+    haveSaved = true;
+    havePending = false;
+  }
+};
+
+bool validLook(const uint8_t* b, size_t n) {
+  eye::Look look;
+  return eye::unpackLook(b, n, &look);
 }
+
+bool validPose(const uint8_t* b, size_t n) {
+  head::Pose pose;
+  return head::unpackPose(b, n, &pose);
+}
+
+SavedBlob<eye::kLookBlobSize> lookBlob{kSleepKey, "look"};
+SavedBlob<head::kPoseBlobSize> poseBlob{kPoseKey, "pose"};
 
 // Copies, truncating to fit; the setters have already checked the length.
 void copy(char* dst, size_t cap, const char* src) {
@@ -112,12 +152,8 @@ void load() {
   }
   Preferences l;
   if (!l.begin(kLooksNamespace, true)) return;  // read-only; none yet until the first write
-  eye::Look look;
-  if (l.isKey(kSleepKey) && l.getBytesLength(kSleepKey) == sizeof(savedLook) &&
-      l.getBytes(kSleepKey, savedLook, sizeof(savedLook)) == sizeof(savedLook)) {
-    // An older version or a damaged blob: as if none were saved.
-    haveSavedLook = eye::unpackLook(savedLook, sizeof(savedLook), &look);
-  }
+  lookBlob.load(l, validLook);
+  poseBlob.load(l, validPose);
   l.end();
 }
 
@@ -222,23 +258,32 @@ const char* setWakeThreshold(uint8_t hundredths) {
 }
 
 bool sleepLook(eye::Look* out) {
-  return haveSavedLook && eye::unpackLook(savedLook, sizeof(savedLook), out);
+  return lookBlob.haveSaved && eye::unpackLook(lookBlob.saved, sizeof(lookBlob.saved), out);
 }
 
 void setSleepLook(const eye::Look& look) {
   uint8_t bytes[eye::kLookBlobSize];
   eye::packLook(look, bytes);
-  if (haveSavedLook && !memcmp(bytes, savedLook, sizeof(bytes))) {
-    havePendingLook = false;  // back to what's saved: nothing to write
-    return;
-  }
-  // Only marked here (this runs in the WebSocket callback); loop() writes it.
-  memcpy(pendingLook, bytes, sizeof(bytes));
-  havePendingLook = true;
+  lookBlob.set(bytes);
 }
 
-bool sleepLookPending() { return havePendingLook; }
+bool sleepLookPending() { return lookBlob.havePending; }
 
-void loop(uint32_t now) { flushLook(now); }
+bool sleepPose(head::Pose* out) {
+  return poseBlob.haveSaved && head::unpackPose(poseBlob.saved, sizeof(poseBlob.saved), out);
+}
+
+void setSleepPose(const head::Pose& pose) {
+  uint8_t bytes[head::kPoseBlobSize];
+  head::packPose(pose, bytes);
+  poseBlob.set(bytes);
+}
+
+bool sleepPosePending() { return poseBlob.havePending; }
+
+void loop(uint32_t now) {
+  lookBlob.flush(now);
+  poseBlob.flush(now);
+}
 
 }  // namespace settings
