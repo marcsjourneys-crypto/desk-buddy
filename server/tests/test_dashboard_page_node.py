@@ -26,6 +26,11 @@ def test_the_cases_are_found():
         "a_snap_that_changes_kind_takes_the_normal_way",
         "a_stop_goes_after_the_preview_on_its_way",
         "a_preview_queued_before_a_stop_is_never_sent",
+        "a_pose_preview_posts_its_own_path_and_key",
+        "a_pose_stop_goes_to_its_own_path",
+        "the_default_preview_still_posts_a_look",
+        "merge_head_takes_the_saved_poses_when_not_edited",
+        "merge_head_keeps_edits_and_moves_revert_to_the_new_save",
     ):
         assert needed in CASES
 

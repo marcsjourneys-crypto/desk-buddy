@@ -1876,6 +1876,39 @@ def test_a_failing_pose_page_closed_hook_still_ends_the_look_preview(tmp_path, c
     assert "the pose driver's page-closed hook failed" in caplog.text
 
 
+def test_a_failing_look_page_closed_hook_still_ends_the_pose_preview(tmp_path, caplog):
+    store, switch, _, pose_driver = poses_parts(tmp_path)
+    pose_driver.on_robot(True, True)
+    closed = []
+
+    class Broken:
+        robot_looks = False
+
+        def on_page_closed(self):
+            closed.append(True)
+            raise RuntimeError("boom")
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=Broken(), pose_driver=pose_driver
+        ) as d:
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin):
+                status, _, _ = await call(
+                    "POST",
+                    d.base + "/api/expressions/pose-preview",
+                    body={"pose": pose_json(pan=20)},
+                    headers=change_headers(d),
+                )
+                assert status == 200 and pose_driver.previewing
+            async with asyncio.timeout(2):
+                while not closed or pose_driver.previewing:
+                    await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert switch.sent[-1] == ("pose", default_library().head["idle"])
+    assert "the look driver's page-closed hook failed" in caplog.text
+
+
 @pytest.mark.parametrize(
     "headers",
     [

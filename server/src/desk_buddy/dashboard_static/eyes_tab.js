@@ -10,7 +10,8 @@
 //                                  field; the rest in `general`
 //   mergeItems(items, entries, newKey)
 //                                  the editor's items after a fresh library (see below)
-//   createPreview(deps)            Show on robot's queue (see below)
+//   mergeHead(prior, saved)        the head editor's state after a fresh library (see below)
+//   createPreview(deps)            Show on robot's (and Move on robot's) queue (see below)
 
 (() => {
   const PREVIEW_PATH = "/api/expressions/preview";
@@ -83,9 +84,21 @@
     return merged;
   }
 
-  // Show on robot. deps: api(method, path, body, extra), now(), setTimeout, clearTimeout,
-  // look() (the look to show, or null), onOk(), onError(error) (a 409 means refused),
-  // timeout() (fetch options that end a request, or {}).
+  // The head's poses: { saved (the saved poses), base (what Revert goes back to), draft
+  // (the working copy) }. Like an item: the saved poses are taken as they are now, unless
+  // the draft has unsaved edits: then it stays (and Revert goes to the new poses).
+  function mergeHead(prior, saved) {
+    if (prior && canon(prior.draft) !== canon(prior.base)) {
+      return { saved, base: saved, draft: prior.draft };
+    }
+    return { saved, base: saved, draft: clone(saved) };
+  }
+
+  // Show on robot (and Move on robot). deps: api(method, path, body, extra), now(),
+  // setTimeout, clearTimeout, look() (the look to show, or null), onOk(), onError(error)
+  // (a 409 means refused), timeout() (fetch options that end a request, or {}). Optional,
+  // for another preview: path and stopPath (the eyes' by default), key (the body's key,
+  // "look" by default) and value() (what to send, or null; look() by default).
   //
   // - edited() sends the newest look, at most once per 100 ms and one request at a time.
   // - off(ordered, now) stops: `ordered` queues a stop behind any preview on its way,
@@ -105,6 +118,10 @@
       queue: Promise.resolve(),
     };
     const options = (extra) => ({ ...(deps.timeout ? deps.timeout() : {}), ...extra });
+    const path = deps.path || PREVIEW_PATH;
+    const stopPath = deps.stopPath || STOP_PATH;
+    const key = deps.key || "look";
+    const value = deps.value || deps.look;
 
     function clearTimer() {
       if (s.timer !== null) deps.clearTimeout(s.timer);
@@ -119,7 +136,7 @@
         }, STOP_GRACE_MS);
       };
       return deps
-        .api("POST", STOP_PATH, undefined, options(extra))
+        .api("POST", stopPath, undefined, options(extra))
         .catch(() => {})
         .then(settled);
     }
@@ -142,15 +159,16 @@
         s.again = true;
         return;
       }
-      const look = deps.look();
-      if (!look) return;
+      const shown = value();
+      if (!shown) return;
+      const body = { [key]: shown };
       s.busy = true;
       s.lastSent = deps.now();
       const gen = s.gen;
       s.queue = s.queue.then(async () => {
         try {
           if (gen !== s.gen) return; // a stop came after it was queued: never sent
-          await deps.api("POST", PREVIEW_PATH, { look }, options({}));
+          await deps.api("POST", path, body, options({}));
           if (gen === s.gen) deps.onOk();
         } catch (error) {
           if (gen === s.gen && s.on) deps.onError(error);
@@ -208,5 +226,13 @@
     };
   }
 
-  window.CarlEyesTab = Object.freeze({ clone, canon, isDirty, routeErrors, mergeItems, createPreview });
+  window.CarlEyesTab = Object.freeze({
+    clone,
+    canon,
+    isDirty,
+    routeErrors,
+    mergeItems,
+    mergeHead,
+    createPreview,
+  });
 })();

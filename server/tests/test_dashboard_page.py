@@ -547,8 +547,10 @@ def test_every_eyes_request_goes_through_api_with_the_token():
         assert call in JS, call
     # The preview queue gets app.js's api() (which sets the token) and nothing else.
     assert "createPreview({\n    api," in JS
-    assert 'deps.api("POST", PREVIEW_PATH, { look }, options({}))' in TAB
-    assert '.api("POST", STOP_PATH, undefined, options(extra))' in TAB
+    assert 'deps.api("POST", path, body, options({}))' in TAB
+    assert '.api("POST", stopPath, undefined, options(extra))' in TAB
+    assert "const path = deps.path || PREVIEW_PATH;" in TAB
+    assert "const stopPath = deps.stopPath || STOP_PATH;" in TAB
     assert "stopRequest({ keepalive: true })" in TAB
     assert 'PREVIEW_PATH = "/api/expressions/preview"' in TAB
     assert 'STOP_PATH = "/api/expressions/preview/stop"' in TAB

@@ -121,7 +121,7 @@ cases.a_snap_that_changes_kind_takes_the_normal_way = () => {
 
 // ------------------------------------------------------------------ the preview queue
 
-function harness() {
+function harness(overrides = {}) {
   const clock = { now: 0 };
   const timers = [];
   const calls = [];
@@ -147,6 +147,7 @@ function harness() {
     look: () => look,
     onOk: () => (events.ok += 1),
     onError: (e) => events.errors.push(e),
+    ...overrides,
   });
   const run = async (ms) => {
     clock.now += ms;
@@ -293,7 +294,97 @@ cases.a_refused_preview_is_reported_only_while_on = async () => {
   assert.strictEqual(late.events.errors.length, 0); // nothing to report any more
 };
 
+const POSE_PATHS = {
+  path: "/api/expressions/pose-preview",
+  stopPath: "/api/expressions/pose-preview/stop",
+  key: "pose",
+};
+
+cases.a_pose_preview_posts_its_own_path_and_key = async () => {
+  let pose = { pan: 10, tilt: 8, speed: 90 };
+  const h = harness({ ...POSE_PATHS, value: () => pose, look: () => assert.fail("look() asked") });
+  h.p.start();
+  await flush();
+  assert.strictEqual(h.calls.length, 1);
+  assert.strictEqual(h.calls[0].method, "POST");
+  assert.strictEqual(h.calls[0].path, "/api/expressions/pose-preview");
+  assert.deepStrictEqual(Object.keys(h.calls[0].body), ["pose"]);
+  assert.deepStrictEqual(h.calls[0].body.pose, { pan: 10, tilt: 8, speed: 90 });
+  await h.answer(0);
+  assert.strictEqual(h.events.ok, 1);
+  pose = { pan: -20, tilt: 0, speed: 45 };
+  h.p.edited();
+  await h.run(100);
+  assert.strictEqual(h.calls[1].path, "/api/expressions/pose-preview");
+  assert.deepStrictEqual(h.calls[1].body.pose, { pan: -20, tilt: 0, speed: 45 }); // the newest
+};
+
+cases.a_pose_stop_goes_to_its_own_path = async () => {
+  const h = harness({ ...POSE_PATHS, value: () => ({ pan: 0, tilt: 0, speed: 90 }) });
+  h.p.start();
+  await flush();
+  await h.answer(0);
+  h.p.off(true);
+  await flush();
+  assert.strictEqual(h.calls[1].path, "/api/expressions/pose-preview/stop");
+  assert.strictEqual(h.calls[1].body, undefined);
+  h.p.start();
+  await flush();
+  h.p.off(false, true); // a page going away
+  await flush();
+  const last = h.calls[h.calls.length - 1];
+  assert.strictEqual(last.path, "/api/expressions/pose-preview/stop");
+  assert.strictEqual(last.extra.keepalive, true);
+};
+
+cases.the_default_preview_still_posts_a_look = async () => {
+  const h = harness();
+  h.p.start();
+  await flush();
+  assert.strictEqual(h.calls[0].path, "/api/expressions/preview");
+  assert.deepStrictEqual(Object.keys(h.calls[0].body), ["look"]);
+  assert.deepStrictEqual(h.calls[0].body.look, { kind: "shape", n: 0 });
+  await h.answer(0);
+  h.p.off(true);
+  await flush();
+  assert.strictEqual(h.calls[1].path, "/api/expressions/preview/stop");
+};
+
 // ------------------------------------------------------------------ the merge and errors
+
+const HEAD = (thinkingPan = 10) => ({
+  idle: { pan: 0, tilt: 0, speed: 90 },
+  thinking: { pan: thinkingPan, tilt: 8, speed: 90 },
+  speaking: { pan: 0, tilt: 5, speed: 90 },
+  asleep: { pan: 0, tilt: -15, speed: 90 },
+});
+
+cases.merge_head_takes_the_saved_poses_when_not_edited = () => {
+  const { CarlEyesTab: T } = load(tabPath);
+  const first = T.mergeHead(null, HEAD());
+  assert.strictEqual(T.canon(first.saved), T.canon(HEAD()));
+  assert.strictEqual(T.canon(first.base), T.canon(HEAD()));
+  assert.strictEqual(T.canon(first.draft), T.canon(HEAD()));
+  first.draft.idle.pan = 5; // the draft is a copy: the saved poses are untouched
+  assert.strictEqual(first.saved.idle.pan, 0);
+  first.draft.idle.pan = 0; // back as it was: not dirty
+  const second = T.mergeHead(first, HEAD(30)); // saved elsewhere
+  assert.strictEqual(second.draft.thinking.pan, 30);
+  assert.strictEqual(second.base.thinking.pan, 30);
+  assert.strictEqual(second.saved.thinking.pan, 30);
+  assert.strictEqual(T.mergeHead(undefined, HEAD()).draft.thinking.pan, 10);
+};
+
+cases.merge_head_keeps_edits_and_moves_revert_to_the_new_save = () => {
+  const { CarlEyesTab: T } = load(tabPath);
+  const prior = T.mergeHead(null, HEAD());
+  prior.draft.speaking.tilt = 12; // an unsaved edit
+  const merged = T.mergeHead(prior, HEAD(30));
+  assert.strictEqual(merged.draft.speaking.tilt, 12); // kept
+  assert.strictEqual(merged.draft.thinking.pan, 10); // the draft as it was
+  assert.strictEqual(merged.base.thinking.pan, 30); // Revert goes to the newest
+  assert.strictEqual(merged.saved.thinking.pan, 30);
+};
 
 cases.the_merge_keeps_drafts_and_remote_deletes = () => {
   const { CarlEyesTab: T } = load(tabPath);
