@@ -86,7 +86,8 @@ def _never_raises(fallback: Any = None) -> Callable[[Callable[..., Any]], Callab
             try:
                 return method(self, *args)
             except Exception:
-                log.exception("Looks: %s failed", method.__name__)
+                # The qualname names the class, as pose_driver.py uses this too.
+                log.exception("Looks: %s failed", method.__qualname__)
                 return fallback() if callable(fallback) else fallback
 
         return safe
