@@ -407,6 +407,20 @@ button[hidden] { display: none; }
 .eye-field input[type="color"] { width: 64px; height: 30px; padding: 0; border: 1px solid var(--line); background: var(--bg); }
 .eyes-fields h3 { margin-top: 12px; }
 #eyes-delete.confirm { background: var(--red); color: #2a1210; border-color: var(--red); }
+/* The head's poses: one group per state (a heading and three rows), side by side. */
+.eyes-head { margin-top: 14px; }
+.head-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 4px 18px;
+  margin: 6px 0;
+}
+.head-state h3 { margin: 8px 0 2px; }
+.head-state .eye-field { grid-template-columns: minmax(90px, 120px) minmax(80px, 1fr) 72px; }
+@media (max-width: 800px) {
+  .head-fields { grid-template-columns: 1fr; }
+  .head-state .eye-field { grid-template-columns: 1fr 84px; }
+}
 
 @media (max-width: 800px) {
   .eyes-layout { grid-template-columns: 1fr; }

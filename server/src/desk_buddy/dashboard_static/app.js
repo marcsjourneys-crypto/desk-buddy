@@ -208,6 +208,10 @@
         if (event.look && typeof event.look === "object") showLook(event.look);
         eyesLookEvent(event);
         break;
+      case "pose":
+        // The head's pose: only whether a Move on robot preview ended; never the Live lists.
+        headPoseEvent(event);
+        break;
       case "heard":
         say("you", event.text, `heard in ${ms(event.stt_ms)}`, event.ts);
         break;
@@ -303,6 +307,7 @@
     socket.addEventListener("close", () => {
       releaseTalk();
       previewOff("Preview ended: CARL disconnected.", true);
+      headPreviewOff("Preview ended: CARL disconnected.", true);
       setControls(false);
       setOnline(false);
       setTimeout(connect, delay);
@@ -1542,7 +1547,7 @@
   // expression, in memory only, until Save or Revert (switching expressions or tabs keeps
   // them). Names are lowercase letters; hints are the user's text, shown as text only.
   // The pure parts (the merge, the error routing, the preview queue) are in eyes_tab.js.
-  const { clone, canon, isDirty, routeErrors, mergeItems, createPreview } = CarlEyesTab;
+  const { clone, canon, isDirty, routeErrors, mergeItems, mergeHead, createPreview } = CarlEyesTab;
   const NAME_RULE = /^[a-z]{2,20}$/; // expressions._NAME
   const REQUEST_MS = 5000; // a preview or a stop that takes longer is given up
   const KINDS = ["shape", "thinking", "surprised", "excited"];
@@ -1598,6 +1603,32 @@
     onError: previewFailed,
   });
 
+  // The head's poses (one per state in view.head_states): saved, base (what Revert goes
+  // back to) and draft, from mergeHead; `active` is the state last edited, the one Move
+  // on robot sends.
+  const hd = {
+    saved: null,
+    base: null,
+    draft: null,
+    active: "idle",
+    busy: false, // a head save or reset from this page is running
+    fields: new Map(), // an error's field ("thinking pan") -> its message
+  };
+  // Move on robot: the same queue as Show on robot, with the pose endpoints.
+  const headPreview = createPreview({
+    api,
+    now: () => performance.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    timeout: () => (typeof AbortSignal.timeout === "function" ? { signal: AbortSignal.timeout(REQUEST_MS) } : {}),
+    path: "/api/expressions/pose-preview",
+    stopPath: "/api/expressions/pose-preview/stop",
+    key: "pose",
+    value: () => (hd.draft && hd.draft[hd.active] ? clone(hd.draft[hd.active]) : null),
+    onOk: headPreviewOk,
+    onError: headPreviewFailed,
+  });
+
   function newKey() {
     ex.added += 1;
     return `new:${ex.added}`;
@@ -1633,6 +1664,7 @@
   // Leaving the tab: the preview stops; the edits stay in memory.
   function leaveEyes() {
     previewOff("", true);
+    headPreviewOff("", true);
     if (ex.editor) ex.editor.stop();
     if (ex.thumb) ex.thumb.stop();
     ex.editor = null;
@@ -1647,6 +1679,10 @@
     ex.items = mergeItems(ex.items, view.library.expressions, newKey);
     if (selected && ex.items.includes(selected)) ex.selected = selected.key; // re-keyed
     if (!selectedItem()) ex.selected = ex.items.length ? ex.items[0].key : null;
+    const head = mergeHead(hd.draft ? hd : null, view.library.head);
+    hd.saved = head.saved;
+    hd.base = head.base;
+    hd.draft = head.draft;
     renderEyes();
   }
 
@@ -1667,6 +1703,7 @@
       : "";
     note.hidden = !note.textContent;
     renderRobotSwitch();
+    renderHead();
   }
 
   function renderRobotSwitch() {
@@ -2018,6 +2055,7 @@
     ex.busy = true;
     const item = selectedItem();
     if (item) updateEditorButtons(item);
+    updateHeadButtons();
     try {
       let view;
       try {
@@ -2041,6 +2079,7 @@
       const now = selectedItem();
       if (now) updateEditorButtons(now);
       if (ex.view) renderStates();
+      updateHeadButtons();
     }
   }
 
@@ -2263,7 +2302,9 @@
     try {
       const view = await api("GET", "/api/expressions");
       ex.view.robot_looks = Boolean(view && view.robot_looks);
+      ex.view.robot_poses = Boolean(view && view.robot_poses);
       renderRobotSwitch();
+      renderHeadSwitch();
     } catch (_) {
       // the next load tries again
     }
@@ -2274,9 +2315,13 @@
     else previewOff("", true);
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") previewOff("Stopped: the page was hidden.", true, true);
+    if (document.visibilityState === "hidden") {
+      previewOff("Stopped: the page was hidden.", true, true);
+      headPreviewOff("Stopped: the page was hidden.", true, true);
+    }
   });
   window.addEventListener("pagehide", stopPreviewNow);
+  window.addEventListener("pagehide", stopHeadPreviewNow);
 
   $("eyes-save").addEventListener("click", saveExpression);
   $("eyes-revert").addEventListener("click", revertExpression);
@@ -2307,6 +2352,257 @@
       $("eyes-add-cancel").click();
     }
   });
+
+  // ---- The head: a pose (pan, tilt, speed) per state, saved with the library
+
+  const HEAD_STATE_LABELS = {
+    idle: "Idle",
+    thinking: "Thinking",
+    speaking: "Speaking",
+    asleep: "Asleep (the robot keeps a copy)",
+  };
+  const HEAD_FIELD_LABELS = { pan: "Turn (left/right)", tilt: "Tilt (up/down)", speed: "Speed (°/s)" };
+  const HEAD_FIELDS = ["pan", "tilt", "speed"];
+
+  function headDirty() {
+    return Boolean(hd.draft) && canon(hd.draft) !== canon(hd.base);
+  }
+
+  function renderHead() {
+    const view = ex.view;
+    const box = $("head-fields");
+    hd.fields.clear();
+    if (!view || !hd.draft || !view.head_ranges) {
+      box.replaceChildren();
+      updateHeadButtons();
+      return;
+    }
+    const groups = view.head_states.map((state) =>
+      el(
+        "div",
+        { class: "head-state" },
+        el("h3", { text: HEAD_STATE_LABELS[state] || state }),
+        ...HEAD_FIELDS.map((field) => headRow(state, field)),
+      ),
+    );
+    box.replaceChildren(...groups);
+    updateHeadButtons();
+    renderHeadSwitch();
+  }
+
+  // A slider and a number box for one state's field, its range from the server's
+  // HEAD_RANGES. A typed value outside the range is kept, so Save shows the reason.
+  function headRow(state, field) {
+    const [lo, hi] = ex.view.head_ranges[field];
+    const id = `head-f-${state}-${field}`;
+    const label = HEAD_FIELD_LABELS[field];
+    const current = hd.draft[state][field];
+    const slider = el("input", {
+      type: "range",
+      min: lo,
+      max: hi,
+      step: 1,
+      value: current,
+      "aria-label": `${HEAD_STATE_LABELS[state] || state}: ${label} (slider)`,
+    });
+    const box = el("input", { type: "number", id, min: lo, max: hi, step: 1, value: current });
+    const set = (value) => {
+      hd.draft[state][field] = value;
+      hd.active = state;
+      updateHeadButtons();
+      headPreview.edited();
+    };
+    slider.addEventListener("input", () => {
+      box.value = slider.value;
+      set(Number(slider.value));
+    });
+    box.addEventListener("input", () => {
+      const value = Number(box.value);
+      if (box.value.trim() === "" || !Number.isFinite(value)) return;
+      slider.value = String(value);
+      set(value);
+    });
+    const msg = el("span", { class: "msg" });
+    hd.fields.set(`${state} ${field}`, msg);
+    return el("div", { class: "eye-field" }, el("label", { class: "label", htmlFor: id, text: label }), slider, box, msg);
+  }
+
+  function updateHeadButtons() {
+    const busy = hd.busy || ex.busy;
+    const ready = Boolean(ex.view && hd.draft);
+    const atDefaults = ready && canon(hd.saved) === canon(ex.view.head_defaults) && !headDirty();
+    $("head-save").disabled = busy || !ready || !headDirty();
+    $("head-revert").disabled = busy || !ready || !headDirty();
+    $("head-reset").disabled = busy || !ready || atDefaults;
+  }
+
+  function clearHeadMessages() {
+    for (const msg of hd.fields.values()) {
+      msg.textContent = "";
+      msg.className = "msg";
+    }
+    $("head-msg").textContent = "";
+    $("head-msg").className = "msg";
+  }
+
+  // The server's "where: problem" sentences: "head thinking pan: …" from a save, or
+  // "pose pan: …" from a preview (then `state` says whose row it is).
+  function showHeadErrors(errors, prefix, fallback, state = null) {
+    const key = (field) => (state ? `${state} ${field}` : field);
+    const { fields, general } = routeErrors(errors, prefix, (field) => hd.fields.has(key(field)));
+    for (const [field, texts] of fields) {
+      const msg = hd.fields.get(key(field));
+      msg.textContent = [msg.textContent, ...texts].filter(Boolean).join(" ");
+      msg.className = "msg error";
+    }
+    const line = $("head-msg");
+    line.textContent = general.length ? general.join(" ") : fallback;
+    line.className = "msg error";
+  }
+
+  function headFailed(error, fallback) {
+    if (error.data && Array.isArray(error.data.errors)) showHeadErrors(error.data.errors, "head", fallback);
+    else {
+      $("head-msg").textContent = error.message;
+      $("head-msg").className = "msg error";
+    }
+  }
+
+  function headSaved(text) {
+    $("head-msg").textContent = text;
+    $("head-msg").className = "msg";
+  }
+
+  // The saved library with the head's draft in it. `sent` is what goes: edits made
+  // while the save runs stay unsaved (mergeHead keeps a draft that differs from it).
+  async function saveHead() {
+    if (!ex.view || !hd.draft || hd.busy || ex.busy) return;
+    clearHeadMessages();
+    const sent = clone(hd.draft);
+    hd.busy = true;
+    try {
+      await putLibrary({ expressions: ex.view.library.expressions, states: ex.view.library.states, head: sent }, () => {
+        hd.base = sent;
+      });
+      headSaved("Saved: the robot uses it at once.");
+    } catch (error) {
+      headFailed(error, "Not saved: see above.");
+    } finally {
+      hd.busy = false;
+      updateHeadButtons();
+    }
+  }
+
+  // A copy: mergeHead's base is the view's own object, which edits must never touch.
+  function revertHead() {
+    if (!hd.base) return;
+    hd.draft = clone(hd.base);
+    clearHeadMessages();
+    renderHead();
+    headPreview.edited();
+  }
+
+  // Saved at once, like a built-in's reset; a PUT, never a DELETE (`head` is also a
+  // legal expression name).
+  async function resetHead() {
+    if (!ex.view || hd.busy || ex.busy) return;
+    clearHeadMessages();
+    hd.busy = true;
+    try {
+      await putLibrary(
+        { expressions: ex.view.library.expressions, states: ex.view.library.states, head: clone(ex.view.head_defaults) },
+        () => {
+          hd.draft = clone(hd.base); // no unsaved edits left: the merge takes the defaults
+        },
+      );
+      headSaved("Back to the defaults.");
+      headPreview.edited();
+    } catch (error) {
+      headFailed(error, "Not reset.");
+    } finally {
+      hd.busy = false;
+      updateHeadButtons();
+    }
+  }
+
+  // ---- Move on robot
+
+  const HEAD_PREVIEW_ON = "On: the head moves while CARL is idle.";
+
+  function setHeadPreviewMsg(text, error, robot) {
+    const msg = $("head-robot-msg");
+    msg.textContent = text;
+    msg.className = error ? "msg error" : "msg";
+    msg.dataset.robot = robot || "";
+  }
+
+  function renderHeadSwitch() {
+    const robot = $("head-robot");
+    const able = Boolean(ex.view && ex.view.robot_poses && hd.draft);
+    robot.disabled = !able;
+    robot.checked = headPreview.on;
+    $("head-robot-label").title = able ? "Move the robot's head to the pose being edited while CARL is idle" : "";
+    const msg = $("head-robot-msg");
+    if (!able) {
+      if (headPreview.on) headPreviewOff("Preview ended: the robot isn't connected.", false);
+      else if (!msg.textContent || msg.dataset.robot === "none") {
+        setHeadPreviewMsg("Connect the robot (with firmware that takes poses) to move it there.", false, "none");
+      }
+    } else if (msg.dataset.robot === "none") {
+      setHeadPreviewMsg("", false);
+    }
+  }
+
+  function headPreviewOn() {
+    $("head-robot").checked = true;
+    setHeadPreviewMsg(HEAD_PREVIEW_ON, false);
+    headPreview.start();
+  }
+
+  // As previewOff: `stop` queues a stop behind any preview on its way; `now` also sends
+  // one at once, keepalive.
+  function headPreviewOff(message, stop, now = false) {
+    if (!headPreview.off(stop, now)) return;
+    $("head-robot").checked = false;
+    setHeadPreviewMsg(message, false);
+  }
+
+  // The page is going away: only the stop sent at once (keepalive: it still goes).
+  function stopHeadPreviewNow() {
+    if (!headPreview.off(false, true)) return;
+    $("head-robot").checked = false;
+  }
+
+  function headPreviewOk() {
+    if (headPreview.on && $("head-robot-msg").className.includes("error")) setHeadPreviewMsg(HEAD_PREVIEW_ON, false);
+  }
+
+  function headPreviewFailed(error) {
+    if (error.status === 403) {
+      // A stale page (CARL restarted with a new token): reload it. Only while the user
+      // has the switch on, so it can't loop.
+      headPreviewOff("", false);
+      location.reload();
+    } else if (error.status === 409) headPreviewOff(error.message, false);
+    else if (error.data && Array.isArray(error.data.errors)) {
+      setHeadPreviewMsg("Not moved on the robot: fix the values marked below.", true);
+      showHeadErrors(error.data.errors, "pose", "Not moved on the robot.", hd.active);
+    } else setHeadPreviewMsg(error.message, true);
+  }
+
+  // Leaving idle, the 60 s cap, another page closing: the server ended the preview and
+  // says so with a pose event that isn't one.
+  function headPoseEvent(event) {
+    if (headPreview.ended(event)) headPreviewOff("Preview ended.", false);
+  }
+
+  $("head-robot").addEventListener("change", () => {
+    if ($("head-robot").checked) headPreviewOn();
+    else headPreviewOff("", true);
+  });
+  $("head-save").addEventListener("click", saveHead);
+  $("head-revert").addEventListener("click", revertHead);
+  $("head-reset").addEventListener("click", resetHead);
 
   // ---------------------------------------------------------------- start
 

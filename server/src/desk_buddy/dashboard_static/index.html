@@ -202,6 +202,22 @@
         </div>
       </div>
     </div>
+    <div class="panel eyes-head">
+      <h2>Head</h2>
+      <p class="hint">Where CARL's head points in each state. It holds still while CARL listens, then turns to the thinking pose.</p>
+      <div class="row">
+        <label id="head-robot-label" class="switch"><input type="checkbox" id="head-robot" disabled> Move on robot</label>
+        <span id="head-robot-msg" class="msg"></span>
+      </div>
+      <div id="head-fields" class="head-fields"></div>
+      <p id="head-msg" class="msg" role="status" aria-live="polite"></p>
+      <div class="row">
+        <button type="button" id="head-save" disabled>Save</button>
+        <button type="button" id="head-revert" class="secondary" disabled>Revert</button>
+        <span class="spacer"></span>
+        <button type="button" id="head-reset" class="secondary" disabled>Reset to default</button>
+      </div>
+    </div>
   </section>
 </main>
 </body>

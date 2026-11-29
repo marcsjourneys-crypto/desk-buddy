@@ -216,10 +216,13 @@ def test_a_failed_press_is_never_released_and_a_stale_token_reloads_the_page():
     assert "error.status = response.status" in JS
     failed = JS.split("function controlFailed", 1)[1].split(END, 1)[0]
     assert "error.status === 403" in failed and "location.reload()" in failed
-    # Only there and in the builder's failure path, both after a user's action.
+    # Only there, in the builder's failure path and in Move on robot's (its switch off
+    # first), each after a user's action.
     builder = JS.split("function builderFailed", 1)[1].split(END, 1)[0]
     assert "error.status === 403" in builder and "location.reload()" in builder
-    assert JS.count("location.reload()") == 2
+    head = JS.split("function headPreviewFailed", 1)[1].split(END, 1)[0]
+    assert head.index('headPreviewOff("", false)') < head.index("location.reload()")
+    assert JS.count("location.reload()") == 3
 
 
 def test_leaving_the_page_sends_the_release_at_once_not_through_the_queue():
@@ -545,8 +548,15 @@ def test_every_eyes_request_goes_through_api_with_the_token():
         'api("DELETE", `/api/expressions/${encodeURIComponent(item.saved.name)}`)',
     ):
         assert call in JS, call
-    # The preview queue gets app.js's api() (which sets the token) and nothing else.
-    assert "createPreview({\n    api," in JS
+    # Both preview queues (the eyes' and the head's) get app.js's api(), which sets the
+    # token, and nothing else.
+    assert JS.count("createPreview({\n    api,") == 2
+    assert JS.count("createPreview(") == 2
+    assert 'path: "/api/expressions/pose-preview",' in JS
+    assert 'stopPath: "/api/expressions/pose-preview/stop",' in JS
+    for script in STATIC_DIR.glob("*.js"):
+        text = script.read_text(encoding="utf-8")
+        assert "sendBeacon" not in text and "XMLHttpRequest" not in text, script.name
     assert 'deps.api("POST", path, body, options({}))' in TAB
     assert '.api("POST", stopPath, undefined, options(extra))' in TAB
     assert "const path = deps.path || PREVIEW_PATH;" in TAB
@@ -640,6 +650,122 @@ def test_the_eyes_tab_renders_text_only():
     assert not re.search(r"\son[a-z]+=", EYES_TAB)
     for dialog in ("confirm(", "alert(", "prompt("):
         assert dialog not in tab_js
+
+
+# --- The Head section (head poses) ---
+
+HEAD = EYES_TAB.split('class="panel eyes-head"', 1)[-1]
+
+
+def test_the_head_section_follows_the_editor_with_its_controls():
+    assert EYES_TAB.index('class="eyes-layout"') < EYES_TAB.index('class="panel eyes-head"')
+    assert "<h2>Head</h2>" in HEAD
+    assert "It holds still while CARL listens, then turns to the thinking pose." in HEAD
+    for part in ('id="head-fields"', 'id="head-msg"', 'id="head-robot-msg"'):
+        assert part in HEAD, part
+    assert '<p id="head-msg" class="msg" role="status" aria-live="polite"></p>' in HEAD
+    assert re.search(
+        r'<label id="head-robot-label" class="switch">'
+        r'<input type="checkbox" id="head-robot" disabled> Move on robot</label>',
+        HEAD,
+    )
+    for name, text in (("save", "Save"), ("revert", "Revert"), ("reset", "Reset to default")):
+        button = re.search(rf'<button[^>]*id="head-{name}"[^>]*>([^<]*)<', HEAD)
+        assert button and button.group(1) == text and 'type="button"' in button.group(0)
+    # Move on robot is enabled only when the robot takes poses.
+    switch = _fn("renderHeadSwitch")
+    assert "ex.view.robot_poses" in switch and "robot.disabled = !able" in switch
+    assert ".eyes-head {" in CSS and ".head-fields {" in CSS
+
+
+def test_the_head_fields_are_built_from_the_view():
+    render = _fn("renderHead")
+    assert "view.head_states" in render and 'el("h3"' in render
+    assert '"Asleep (the robot keeps a copy)"' in JS
+    row = _fn("headRow")
+    for part in (
+        'type: "range"',
+        'type: "number"',
+        "min: lo",
+        "max: hi",
+        "step: 1",
+        "`head-f-${state}-${field}`",
+        "ex.view.head_ranges[field]",
+        "hd.active = state",
+        "headPreview.edited()",
+    ):
+        assert part in row, part
+    for label in ('"Turn (left/right)"', '"Tilt (up/down)"', '"Speed (°/s)"'):
+        assert label in JS, label
+    # A fresh view keeps the head's unsaved edits (eyes_tab.js mergeHead).
+    assert "mergeHead(" in _fn("setEyesView")
+
+
+def test_the_head_saves_through_put_library_with_the_version_and_token():
+    save = _fn("saveHead")
+    assert "const sent = clone(hd.draft)" in save
+    assert (
+        "putLibrary({ expressions: ex.view.library.expressions, "
+        "states: ex.view.library.states, head: sent }" in save
+    )
+    assert '"Saved: the robot uses it at once."' in save
+    reset = _fn("resetHead")
+    assert "head: clone(ex.view.head_defaults)" in reset and "putLibrary(" in reset
+    assert '"Back to the defaults."' in reset
+    # Never a DELETE: `head` is also a legal expression name.
+    assert "/api/expressions/head" not in JS
+    # Busy: the head's buttons wait for any library change from this page.
+    assert "hd.busy || ex.busy" in _fn("updateHeadButtons")
+    assert "updateHeadButtons()" in _fn("putLibrary")
+
+
+def test_revert_copies_the_saved_poses_so_edits_never_touch_them():
+    # mergeHead's base is the view's own object: the draft must be a copy of it.
+    assert "hd.draft = clone(hd.base)" in _fn("revertHead")
+    assert not re.search(r"\bdraft\s*=\s*hd\.(base|saved)\b", JS)
+
+
+def test_head_errors_go_under_their_row():
+    show = _fn("showHeadErrors")
+    assert "routeErrors(errors, prefix" in show and "hd.fields" in show
+    assert 'showHeadErrors(error.data.errors, "head"' in JS  # "head thinking pan: …"
+    assert 'showHeadErrors(error.data.errors, "pose"' in _fn("headPreviewFailed")  # "pose pan: …"
+
+
+def test_every_head_preview_release_trigger_is_listened_to():
+    listener = JS[JS.index('$("head-robot").addEventListener("change"') :].split("});", 1)[0]
+    assert 'headPreviewOff("", true)' in listener and "headPreviewOn()" in listener
+    hidden = JS[JS.rindex('document.addEventListener("visibilitychange"') :].split("});", 1)[0]
+    assert 'headPreviewOff("Stopped: the page was hidden.", true, true)' in hidden
+    assert 'headPreviewOff("", true)' in _fn("leaveEyes")
+    assert 'window.addEventListener("pagehide", stopHeadPreviewNow)' in JS
+    now = _fn("stopHeadPreviewNow")
+    assert "headPreview.off(false, true)" in now and '$("head-robot").checked = false' in now
+    close = JS[JS.index('socket.addEventListener("close"') :].split("});", 1)[0]
+    assert 'headPreviewOff("Preview ended: CARL disconnected.", true)' in close
+    assert "headPreview.off(stop, now)" in _fn("headPreviewOff")
+    # The server ending it (leaving idle, the 60 s cap, another page): a pose event.
+    assert 'case "pose":' in JS
+    assert "headPoseEvent(event)" in JS.split('case "pose":', 1)[1].split("break;", 1)[0]
+    ended = _fn("headPoseEvent")
+    assert (
+        "headPreview.ended(event)" in ended and 'headPreviewOff("Preview ended.", false)' in ended
+    )
+    failed = _fn("headPreviewFailed")
+    assert "error.status === 409" in failed and "headPreviewOff(error.message, false)" in failed
+    assert "error.status === 403" in failed and "location.reload()" in failed
+    assert '"On: the head moves while CARL is idle."' in JS
+    # A robot coming or going re-reads robot_poses too.
+    refresh = _fn("refreshRobotLooks")
+    assert "ex.view.robot_poses = Boolean(view && view.robot_poses)" in refresh
+    assert "renderHeadSwitch()" in refresh
+
+
+def test_the_head_preview_sends_the_active_states_pose():
+    block = JS[JS.index("const headPreview = createPreview({") :].split("});", 1)[0]
+    assert 'key: "pose",' in block
+    assert "clone(hd.draft[hd.active])" in block and block.count("value: () =>") == 1
+    assert "onError: headPreviewFailed" in block
 
 
 # --- Task 6 review follow-ups ---
