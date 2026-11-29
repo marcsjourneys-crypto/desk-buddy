@@ -7,12 +7,13 @@
 #include <string.h>
 
 #include "eye_model.h"
+#include "head_pose.h"
 
 namespace linkmsg {
 
 enum class Msg {
   Welcome, State, Emotion, AudioStart, AudioEnd, AudioStop, WakeConfig, Look, SleepLook,
-  Unknown, Bad
+  Pose, SleepPose, Unknown, Bad
 };
 
 // wake_config's threshold range (the same as wake_mode.h's; kept here so this stays standalone).
@@ -28,6 +29,7 @@ struct Parsed {
   bool hasThreshold = false;
   float threshold = 0;
   eye::Look look;  // look and sleep_look
+  head::Pose pose;  // pose and sleep_pose
 };
 
 // A number from the server: a JSON number (never a bool or text) that's finite.
@@ -135,6 +137,20 @@ inline bool parseLook(JsonDocument& doc, eye::Look& out) {
   return true;
 }
 
+// The body of pose and sleep_pose (docs/protocol.md, Poses), checked as the server's
+// expressions.check_pose does: pan, tilt and speed each required, a finite JSON number in its
+// range (head::kRanges). Keys it doesn't use are ignored. False (and `out` untouched) if
+// anything is wrong.
+inline bool parsePose(JsonDocument& doc, head::Pose& out) {
+  head::Pose p;
+  if (!readNumber(doc["pan"], &p.pan) || !readNumber(doc["tilt"], &p.tilt) ||
+      !readNumber(doc["speed"], &p.speed) || !head::inRange(p)) {
+    return false;
+  }
+  out = p;
+  return true;
+}
+
 // {"type": "wake_config", "enabled": true, "threshold": 0.97}: enabled a bool, threshold a
 // number from 0.5 to 0.99.
 inline void parseWakeConfig(JsonDocument& doc, Parsed& out) {
@@ -181,14 +197,17 @@ inline Parsed parseServerText(const char* text, size_t len) {
     parseWakeConfig(doc, out);  // Bad unless every field present is valid
   } else if (!strcmp(type, "look") || !strcmp(type, "sleep_look")) {
     if (parseLook(doc, out.look)) out.type = type[0] == 'l' ? Msg::Look : Msg::SleepLook;
+  } else if (!strcmp(type, "pose") || !strcmp(type, "sleep_pose")) {
+    if (parsePose(doc, out.pose)) out.type = type[0] == 'p' ? Msg::Pose : Msg::SleepPose;
   } else {
     out.type = Msg::Unknown;
   }
   return out;
 }
 
-// Writes {"type":"hello","token":...,"fw_version":...,"looks":1} with proper escaping
-// ("looks": 1 says this firmware takes look and sleep_look).
+// Writes {"type":"hello","token":...,"fw_version":...,"looks":1,"poses":1} with proper
+// escaping ("looks": 1 says this firmware takes look and sleep_look, "poses": 1 pose and
+// sleep_pose).
 // Returns its length, or 0 if it doesn't fit in `cap` (NUL included).
 inline size_t buildHello(char* out, size_t cap, const char* token, const char* fw) {
   JsonDocument doc;
@@ -196,6 +215,7 @@ inline size_t buildHello(char* out, size_t cap, const char* token, const char* f
   doc["token"] = token;
   doc["fw_version"] = fw;
   doc["looks"] = 1;
+  doc["poses"] = 1;
   if (cap == 0 || doc.overflowed() || measureJson(doc) >= cap) {
     if (cap) out[0] = '\0';
     return 0;

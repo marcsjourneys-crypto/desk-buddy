@@ -45,4 +45,63 @@ struct Motion {
   bool done(uint32_t now) const { return static_cast<uint32_t>(now - start) >= duration; }
 };
 
+// Keep driving briefly after arriving, then stop the pulses (no jitter, no buzz).
+constexpr uint32_t kSettleMs = 200;
+
+// One servo's non-blocking state machine, without the hardware: the caller writes the duty
+// update() hands back (0 = no pulses). The real position is unknown at power-on, so the
+// first move starts from "centre" (0).
+struct Axis {
+  float angle = 0;  // where the last update left it
+  Motion motion;
+  bool driving = false;
+  bool arrived = false;
+  uint32_t arrivedAt = 0;
+  bool resting = false;  // a stop() whose duty 0 isn't written yet
+
+  // An eased move to `target` (clamped to +-limit) at `degPerSec` at most.
+  void moveTo(float target, float limit, uint32_t now, float degPerSec) {
+    motion.moveTo(angle, clampAngle(target, limit), now, degPerSec);
+    arrived = false;
+    driving = true;
+    resting = false;
+  }
+
+  // At once, then the settle (for boot, where the real position is unknown).
+  void jumpTo(float target, float limit, uint32_t now) { moveTo(target, limit, now, 0); }
+
+  // Stop where it is: the next update writes duty 0. Stopping at rest writes nothing.
+  void stop() {
+    if (!driving) return;
+    driving = false;
+    resting = true;
+  }
+
+  // Mid-move (the settle after arriving doesn't count).
+  bool moving(uint32_t now) const { return driving && !motion.done(now); }
+
+  // True when `*duty` must be written now; 0 means rest.
+  bool update(uint32_t now, uint32_t* duty) {
+    if (resting) {
+      resting = false;
+      *duty = 0;
+      return true;
+    }
+    if (!driving) return false;
+    angle = motion.at(now);
+    if (motion.done(now)) {
+      if (!arrived) {
+        arrived = true;
+        arrivedAt = now;
+      } else if (static_cast<uint32_t>(now - arrivedAt) >= kSettleMs) {
+        driving = false;
+        *duty = 0;
+        return true;
+      }
+    }
+    *duty = pulseToDuty(angleToPulseUs(angle));
+    return true;
+  }
+};
+
 }  // namespace servo

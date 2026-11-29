@@ -9,6 +9,7 @@
 #include "dsp.h"
 #include "ease.h"
 #include "eye_model.h"
+#include "head_pose.h"
 #include "link_msg.h"
 #include "link_policy.h"
 #include "looks.h"
@@ -484,7 +485,8 @@ void test_parse_bad_and_unknown() {
   TEST_ASSERT_TRUE(parse("[1,2]").type == Msg::Bad);
   TEST_ASSERT_TRUE(parse("{\"name\":\"idle\"}").type == Msg::Bad);
   TEST_ASSERT_TRUE(parse("{\"type\":\"state\"}").type == Msg::Bad);  // name missing
-  TEST_ASSERT_TRUE(parse("{\"type\":\"pose\"}").type == Msg::Unknown);
+  TEST_ASSERT_TRUE(parse("{\"type\":\"pose\"}").type == Msg::Bad);  // a pose with no fields
+  TEST_ASSERT_TRUE(parse("{\"type\":\"led\"}").type == Msg::Unknown);
   TEST_ASSERT_TRUE(parse("{\"type\":\"look\"}").type == Msg::Bad);  // a look with no fields
   // A length that cuts the JSON short makes it bad.
   TEST_ASSERT_TRUE(linkmsg::parseServerText("{\"type\":\"welcome\"}", 10).type == Msg::Bad);
@@ -506,6 +508,9 @@ void test_build_hello_round_trips() {
   TEST_ASSERT_NOT_NULL(strstr(out, "\"looks\":1"));
   TEST_ASSERT_TRUE(doc["looks"].is<int>());
   TEST_ASSERT_EQUAL_INT(1, doc["looks"].as<int>());
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"poses\":1"));
+  TEST_ASSERT_TRUE(doc["poses"].is<int>());
+  TEST_ASSERT_EQUAL_INT(1, doc["poses"].as<int>());
 }
 
 // --- Looks from the server (M9) ---
@@ -960,6 +965,258 @@ void test_look_blob_round_trips() {
 void test_build_hello_too_small() {
   char out[10];
   TEST_ASSERT_EQUAL_UINT32(0, linkmsg::buildHello(out, sizeof(out), "abcdefghijklmnop", "1"));
+}
+
+// --- Head poses from the server ---
+
+head::Pose poseOf(float pan, float tilt, float speed) {
+  head::Pose p;
+  p.pan = pan;
+  p.tilt = tilt;
+  p.speed = speed;
+  return p;
+}
+
+void test_pose_defaults_and_in_range_edges() {
+  const head::Pose droop;
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, droop.pan);
+  TEST_ASSERT_EQUAL_FLOAT(-15.0f, droop.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(90.0f, droop.speed);
+  TEST_ASSERT_TRUE(head::inRange(droop));
+  // Each field's edges are in; just past them is out (the server's expressions.HEAD_RANGES).
+  TEST_ASSERT_TRUE(head::inRange(poseOf(-60, 0, 90)));
+  TEST_ASSERT_TRUE(head::inRange(poseOf(60, 0, 90)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(-60.01f, 0, 90)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(60.01f, 0, 90)));
+  TEST_ASSERT_TRUE(head::inRange(poseOf(0, -20, 90)));
+  TEST_ASSERT_TRUE(head::inRange(poseOf(0, 20, 90)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(0, -20.01f, 90)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(0, 20.01f, 90)));
+  TEST_ASSERT_TRUE(head::inRange(poseOf(0, 0, 20)));
+  TEST_ASSERT_TRUE(head::inRange(poseOf(0, 0, 180)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(0, 0, 19.99f)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(0, 0, 180.01f)));
+  TEST_ASSERT_FALSE(head::inRange(poseOf(0, 0, 0)));
+  const float bad[] = {NAN, INFINITY, -INFINITY};
+  for (float v : bad) {
+    TEST_ASSERT_FALSE(head::inRange(poseOf(v, 0, 90)));
+    TEST_ASSERT_FALSE(head::inRange(poseOf(0, v, 90)));
+    TEST_ASSERT_FALSE(head::inRange(poseOf(0, 0, v)));
+  }
+}
+
+// A pose message: `fields` follows {"type":..., e.g. "\"pan\":0,...".
+linkmsg::Parsed parsePoseMsg(const char* type, const char* fields) {
+  char buf[200];
+  snprintf(buf, sizeof(buf), "{\"type\":\"%s\",%s}", type, fields);
+  return parse(buf);
+}
+
+void test_parse_pose_good() {
+  using linkmsg::Msg;
+  linkmsg::Parsed m = parsePoseMsg("pose", "\"pan\":10,\"tilt\":8,\"speed\":90");
+  TEST_ASSERT_TRUE(m.type == Msg::Pose);
+  TEST_ASSERT_EQUAL_FLOAT(10.0f, m.pose.pan);
+  TEST_ASSERT_EQUAL_FLOAT(8.0f, m.pose.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(90.0f, m.pose.speed);
+  // Floats, the edges, and keys it doesn't use are ignored.
+  m = parsePoseMsg("pose", "\"pan\":-60,\"tilt\":-12.5,\"speed\":180.0,\"extra\":\"x\"");
+  TEST_ASSERT_TRUE(m.type == Msg::Pose);
+  TEST_ASSERT_EQUAL_FLOAT(-60.0f, m.pose.pan);
+  TEST_ASSERT_EQUAL_FLOAT(-12.5f, m.pose.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(180.0f, m.pose.speed);
+  m = parsePoseMsg("sleep_pose", "\"pan\":0,\"tilt\":-15,\"speed\":20");
+  TEST_ASSERT_TRUE(m.type == Msg::SleepPose);
+  TEST_ASSERT_EQUAL_FLOAT(-15.0f, m.pose.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(20.0f, m.pose.speed);
+}
+
+void test_parse_pose_missing_field() {
+  using linkmsg::Msg;
+  const char* const bodies[] = {
+      "\"tilt\":0,\"speed\":90", "\"pan\":0,\"speed\":90", "\"pan\":0,\"tilt\":0",
+      "\"x\":1",
+  };
+  for (const char* b : bodies) {
+    TEST_ASSERT_TRUE_MESSAGE(parsePoseMsg("pose", b).type == Msg::Bad, b);
+    TEST_ASSERT_TRUE_MESSAGE(parsePoseMsg("sleep_pose", b).type == Msg::Bad, b);
+  }
+}
+
+void test_parse_pose_out_of_range_and_bad_types() {
+  using linkmsg::Msg;
+  const char* const bodies[] = {
+      "\"pan\":-61,\"tilt\":0,\"speed\":90",   "\"pan\":61,\"tilt\":0,\"speed\":90",
+      "\"pan\":0,\"tilt\":-21,\"speed\":90",   "\"pan\":0,\"tilt\":21,\"speed\":90",
+      "\"pan\":0,\"tilt\":0,\"speed\":19",     "\"pan\":0,\"tilt\":0,\"speed\":181",
+      "\"pan\":true,\"tilt\":0,\"speed\":90",  "\"pan\":0,\"tilt\":\"0\",\"speed\":90",
+      "\"pan\":0,\"tilt\":0,\"speed\":null",   "\"pan\":[0],\"tilt\":0,\"speed\":90",
+      "\"pan\":1e999,\"tilt\":0,\"speed\":90", "\"pan\":0,\"tilt\":-1e999,\"speed\":90",
+      "\"pan\":0,\"tilt\":0,\"speed\":1e39",   "\"pan\":NaN,\"tilt\":0,\"speed\":90",
+      "\"pan\":0,\"tilt\":Infinity,\"speed\":90",
+  };
+  for (const char* b : bodies) {
+    TEST_ASSERT_TRUE_MESSAGE(parsePoseMsg("pose", b).type == Msg::Bad, b);
+    TEST_ASSERT_TRUE_MESSAGE(parsePoseMsg("sleep_pose", b).type == Msg::Bad, b);
+  }
+  // A bad pose leaves the parsed pose at its default.
+  linkmsg::Parsed m = parsePoseMsg("pose", "\"pan\":61,\"tilt\":0,\"speed\":90");
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, m.pose.pan);
+  TEST_ASSERT_EQUAL_FLOAT(-15.0f, m.pose.tilt);
+}
+
+void test_pose_blob_round_trips() {
+  TEST_ASSERT_EQUAL_UINT32(13, head::kPoseBlobSize);
+  uint8_t bytes[head::kPoseBlobSize];
+  head::packPose(poseOf(-42.5f, 17.25f, 33), bytes);
+  TEST_ASSERT_EQUAL_UINT8(head::kPoseBlobVersion, bytes[0]);
+  head::Pose back = poseOf(1, 2, 30);
+  TEST_ASSERT_TRUE(head::unpackPose(bytes, sizeof(bytes), &back));
+  TEST_ASSERT_EQUAL_FLOAT(-42.5f, back.pan);
+  TEST_ASSERT_EQUAL_FLOAT(17.25f, back.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(33.0f, back.speed);
+  // A different version, a wrong size or an out-of-range number: refused, `out` untouched.
+  const head::Pose untouched = poseOf(1, 2, 30);
+  back = untouched;
+  bytes[0] = head::kPoseBlobVersion + 1;
+  TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes), &back));
+  bytes[0] = head::kPoseBlobVersion;
+  TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes) - 1, &back));
+  TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes) + 1, &back));
+  const float tooFar = 61;  // pan is at most 60
+  memcpy(bytes + 1, &tooFar, 4);
+  TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes), &back));
+  const float nan = NAN;
+  memcpy(bytes + 1, &nan, 4);
+  TEST_ASSERT_FALSE(head::unpackPose(bytes, sizeof(bytes), &back));
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, back.pan);
+  TEST_ASSERT_EQUAL_FLOAT(2.0f, back.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(30.0f, back.speed);
+}
+
+void test_hold_moves_at_once_when_not_busy() {
+  head::Hold h;
+  TEST_ASSERT_FALSE(h.has);
+  TEST_ASSERT_TRUE(h.offer(poseOf(10, 8, 90)));
+  TEST_ASSERT_TRUE(h.has);
+  TEST_ASSERT_EQUAL_FLOAT(10.0f, h.target.pan);
+  // The mic stops without having been busy: nothing to apply.
+  TEST_ASSERT_FALSE(h.mic(false, false));
+}
+
+void test_hold_keeps_the_newest_while_busy() {
+  head::Hold h;
+  TEST_ASSERT_FALSE(h.mic(true, false));  // the mic starts streaming, nothing moving
+  TEST_ASSERT_FALSE(h.offer(poseOf(10, 8, 90)));
+  TEST_ASSERT_FALSE(h.offer(poseOf(-20, 5, 60)));  // the newest wins
+  TEST_ASSERT_FALSE(h.mic(true, false));           // busy -> busy: no change
+  TEST_ASSERT_TRUE(h.mic(false, false));           // the mic stops: apply it
+  TEST_ASSERT_EQUAL_FLOAT(-20.0f, h.target.pan);
+  TEST_ASSERT_EQUAL_FLOAT(5.0f, h.target.tilt);
+  TEST_ASSERT_EQUAL_FLOAT(60.0f, h.target.speed);
+  TEST_ASSERT_FALSE(h.mic(false, false));  // only once
+  TEST_ASSERT_TRUE(h.offer(poseOf(0, 0, 90)));  // not busy again: moves at once
+}
+
+void test_hold_reapplies_a_move_cut_off() {
+  head::Hold h;
+  TEST_ASSERT_TRUE(h.offer(poseOf(30, 0, 90)));
+  TEST_ASSERT_FALSE(h.mic(true, true));  // the mic starts mid-move: the servos freeze
+  TEST_ASSERT_FALSE(h.mic(true, false));
+  TEST_ASSERT_TRUE(h.mic(false, false));  // stopped: finish the move
+  TEST_ASSERT_EQUAL_FLOAT(30.0f, h.target.pan);
+  TEST_ASSERT_FALSE(h.mic(false, false));
+}
+
+void test_hold_skips_a_finished_move() {
+  head::Hold h;
+  TEST_ASSERT_TRUE(h.offer(poseOf(30, 0, 90)));
+  TEST_ASSERT_FALSE(h.mic(true, false));  // the move had finished
+  TEST_ASSERT_FALSE(h.mic(false, false));
+  // And with no pose ever offered, a cut-off "move" has nothing to apply.
+  head::Hold empty;
+  TEST_ASSERT_FALSE(empty.mic(true, true));
+  TEST_ASSERT_FALSE(empty.mic(false, false));
+}
+
+void test_axis_eased_move_and_settle() {
+  servo::Axis a;
+  uint32_t duty = 123;
+  TEST_ASSERT_FALSE(a.update(1000, &duty));  // nothing to write before a move
+  TEST_ASSERT_EQUAL_UINT32(123, duty);
+  TEST_ASSERT_FALSE(a.moving(1000));
+  a.moveTo(45, 60, 1000, 90);  // 45 degrees at 90 deg/s = 500 ms
+  TEST_ASSERT_TRUE(a.moving(1000));
+  TEST_ASSERT_TRUE(a.update(1250, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(22.5f, a.angle);
+  TEST_ASSERT_EQUAL_UINT32(servo::pulseToDuty(servo::angleToPulseUs(22.5f)), duty);
+  TEST_ASSERT_TRUE(a.update(1500, &duty));  // arrived: still driving for the settle
+  TEST_ASSERT_EQUAL_FLOAT(45.0f, a.angle);
+  TEST_ASSERT_EQUAL_UINT32(servo::pulseToDuty(servo::angleToPulseUs(45)), duty);
+  TEST_ASSERT_FALSE(a.moving(1500));
+  TEST_ASSERT_TRUE(a.update(1699, &duty));
+  TEST_ASSERT_NOT_EQUAL(0, duty);
+  TEST_ASSERT_TRUE(a.update(1700, &duty));  // 200 ms after arriving: rest
+  TEST_ASSERT_EQUAL_UINT32(0, duty);
+  TEST_ASSERT_FALSE(a.update(1800, &duty));  // and then nothing more to write
+  TEST_ASSERT_EQUAL_FLOAT(45.0f, a.angle);
+}
+
+void test_axis_stop_keeps_angle() {
+  servo::Axis a;
+  uint32_t duty = 0;
+  a.moveTo(-40, 60, 0, 80);  // 500 ms
+  TEST_ASSERT_TRUE(a.update(250, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(-20.0f, a.angle);
+  a.stop();
+  TEST_ASSERT_FALSE(a.moving(260));
+  TEST_ASSERT_TRUE(a.update(260, &duty));  // the stop is written: no pulses
+  TEST_ASSERT_EQUAL_UINT32(0, duty);
+  TEST_ASSERT_EQUAL_FLOAT(-20.0f, a.angle);  // where the last update left it
+  TEST_ASSERT_FALSE(a.update(300, &duty));
+  a.stop();  // stopping at rest writes nothing
+  TEST_ASSERT_FALSE(a.update(310, &duty));
+  // A new move starts from there.
+  a.moveTo(20, 60, 1000, 80);  // 40 degrees at 80 deg/s = 500 ms
+  TEST_ASSERT_TRUE(a.update(1000, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(-20.0f, a.angle);
+  TEST_ASSERT_TRUE(a.update(1250, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, a.angle);
+}
+
+void test_axis_jump_and_limit() {
+  servo::Axis a;
+  uint32_t duty = 0;
+  a.jumpTo(-15, 20, 5000);
+  TEST_ASSERT_FALSE(a.moving(5000));
+  TEST_ASSERT_TRUE(a.update(5000, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(-15.0f, a.angle);
+  TEST_ASSERT_EQUAL_UINT32(servo::pulseToDuty(servo::angleToPulseUs(-15)), duty);
+  TEST_ASSERT_TRUE(a.update(5200, &duty));  // the settle still applies
+  TEST_ASSERT_EQUAL_UINT32(0, duty);
+  // Targets past the limit are clamped, both ways.
+  a.jumpTo(75, 60, 6000);
+  a.update(6000, &duty);
+  TEST_ASSERT_EQUAL_FLOAT(60.0f, a.angle);
+  a.moveTo(-90, 60, 7000, 180);
+  a.update(8000, &duty);
+  TEST_ASSERT_EQUAL_FLOAT(-60.0f, a.angle);
+}
+
+void test_axis_across_millis_wrap() {
+  servo::Axis a;
+  uint32_t duty = 0;
+  const uint32_t start = 0xFFFFFE0Cu;  // 500 ms before millis() wraps
+  a.moveTo(90, 90, start, 90);         // clamped to 90: 1 s
+  TEST_ASSERT_TRUE(a.update(start + 500, &duty));
+  TEST_ASSERT_EQUAL_FLOAT(45.0f, a.angle);
+  TEST_ASSERT_TRUE(a.moving(start + 999));
+  TEST_ASSERT_TRUE(a.update(start + 1000, &duty));
+  TEST_ASSERT_FALSE(a.moving(start + 1000));
+  TEST_ASSERT_TRUE(a.update(start + 1199, &duty));
+  TEST_ASSERT_NOT_EQUAL(0, duty);
+  TEST_ASSERT_TRUE(a.update(start + 1200, &duty));
+  TEST_ASSERT_EQUAL_UINT32(0, duty);
 }
 
 void test_look_for_emotion() {
@@ -1485,6 +1742,19 @@ void setup() {
   RUN_TEST(test_lid_point_default);
   RUN_TEST(test_lid_point_sad_with_tilt);
   RUN_TEST(test_look_blob_round_trips);
+  RUN_TEST(test_pose_defaults_and_in_range_edges);
+  RUN_TEST(test_parse_pose_good);
+  RUN_TEST(test_parse_pose_missing_field);
+  RUN_TEST(test_parse_pose_out_of_range_and_bad_types);
+  RUN_TEST(test_pose_blob_round_trips);
+  RUN_TEST(test_hold_moves_at_once_when_not_busy);
+  RUN_TEST(test_hold_keeps_the_newest_while_busy);
+  RUN_TEST(test_hold_reapplies_a_move_cut_off);
+  RUN_TEST(test_hold_skips_a_finished_move);
+  RUN_TEST(test_axis_eased_move_and_settle);
+  RUN_TEST(test_axis_stop_keeps_angle);
+  RUN_TEST(test_axis_jump_and_limit);
+  RUN_TEST(test_axis_across_millis_wrap);
   RUN_TEST(test_look_for_emotion);
   RUN_TEST(test_look_for_state);
   RUN_TEST(test_wake_window_mean);
