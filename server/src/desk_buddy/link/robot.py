@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import WebSocketDisconnect
 
 from desk_buddy.audio import BYTES_PER_SECOND, PcmBuffer
-from desk_buddy.expressions import Look
+from desk_buddy.expressions import Look, Pose
 from desk_buddy.link import protocol
 
 log = logging.getLogger(__name__)
@@ -166,12 +166,14 @@ class RobotLink:
         loop: asyncio.AbstractEventLoop,
         fw_version: str = "",
         looks: int = 0,
+        poses: int = 0,
     ) -> None:
         self._ws = ws
         self._loop = loop
         self._outbox: asyncio.Queue[Any] = asyncio.Queue()
         self.fw_version = fw_version
         self.looks = looks  # from the hello: 1 if the robot takes look and sleep_look
+        self.poses = poses  # from the hello: 1 if the robot takes pose and sleep_pose
         self.closed = False
         self.mic = RobotMic()
         self.player = RobotPlayer(self.send)
@@ -208,6 +210,22 @@ class RobotLink:
         if self.looks < 1 or self.closed:
             return False
         self.send(protocol.sleep_look(look))
+        return True
+
+    def send_pose(self, pose: Pose | Mapping[str, Any]) -> bool:
+        """Move the head to this pose now. False (nothing sent) for a robot that didn't
+        announce poses (its head stays still) or a closed link. Raises ValueError for a
+        bad pose, before anything is sent."""
+        if self.poses < 1 or self.closed:
+            return False
+        self.send(protocol.pose(pose))
+        return True
+
+    def send_sleep_pose(self, pose: Pose | Mapping[str, Any]) -> bool:
+        """The pose to take with no link (the robot saves it). As send_pose()."""
+        if self.poses < 1 or self.closed:
+            return False
+        self.send(protocol.sleep_pose(pose))
         return True
 
     def _enqueue(self, item: Any) -> None:

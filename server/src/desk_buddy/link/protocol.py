@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from desk_buddy.audio import SAMPLE_RATE
-from desk_buddy.expressions import Look, check_look
+from desk_buddy.expressions import Look, Pose, check_look, check_pose
 
 MAX_TOKEN_CHARS = 256
 BUTTON_ACTIONS = ("down", "up")
@@ -64,7 +64,9 @@ def parse(text: str) -> Message:
         # bool, a float or "1"), and anything from 1 up means 1.
         looks = obj.get("looks")
         looks = 1 if type(looks) is int and looks >= 1 else 0
-        return Message(kind, {"token": token, "fw_version": fw, "looks": looks})
+        poses = obj.get("poses")  # the head's poses: the same rule, independent of looks
+        poses = 1 if type(poses) is int and poses >= 1 else 0
+        return Message(kind, {"token": token, "fw_version": fw, "looks": looks, "poses": poses})
     if kind == "button":
         action = obj.get("action")
         if action not in BUTTON_ACTIONS:
@@ -145,3 +147,22 @@ def look(look: Look | Mapping[str, Any]) -> dict[str, Any]:
 def sleep_look(look: Look | Mapping[str, Any]) -> dict[str, Any]:
     """The look the robot shows with no link (it keeps it in NVS). Checked like look()."""
     return _checked_look("sleep_look", look)
+
+
+def _checked_pose(kind: str, pose: Pose | Mapping[str, Any]) -> dict[str, Any]:
+    raw = pose.to_json() if isinstance(pose, Pose) else pose
+    checked, errors = check_pose(raw)
+    if checked is None:
+        raise ValueError(f"{kind}: {' '.join(errors)}")
+    return {"type": kind, **checked.to_json()}
+
+
+def pose(pose: Pose | Mapping[str, Any]) -> dict[str, Any]:
+    """The head pose to move to now (only for a robot whose hello said "poses": 1).
+    Checked by expressions.check_pose; raises ValueError for a bad pose (never sent)."""
+    return _checked_pose("pose", pose)
+
+
+def sleep_pose(pose: Pose | Mapping[str, Any]) -> dict[str, Any]:
+    """The pose the robot takes with no link (it keeps it in NVS). Checked like pose()."""
+    return _checked_pose("sleep_pose", pose)

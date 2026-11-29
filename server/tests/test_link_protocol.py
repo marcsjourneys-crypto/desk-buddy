@@ -11,7 +11,7 @@ from desk_buddy.link.protocol import ProtocolError, parse
 def test_hello():
     msg = parse('{"type": "hello", "token": "t", "fw_version": "0.1"}')
     assert msg.type == "hello"
-    assert msg.data == {"token": "t", "fw_version": "0.1", "looks": 0}
+    assert msg.data == {"token": "t", "fw_version": "0.1", "looks": 0, "poses": 0}
 
 
 def test_hello_fw_version_is_optional():
@@ -252,3 +252,80 @@ def test_the_largest_look_fits_in_1_kb():
         assert msg["right"] is not None
         encoded = json.dumps(msg).encode()
         assert len(encoded) < 1024, len(encoded)
+
+
+# --- poses (head poses) ---
+
+
+def test_hello_without_poses_means_0():
+    assert parse('{"type": "hello", "token": "t"}').data["poses"] == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "poses"),
+    [
+        ("1", 1),
+        ("2", 1),
+        ("1" + "0" * 400, 1),
+        ("0", 0),
+        ("-1", 0),
+        ('"1"', 0),
+        ("true", 0),
+        ("false", 0),
+        ("1.0", 0),
+        ("null", 0),
+        ("[1]", 0),
+    ],
+)
+def test_hello_poses(value, poses):
+    msg = parse('{"type": "hello", "token": "t", "poses": ' + value + "}")
+    assert msg.data["poses"] == poses
+    assert type(msg.data["poses"]) is int
+
+
+@pytest.mark.parametrize(("looks", "poses"), [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_hello_looks_and_poses_are_independent(looks, poses):
+    text = json.dumps({"type": "hello", "token": "t", "looks": looks, "poses": poses})
+    msg = parse(text)
+    assert (msg.data["looks"], msg.data["poses"]) == (looks, poses)
+
+
+def test_pose_and_sleep_pose_from_a_dict():
+    pose = {"pan": 10, "tilt": 8, "speed": 90}
+    assert protocol.pose(pose) == {"type": "pose", "pan": 10, "tilt": 8, "speed": 90}
+    assert protocol.sleep_pose(pose) == {"type": "sleep_pose", "pan": 10, "tilt": 8, "speed": 90}
+
+
+def test_pose_and_sleep_pose_from_a_pose_object():
+    thinking = expressions.DEFAULT_HEAD["thinking"]
+    assert protocol.pose(thinking) == {"type": "pose", **thinking.to_json()}
+    asleep = expressions.DEFAULT_HEAD["asleep"]
+    assert protocol.sleep_pose(asleep) == {"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}
+
+
+def test_a_pose_is_rounded_by_check_pose():
+    msg = protocol.pose({"pan": 1.234567, "tilt": -2.5, "speed": 20})
+    assert msg == {"type": "pose", "pan": 1.2346, "tilt": -2.5, "speed": 20}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "pose",
+        {},
+        {"pan": 0, "tilt": 0},  # a missing key
+        {"pan": 61, "tilt": 0, "speed": 90},
+        {"pan": 0, "tilt": -21, "speed": 90},
+        {"pan": 0, "tilt": 0, "speed": 19},
+        {"pan": 0, "tilt": 0, "speed": 181},
+        {"pan": True, "tilt": 0, "speed": 90},  # a bool
+        {"pan": "0", "tilt": 0, "speed": 90},
+        {"pan": float("nan"), "tilt": 0, "speed": 90},
+        {"pan": 0, "tilt": 0, "speed": 90, "roll": 0},  # an unknown key
+    ],
+)
+@pytest.mark.parametrize("builder", [protocol.pose, protocol.sleep_pose])
+def test_pose_builders_refuse_bad_poses(builder, bad):
+    with pytest.raises(ValueError):
+        builder(bad)

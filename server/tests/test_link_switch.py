@@ -226,3 +226,69 @@ def test_a_real_link_gets_looks_only_if_it_announced_them(looks, expected):
 
     asyncio.run(run())
     assert [m["type"] for m in ws.sent] == expected
+
+
+# --- poses (head poses) ---
+
+THINKING = expressions.DEFAULT_HEAD["thinking"]
+ASLEEP_POSE = expressions.DEFAULT_HEAD["asleep"]
+
+
+class PoseRobot(Robot):
+    """A robot double that records the poses it is asked to send."""
+
+    def __init__(self, result=True):
+        super().__init__()
+        self.poses, self.result = [], result
+
+    def send_pose(self, pose):
+        self.poses.append(("pose", pose))
+        return self.result
+
+    def send_sleep_pose(self, pose):
+        self.poses.append(("sleep_pose", pose))
+        return self.result
+
+
+def test_poses_without_a_robot_do_nothing():
+    switch, _, _ = make()
+    assert switch.send_pose(THINKING) is False
+    assert switch.send_sleep_pose(ASLEEP_POSE) is False
+
+
+def test_poses_pass_through_to_the_attached_robot():
+    switch, _, _ = make()
+    robot = PoseRobot()
+    switch.attach(robot)
+    assert switch.send_pose(THINKING) is True
+    assert switch.send_sleep_pose(ASLEEP_POSE) is True
+    assert robot.poses == [("pose", THINKING), ("sleep_pose", ASLEEP_POSE)]
+    switch.detach(robot)
+    assert switch.send_pose(THINKING) is False
+    assert len(robot.poses) == 2
+
+
+def test_a_robot_that_declines_a_pose_is_reported():
+    switch, _, _ = make()
+    switch.attach(PoseRobot(result=False))
+    assert switch.send_pose(THINKING) is False
+    assert switch.send_sleep_pose(ASLEEP_POSE) is False
+
+
+@pytest.mark.parametrize(("poses", "expected"), [(0, []), (1, ["pose", "sleep_pose"])])
+def test_a_real_link_gets_poses_only_if_it_announced_them(poses, expected):
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), poses=poses)
+        sender = asyncio.create_task(link.run_sender())
+        switch, _, _ = make()
+        switch.attach(link)
+        switch.send_pose(THINKING)
+        switch.send_sleep_pose(ASLEEP_POSE)
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert [m["type"] for m in ws.sent] == expected

@@ -267,12 +267,80 @@ def test_the_hello_announces_looks_unless_told_not_to():
     robot.ws = FramesConnection([])
     asyncio.run(robot.send_hello())
     assert robot.ws.sent == [
-        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1}
+        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1, "poses": 1}
     ]
-    old = FakeRobot("ws://unused", TOKEN, looks=False)
+    old = FakeRobot("ws://unused", TOKEN, looks=False, poses=False)
     old.ws = FramesConnection([])
     asyncio.run(old.send_hello())
     assert old.ws.sent == [{"type": "hello", "token": TOKEN, "fw_version": "fake-robot"}]
+
+
+def test_the_hello_leaves_poses_out_when_told_to():
+    robot = FakeRobot("ws://unused", TOKEN, poses=False)
+    robot.ws = FramesConnection([])
+    asyncio.run(robot.send_hello())
+    assert robot.ws.sent == [
+        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1}
+    ]
+
+
+def test_handle_frame_logs_poses(caplog):
+    caplog.set_level("INFO")
+    playback = RecordingPlayback()
+    handle_frame({"type": "pose", "pan": 10, "tilt": 8, "speed": 90}, playback)
+    handle_frame({"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}, playback)
+    assert "Robot pose: pan=10 tilt=8 speed=90" in caplog.text
+    assert "Robot sleep_pose: pan=0 tilt=-15 speed=90" in caplog.text
+    assert playback.fed == [] and playback.stops == 0
+
+
+def test_the_fake_robot_keeps_the_last_pose_of_each_kind():
+    pose = {"type": "pose", "pan": 10, "tilt": 8, "speed": 90}
+    later = {"type": "pose", "pan": 0, "tilt": 5, "speed": 90}
+    sleep = {"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}
+    robot = FakeRobot("ws://unused", TOKEN)
+    assert robot.last_pose is None and robot.last_sleep_pose is None
+    robot.ws = FramesConnection([json.dumps(f) for f in (pose, sleep, later)])
+
+    async def run():
+        return [await robot.recv() for _ in range(3)]
+
+    assert asyncio.run(run()) == [pose, sleep, later]
+    assert robot.last_pose == later
+    assert robot.last_sleep_pose == sleep
+    assert robot.last_look is None
+
+
+@pytest.mark.parametrize("poses", [True, False])
+def test_poses_reach_the_fake_robot_through_a_real_server_only_if_announced(poses):
+    thinking = expressions.DEFAULT_HEAD["thinking"]
+    asleep = expressions.DEFAULT_HEAD["asleep"]
+
+    async def run():
+        switch = DeviceSwitch(object(), object())
+        app = create_app(
+            token=TOKEN, switch=switch, events=asyncio.Queue(), current_state=lambda: "idle"
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN, poses=poses)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert switch.robot.poses == int(poses)
+            assert switch.send_pose(thinking) is poses
+            assert switch.send_sleep_pose(asleep) is poses
+            switch.send_state(State.SPEAKING)  # always delivered: a marker after the poses
+            await robot.recv_until("state")
+            if poses:
+                assert robot.last_pose == {"type": "pose", **thinking.to_json()}
+                assert robot.last_sleep_pose == {"type": "sleep_pose", **asleep.to_json()}
+            else:
+                assert robot.last_pose is None and robot.last_sleep_pose is None
+            await robot.close()
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    asyncio.run(run())
 
 
 def test_the_fake_robot_keeps_the_last_look_of_each_kind():

@@ -393,3 +393,89 @@ def test_a_closed_link_says_it_sent_no_look():
 
     assert asyncio.run(run()) == (False, False)
     assert ws.sent == []
+
+
+# --- poses (head poses) ---
+
+THINKING = expressions.DEFAULT_HEAD["thinking"]
+ASLEEP_POSE = expressions.DEFAULT_HEAD["asleep"]
+
+
+def poses_sent_by(poses, *sends):
+    """As sent_by(), for a link with this `poses` value."""
+    ws = FakeWebSocket()
+
+    async def run():
+        kw = {} if poses is None else {"poses": poses}
+        link = RobotLink(ws, asyncio.get_running_loop(), "1.0", **kw)
+        sender = asyncio.create_task(link.run_sender())
+        results = [send(link) for send in sends]
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+        return link, results
+
+    link, results = asyncio.run(run())
+    return link, ws.sent, results
+
+
+SEND_POSES = (
+    lambda link: link.send_pose(THINKING),
+    lambda link: link.send_sleep_pose(ASLEEP_POSE),
+)
+
+
+def test_a_link_has_no_poses_by_default():
+    link, sent, results = poses_sent_by(None, *SEND_POSES)
+    assert link.poses == 0
+    assert sent == [] and results == [False, False]
+
+
+def test_a_link_without_poses_sends_none():
+    _link, sent, results = poses_sent_by(0, *SEND_POSES)
+    assert sent == [] and results == [False, False]
+
+
+def test_a_link_with_poses_sends_both():
+    link, sent, results = poses_sent_by(1, *SEND_POSES)
+    assert link.poses == 1 and link.looks == 0
+    assert results == [True, True]
+    assert sent == [
+        {"type": "pose", **THINKING.to_json()},
+        {"type": "sleep_pose", **ASLEEP_POSE.to_json()},
+    ]
+
+
+def test_looks_and_poses_are_independent_on_a_link():
+    _link, sent, results = sent_by(1, lambda link: link.send_pose(THINKING))
+    assert sent == [] and results == [False]
+
+
+def test_a_bad_pose_raises_before_anything_is_sent():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), poses=1)
+        sender = asyncio.create_task(link.run_sender())
+        with pytest.raises(ValueError):
+            link.send_pose({"pan": 99, "tilt": 0, "speed": 90})
+        with pytest.raises(ValueError):
+            link.send_sleep_pose({"pan": 0, "tilt": 0})
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert ws.sent == []
+
+
+def test_a_closed_link_says_it_sent_no_pose():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), poses=1)
+        await link.close()
+        return link.send_pose(THINKING), link.send_sleep_pose(ASLEEP_POSE)
+
+    assert asyncio.run(run()) == (False, False)
+    assert ws.sent == []

@@ -41,16 +41,26 @@ _WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 
 class FakeRobot:
     def __init__(
-        self, url: str, token: str, fw_version: str = "fake-robot", *, looks: bool = True
+        self,
+        url: str,
+        token: str,
+        fw_version: str = "fake-robot",
+        *,
+        looks: bool = True,
+        poses: bool = True,
     ) -> None:
-        """`looks` False acts like an older robot: its hello leaves "looks" out."""
+        """`looks` (or `poses`) False acts like an older robot: its hello leaves "looks"
+        (or "poses") out."""
         self.url, self.token, self.fw_version = url, token, fw_version
         self.looks = looks
+        self.poses = poses
         self.ws: ClientConnection | None = None
         self.close_code: int | None = None
-        # The last look and sleep_look received, as sent (for tests).
+        # The last look, sleep_look, pose and sleep_pose received, as sent (for tests).
         self.last_look: dict[str, Any] | None = None
         self.last_sleep_look: dict[str, Any] | None = None
+        self.last_pose: dict[str, Any] | None = None
+        self.last_sleep_pose: dict[str, Any] | None = None
 
     async def connect(self, *, hello: bool = True) -> None:
         self.ws = await connect(self.url, max_size=2**16)
@@ -61,6 +71,8 @@ class FakeRobot:
         msg: dict[str, Any] = {"type": "hello", "token": self.token, "fw_version": self.fw_version}
         if self.looks:
             msg["looks"] = 1
+        if self.poses:
+            msg["poses"] = 1
         await self.send(msg)
 
     async def send(self, msg: dict[str, Any]) -> None:
@@ -121,6 +133,10 @@ class FakeRobot:
                     self.last_look = msg
                 elif msg.get("type") == "sleep_look":
                     self.last_sleep_look = msg
+                elif msg.get("type") == "pose":
+                    self.last_pose = msg
+                elif msg.get("type") == "sleep_pose":
+                    self.last_sleep_pose = msg
             return msg
 
     async def recv_until(self, kind: str, timeout: float = 5.0) -> list[Any]:
@@ -184,6 +200,14 @@ def handle_frame(frame: dict[str, Any] | bytes, playback: _Playback) -> None:
         log.info("Robot look: %s %s", frame.get("kind"), frame.get("color"))
     elif kind == "sleep_look":
         log.info("Robot sleep look: %s %s", frame.get("kind"), frame.get("color"))
+    elif kind in ("pose", "sleep_pose"):
+        log.info(
+            "Robot %s: pan=%s tilt=%s speed=%s",
+            kind,
+            frame.get("pan"),
+            frame.get("tilt"),
+            frame.get("speed"),
+        )
     else:
         log.debug("Frame %s", kind)
 

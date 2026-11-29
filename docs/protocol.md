@@ -1,6 +1,6 @@
 # Robot ↔ server protocol
 
-Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), for the wake word (2026-11-26), and for looks in M9 (2026-11-28). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
+Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), for the wake word (2026-11-26), for looks in M9 (2026-11-28), and for head poses (2026-11-29). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
 - the robot firmware (`firmware/src/net.cpp`);
 - the fake robot (`python -m desk_buddy.fake_robot`), a reference client in Python.
 
@@ -19,17 +19,20 @@ Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-2
 1. The robot opens the WebSocket.
 2. Within **5 s**, its first frame must be a `hello` text frame:
    ```json
-   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6", "looks": 1}
+   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1}
    ```
    - `token`: the same value as `ROBOT_TOKEN` in the server's `.env` (at least 16 characters, at most 256). It is compared in constant time and never logged. The firmware also refuses tokens with spaces, quotes or backslashes.
    - `fw_version`: optional, any string. The server keeps the first 64 characters for its log.
    - `looks`: optional. `1` means the robot takes [`look` and `sleep_look`](#looks). Only a JSON integer counts: any integer of 1 or more means 1, and anything else (missing, `0`, `true`, `1.0`, `"1"`) means 0. It's never an error.
-3. The server replies, in this order: `welcome`; `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`); to a robot that said `"looks": 1` only, `sleep_look` (the asleep look) and `look` (the look to show now); then the current `state`:
+   - `poses`: optional. `1` means the robot takes [`pose` and `sleep_pose`](#poses). The same rule as `looks`, and independent of it.
+3. The server replies, in this order: `welcome`; `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`); `sleep_look` (the asleep look, only to a robot that said `"looks": 1`); `sleep_pose` (the asleep pose, only to a robot that said `"poses": 1`); `look` (the look to show now, looks only); `pose` (the pose to take now, poses only; left out while the state is `listening`); then the current `state`:
    ```json
    {"type": "welcome"}
    {"type": "wake_config", "enabled": true, "threshold": 0.97}
    {"type": "sleep_look", "kind": "shape", …}
+   {"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}
    {"type": "look", "kind": "shape", …}
+   {"type": "pose", "pan": 0, "tilt": 0, "speed": 90}
    {"type": "state", "name": "idle"}
    ```
 4. Messages then flow both ways until either side closes.
@@ -55,7 +58,7 @@ If `ROBOT_TOKEN` is blank, the server doesn't listen at all and logs `Robot link
 
 | Message | Example | Notes |
 |---|---|---|
-| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6", "looks": 1}` | First frame only. A later `hello` is logged and ignored. `looks` is optional (see [Connecting](#connecting)). |
+| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1}` | First frame only. A later `hello` is logged and ignored. `looks` and `poses` are optional (see [Connecting](#connecting)). |
 | `button` | `{"type": "button", "action": "down"}` / `{"type": "button", "action": "up"}` | **Optional** push-to-talk on the robot (the M6 robot has none; the PC key does this). Down starts a recording; up ends it and starts the turn. Down while CARL is thinking or speaking interrupts it. Rate-limited (see [Hardening](#hardening)). |
 | `touch` | `{"type": "touch"}` | The head touch pad. Logged only (not used yet). |
 | `stats` | `{"type": "stats", "data": {"rssi": -58, "heap": 123456}}` | Free-form diagnostics. `data` must be an object; it is logged at debug level. |
@@ -95,7 +98,8 @@ After a reply to a question that started with the wake word (or with a follow-up
 | `audio_stop` | `{"type": "audio_stop"}` | Interrupted: drop everything buffered and stop playing now. |
 | `look` | `{"type": "look", "kind": "shape", "color": "#2ee6e6", …}` | The eyes' look to show now, as numbers (see [Looks](#looks)). Only to a robot whose `hello` said `"looks": 1`. |
 | `sleep_look` | `{"type": "sleep_look", "kind": "shape", …}` | The look to show with no link; the robot keeps it (NVS). Same fields as `look`, and the same rule. |
-| `pose` | `{"type": "pose", "pan": 20, "tilt": -5, "speed": 0.5}` | **Reserved** for the servos (not wired yet). Called `look` before M9, which gave that name to the eyes. |
+| `pose` | `{"type": "pose", "pan": 10, "tilt": 8, "speed": 90}` | The head's pose to move to now, as numbers (see [Poses](#poses)). Only to a robot whose `hello` said `"poses": 1`. (Before M9 the servos' message was called `look`.) |
+| `sleep_pose` | `{"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}` | The pose to take with no link; the robot keeps it (NVS). Same fields as `pose`, and the same rule. |
 | `led` | `{"type": "led", "mode": "pulse"}` | **Reserved** for the antenna LED (not wired yet). |
 | `volume` | `{"type": "volume", "level": 70}` | **Reserved.** |
 | `wake_config` | `{"type": "wake_config", "enabled": true, "threshold": 0.97}` | The wake word on or off, and optionally its detection threshold (a number from 0.5 to 0.99). Both fields are optional for the robot; the server always sends `enabled` and leaves `threshold` out when `WAKE_THRESHOLD` is blank, so the robot keeps whatever it has. A threshold the server sent earlier stays in force until the robot restarts: blanking `WAKE_THRESHOLD` brings back the robot's own (NVS) threshold only after a robot restart. Sent right after `welcome`, and again at once when either setting changes on the dashboard. It overrides the robot's own NVS settings until the robot restarts. With `WAKE_WORD` off the server also ignores any `wake` that still arrives. |
@@ -127,6 +131,25 @@ Since M9 the server holds CARL's expression library (the dashboard's Eyes tab) a
 **When they're sent.** `look` goes out whenever the look the server works out changes (state, the reply's emotion, a saved library change, or a dashboard preview), and once after each `welcome`. `sleep_look` goes out after each `welcome` and when a save changes the asleep look.
 
 **What the robot does** (`firmware/src/net.cpp`, `eyes.cpp`, `settings.cpp`): after its first `look` it stops choosing looks from `state` and `emotion` until the link drops. A message that fails any check is dropped (the serial log says so once) and the eyes keep what they show. It saves `sleep_look` in NVS (only when it differs, at most once a minute) and shows it at boot and whenever the link is down; with none saved, its built-in sleep look.
+
+### Poses
+
+The server also holds a pose for the head (the pan and tilt servos) for each state: `idle`, `thinking`, `speaking` and `asleep`, tuned on the Eyes tab and kept in the same library. A robot that announces `"poses": 1` just moves to the numbers it gets. The fields, as `expressions.py` (`check_pose`, `HEAD_RANGES`) checks them before anything is sent:
+
+```json
+{"type": "pose", "pan": 10, "tilt": 8, "speed": 90}
+```
+
+- **`pan`:** −60..60 degrees (0 is straight ahead).
+- **`tilt`:** −20..20 degrees; positive is chin up.
+- **`speed`:** 20..180 degrees a second, the top speed of the eased move.
+- All three are required. Every value is a real number (never a bool, NaN or infinity), rounded to 4 decimals; unknown keys are never sent. The firmware checks the same ranges (`firmware/include/head_pose.h`).
+
+**When they're sent.** `pose` goes out on every state change that has a pose (idle, thinking, speaking), on a saved change to the current state's pose, during a dashboard preview ("Move on robot", at most 10 a second, only while idle), and once after each `welcome`. **Listening has no pose:** the server sends nothing when the state becomes `listening`, and the head stays where it is until the thinking pose comes. `sleep_pose` goes out after each `welcome` and when a save changes the asleep pose.
+
+**What the robot does:** a good `pose` starts an eased move of both servos at its speed, with no pulses once they arrive. **The head never moves while the mic streams** (a wake's pre-roll waiting, or audio going to the server): a pose that arrives then is held (the newest wins) and applied when the mic stops. A message that fails any check is dropped (the serial log says so once per burst) and the head stays put. It saves `sleep_pose` in NVS (only when it differs, at most once a minute) and moves to it whenever the link drops; at boot it goes straight there, without easing (the real position is unknown). With none saved, its built-in droop (pan 0, tilt −15).
+
+**Compatibility.** An older robot (no `poses` in its hello) gets no `pose` or `sleep_pose`, and its head stays still. Older servers never send `pose`, so a new robot's head stays at its asleep pose.
 
 A typical turn, as the robot sees it:
 
