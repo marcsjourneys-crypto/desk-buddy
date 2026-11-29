@@ -18,7 +18,11 @@ Where the project stands, so work can resume after a break. Update this when a m
 3. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
 4. **Morning brief**: tick it off (it already works in real use).
 5. **A TV evening** counting false wakes on the Live tab.
-6. **The servo sweep**, once the 5 V supply is wired.
+
+## 2026-11-29 — Breadboards rebuilt, servo sweep passed
+
+- **Servo sweep passed** (user, 2026-11-29): both MG90S on the external 5 V supply with a shared ground, `servo` ran pan ±45° and tilt ±15° correctly, no flicker or resets. This closes M5. Still waiting on the build: servos following `pose`, the antenna LED and the touch pad.
+- **False wakes after the rebuild, fixed by wiring:** with the mic sharing a rail with the eyes, every eye redraw put pulse bursts on the mic and the robot false-woke every 8–10 s while linked (`wake test` stayed quiet). Ruled out: the M9 firmware (0.3.0 did the same), Wi-Fi traffic (a ping flood), the mic itself. Fixed by giving the mic its own 3V3 and GND pins; see `docs/wiring.md`. No false wakes since, on 0.3.0 and on 0.4.0 (reflashed).
 
 ## 2026-11-28 — M9 expressions (user check pending)
 

@@ -32,7 +32,7 @@ Hosyond ESP32-S3 DevKit N16R8 (16 MB flash, 8 MB octal PSRAM). It connects to th
 
 - The board runs on USB only.
 - The amp's VIN is on **3V3**, because the 5V pin gives no USB power. Keep `vol` at about 70 or below, or loud peaks load the regulator.
-- The servos aren't wired yet; they need the 5V rail. For a bench test with nothing attached, you can use a USB-A charger rated 2 A or more, through a cut USB-A cable (red = 5 V, black = GND; check with a meter), with the grounds shared.
+- The servos run from an external 5 V supply with its GND joined to the ESP32's (since 2026-11-29). Keep that ground off the mic's GND pin.
 
 ## Pin map
 
@@ -48,7 +48,7 @@ Hosyond ESP32-S3 DevKit N16R8 (16 MB flash, 8 MB octal PSRAM). It connects to th
 | Mic INMP441 (I2S1 RX) | SCK / WS / SD (L/R to GND) | 4 / 5 / 6 | wired |
 | Touch pad | touch channel 7 | 7 | planned |
 | Backup button (internal pull-up) | — | 8 | planned |
-| Servos pan / tilt | LEDC PWM, 50 Hz | 1 / 2 | planned |
+| Servos pan / tilt | LEDC PWM, 50 Hz | 1 / 2 | wired (sweep passed 2026-11-29) |
 | Antenna WS2812B | DIN | 21 | planned |
 | Onboard RGB LED | — | 48 | on board |
 
@@ -95,6 +95,8 @@ GPIO 13 is SPI2's default MISO line, but the panels never send data back, so the
 | L/R | GND (left channel) |
 
 Keep the mic wires short and away from the speaker and servo wires.
+
+**Give the mic its own power and ground** (learned 2026-11-29): run its VDD from a 3V3 pin and its GND and L/R to a GND pin that nothing else uses, with a 100 nF cap (plus 10 µF if you have one) across VDD and GND at the mic. Keep SCK/WS/SD away from the eyes' SPI wires (GPIO 9–14). When the mic shared a rail with the eyes, every eye redraw (a blink, a look change) put a burst of pulses about 55 ms apart on the mic, at up to −4 dBFS. The wake model took those bursts for speech, so the robot false-woke every 8–10 s while linked. `wake test` stayed quiet, because its eyes animate nonstop and steady noise is filtered out.
 
 ### Servos: 2× MG90S
 
