@@ -45,9 +45,11 @@ from desk_buddy.expressions import (
     ExpressionsChanged,
     ExpressionStore,
     check_look,
+    check_pose,
 )
 from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
+from desk_buddy.pose_driver import PoseDriver
 from desk_buddy.server import RunningServer, ServerStartError, start_server
 from desk_buddy.settings_store import LiveSettings, SettingsStore
 from desk_buddy.skill_builder import MAX_KEY_VALUE, MAX_MESSAGE, SkillBuilder
@@ -127,6 +129,7 @@ def create_dashboard(
     call_later: Callable[[float, Callable[[], None]], Any] | None = None,
     expressions: ExpressionStore | None = None,
     look_driver: LookDriver | None = None,
+    pose_driver: PoseDriver | None = None,
 ) -> FastAPI:
     """The dashboard app. Without `apps`, there is no Apps API; without `skills`, no
     Skills API. `skill_runner` is None when uv wasn't found (skills can't be approved);
@@ -140,7 +143,9 @@ def create_dashboard(
     when an event socket closes (the tab went away). `call_later` schedules that cap (the
     running loop's by default; a fake in tests). Without both `expressions` (the
     expression library) and `look_driver` (what the eyes show, and the preview), the
-    Eyes API answers 503; a closing event socket ends the look driver's preview."""
+    Eyes API answers 503; a closing event socket ends the look driver's preview.
+    `pose_driver` (the head's poses) runs the head's preview; without it only the two
+    pose-preview endpoints answer 503, and the view says no robot takes poses."""
     app = FastAPI(title="CARL dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{HOST}:{port}", f"localhost:{port}"}
     origins = {f"http://{h}" for h in hosts}
@@ -271,8 +276,8 @@ def create_dashboard(
         return JSONResponse({"error": "The expression library isn't available."}, status_code=503)
 
     def expressions_view() -> dict[str, Any]:
-        """The library's view, whether a robot that takes looks is connected, and the
-        look shown now. The driver's parts never fail the view: a safe default instead."""
+        """The library's view, whether a robot that takes looks (and poses) is connected,
+        and the look shown now. The drivers' parts never fail the view: a safe default."""
         assert expressions is not None and look_driver is not None
         view = expressions.view()
         try:
@@ -280,12 +285,23 @@ def create_dashboard(
         except Exception:
             log.exception("Dashboard: couldn't read whether the robot takes looks")
             robot_looks = False
+        robot_poses = False
+        if pose_driver is not None:
+            try:
+                robot_poses = bool(pose_driver.robot_poses)
+            except Exception:
+                log.exception("Dashboard: couldn't read whether the robot takes poses")
         try:
             current = look_driver.current_look
         except Exception:
             log.exception("Dashboard: couldn't read the current look")
             current = None
-        return {**view, "robot_looks": robot_looks, "current": current}
+        return {
+            **view,
+            "robot_looks": robot_looks,
+            "robot_poses": robot_poses,
+            "current": current,
+        }
 
     async def expressions_answer(*, saved: bool = False) -> Response:
         """The fresh view. If it can't be built: after a save (`saved`), a 200 that says
@@ -379,6 +395,38 @@ def create_dashboard(
         if expressions is None or look_driver is None:
             return no_expressions()
         await asyncio.to_thread(look_driver.stop_preview)
+        return JSONResponse({"ok": True})
+
+    # The head's preview. Not under /api/expressions/{name}: `head` is an expression name.
+    def no_poses() -> bool:
+        return expressions is None or look_driver is None or pose_driver is None
+
+    def poses_unavailable() -> JSONResponse:
+        return JSONResponse({"error": "The head's poses aren't available."}, status_code=503)
+
+    @app.post("/api/expressions/pose-preview")
+    async def preview_pose(request: Request) -> Response:
+        body = await _json_object(request)
+        if no_poses():
+            return poses_unavailable()
+        assert pose_driver is not None
+        if isinstance(body, Response):
+            return body
+        pose, errors = check_pose(body.get("pose"))
+        if pose is None:
+            return JSONResponse({"errors": errors}, status_code=400)
+        ok, why = await asyncio.to_thread(pose_driver.preview, pose)
+        if not ok:
+            return JSONResponse({"error": why or "Couldn't move the head."}, status_code=409)
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/expressions/pose-preview/stop")
+    async def stop_pose_preview(request: Request) -> Response:
+        await _read_capped(request)
+        if no_poses():
+            return poses_unavailable()
+        assert pose_driver is not None
+        await asyncio.to_thread(pose_driver.stop_preview)
         return JSONResponse({"ok": True})
 
     # --- apps and bookmarks ---
@@ -726,6 +774,11 @@ def create_dashboard(
                     look_driver.on_page_closed()  # quick: takes the driver's lock only
                 except Exception:
                     log.exception("Dashboard: the look driver's page-closed hook failed")
+            if pose_driver is not None:  # ...and the head's preview
+                try:
+                    pose_driver.on_page_closed()  # quick: takes the driver's lock only
+                except Exception:
+                    log.exception("Dashboard: the pose driver's page-closed hook failed")
             bus.unsubscribe(queue)
             receiver.cancel()
             if getter is not None:

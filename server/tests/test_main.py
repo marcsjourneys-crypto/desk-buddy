@@ -829,6 +829,14 @@ def test_main_makes_one_pose_driver_on_the_same_store_and_switch(fakes, calls, l
     assert pose_driver._on_store_change in look_driver._store.on_change  # the one store
 
 
+def test_the_dashboard_gets_the_pose_driver(fakes, calls, looks, poses):
+    assert entry.main() == 0
+    _, _, dash = looks
+    (pose_driver,), _ = poses
+    (kwargs,) = dash
+    assert kwargs["pose_driver"] is pose_driver
+
+
 def test_the_state_reaches_both_drivers_before_the_robot(fakes, calls, looks, poses):
     _, order, _ = looks
     entry.main()

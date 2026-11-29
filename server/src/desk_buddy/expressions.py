@@ -887,8 +887,8 @@ class ExpressionStore:
                 head, problems = _check_poses(raw["head"], "head")
             else:
                 problems = ["head: must be an object."]
-            if problems:
-                invalid.append({"name": "head", "errors": problems})
+            if problems:  # `part` marks it: `head` is also a legal expression name
+                invalid.append({"name": "head", "part": "head", "errors": problems})
         for state in HEAD_STATES:  # a missing or bad pose: its default
             head.setdefault(state, DEFAULT_HEAD[state])
         return Library(_ordered(list(entries.values())), states, head), invalid

@@ -1183,7 +1183,7 @@ def test_a_bad_pose_in_the_file_falls_back_to_its_default(path, caplog):
     assert head["thinking"] == DEFAULT_HEAD["thinking"]
     assert head["speaking"] == Pose(0, 3, 90)
     assert store.view()["invalid"] == [
-        {"name": "head", "errors": ["head thinking pan: must be from -60 to 60."]}
+        {"name": "head", "part": "head", "errors": ["head thinking pan: must be from -60 to 60."]}
     ]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
@@ -1196,7 +1196,29 @@ def test_a_head_in_the_file_that_isnt_an_object_gives_the_defaults(path):
     write_raw(path, json.dumps(raw))
     store = ExpressionStore(path)
     assert store.current().head == DEFAULT_HEAD
-    assert store.view()["invalid"] == [{"name": "head", "errors": ["head: must be an object."]}]
+    assert store.view()["invalid"] == [
+        {"name": "head", "part": "head", "errors": ["head: must be an object."]}
+    ]
+
+
+def test_head_problems_are_marked_apart_from_an_expression_called_head(path):
+    """`head` is a legal expression name, so the head's problems carry part: head, and an
+    expression's (and the states') entries stay as they were, with no part."""
+    raw = library_json(entry("head", look={"kind": "wink"}))
+    raw["states"]["idle"] = "nope"
+    raw["head"] = head_json(idle=pose(pan=99))
+    write_raw(path, json.dumps(raw))
+    invalid = ExpressionStore(path).view()["invalid"]
+    expression, states, head = invalid
+    assert expression["name"] == "head" and "part" not in expression
+    assert set(expression) == {"name", "errors"} and set(states) == {"name", "errors"}
+    assert states["name"] == "states"
+    assert head == {
+        "name": "head",
+        "part": "head",
+        "errors": ["head idle pan: must be from -60 to 60."],
+    }
+    assert [i for i in invalid if i.get("part") == "head"] == [head]
 
 
 def test_unknown_and_missing_poses_in_the_file_are_listed(path):

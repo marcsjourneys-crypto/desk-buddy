@@ -19,9 +19,10 @@ from desk_buddy.apps_store import AppsStore
 from desk_buddy.config import Settings
 from desk_buddy.dashboard import build_status, create_dashboard, start_dashboard
 from desk_buddy.events import EventBus
-from desk_buddy.expressions import ExpressionStore, default_library
+from desk_buddy.expressions import ExpressionStore, Pose, default_library
 from desk_buddy.look_driver import LookDriver
 from desk_buddy.personality_store import PersonalityStore
+from desk_buddy.pose_driver import PoseDriver
 from desk_buddy.settings_store import LiveSettings, SettingsStore
 
 SECRETS = (
@@ -1024,6 +1025,14 @@ class LookSwitch:
         self.sent.append(("sleep_look", look))
         return True
 
+    def send_pose(self, pose):
+        self.sent.append(("pose", pose))
+        return True
+
+    def send_sleep_pose(self, pose):
+        self.sent.append(("sleep_pose", pose))
+        return True
+
 
 def looks_parts(tmp_path):
     """A real store and driver: library changes followed at once, other timers kept."""
@@ -1583,3 +1592,358 @@ def test_a_view_that_fails_after_a_save_still_says_it_was_saved(tmp_path, caplog
     assert get[0] == 503  # a plain read that fails is still a 503
     assert (tmp_path / "expressions.json").exists()
     assert "couldn't read the expressions" in caplog.text
+
+
+# --- the head's poses ---
+
+
+def poses_parts(tmp_path):
+    """looks_parts plus a real pose driver on the same store and switch."""
+    store, switch, look_driver = looks_parts(tmp_path)
+
+    def call_later(delay, fn):
+        if delay == 0:
+            fn()
+
+    pose_driver = PoseDriver(store, switch, call_later=call_later)
+    return store, switch, look_driver, pose_driver
+
+
+def pose_json(pan=0, tilt=0, speed=90):
+    return {"pan": pan, "tilt": tilt, "speed": speed}
+
+
+POSE_CHANGES = (
+    ("POST", "/api/expressions/pose-preview", {"pose": pose_json(pan=20)}),
+    ("POST", "/api/expressions/pose-preview/stop", None),
+)
+
+
+def test_robot_poses_is_in_the_view_and_follows_the_driver(tmp_path):
+    store, _, look_driver, pose_driver = poses_parts(tmp_path)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            before = json.loads(body)
+            pose_driver.on_robot(True, True)
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            return before, json.loads(body)
+
+    before, after = asyncio.run(run())
+    assert before["robot_poses"] is False and after["robot_poses"] is True
+    assert after["robot_looks"] is False  # the two flags are separate
+    assert after["head_states"] == ["idle", "thinking", "speaking", "asleep"]
+
+
+def test_robot_poses_is_false_without_a_pose_driver_or_when_it_fails(tmp_path):
+    store, _, look_driver = looks_parts(tmp_path)
+
+    class Broken:
+        @property
+        def robot_poses(self):
+            raise RuntimeError("boom")
+
+    async def run(**extra):
+        async with running(tmp_path, expressions=store, look_driver=look_driver, **extra) as d:
+            status, _, body = await call("GET", d.base + "/api/expressions")
+            return status, json.loads(body)
+
+    for extra in ({}, {"pose_driver": Broken()}):
+        status, view = asyncio.run(run(**extra))
+        assert status == 200 and view["robot_poses"] is False
+        assert view["library"] == default_library().to_json()
+
+
+def test_a_put_with_head_round_trips_and_a_put_without_head_keeps_it(tmp_path):
+    store, _, look_driver, pose_driver = poses_parts(tmp_path)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            view = json.loads(body)
+            lib = view["library"]
+            lib["head"]["thinking"] = pose_json(pan=-30, tilt=12, speed=45)
+            status, _, body = await call(
+                "PUT",
+                d.base + "/api/expressions",
+                body={**lib, "version": view["version"]},
+                headers=change_headers(d),
+            )
+            assert status == 200, body
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            got = json.loads(body)
+            assert got["library"]["head"] == lib["head"]
+            # An expression save from a page that sends no head keeps the saved poses.
+            no_head = with_smug(got["library"])
+            del no_head["head"]
+            status, _, body = await call(
+                "PUT",
+                d.base + "/api/expressions",
+                body={**no_head, "version": got["version"]},
+                headers=change_headers(d),
+            )
+            assert status == 200, body
+            return lib, json.loads(body)
+
+    lib, view = asyncio.run(run())
+    assert view["library"]["head"] == lib["head"]
+    assert "smug" in [e["name"] for e in view["library"]["expressions"]]
+    assert store.current().head["thinking"].to_json() == pose_json(pan=-30, tilt=12, speed=45)
+
+
+def test_a_head_save_with_a_stale_version_is_a_409_and_a_bad_head_a_400(tmp_path):
+    store, _, look_driver, pose_driver = poses_parts(tmp_path)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            _, _, body = await call("GET", d.base + "/api/expressions")
+            view = json.loads(body)
+            stale = view["version"]
+            mine = json.loads(json.dumps(view["library"]))
+            mine["head"]["idle"] = pose_json(pan=5)
+            first = await call(
+                "PUT",
+                d.base + "/api/expressions",
+                body={**mine, "version": stale},
+                headers=change_headers(d),
+            )
+            theirs = json.loads(json.dumps(view["library"]))
+            theirs["head"]["idle"] = pose_json(pan=-5)
+            second = await call(
+                "PUT",
+                d.base + "/api/expressions",
+                body={**theirs, "version": stale},
+                headers=change_headers(d),
+            )
+            bad = json.loads(json.dumps(view["library"]))
+            bad["head"]["idle"] = pose_json(pan=99)
+            third = await call(
+                "PUT", d.base + "/api/expressions", body=bad, headers=change_headers(d)
+            )
+            return first[0], second, third
+
+    first, second, third = asyncio.run(run())
+    assert first == 200
+    assert second[0] == 409
+    assert json.loads(second[2]) == {"error": "The expressions changed in another tab; reloaded."}
+    assert third[0] == 400
+    assert json.loads(third[2])["errors"] == ["head idle pan: must be from -60 to 60."]
+    assert store.current().head["idle"].to_json() == pose_json(pan=5)
+
+
+def test_pose_preview_refused_bad_shown_and_stopped(tmp_path):
+    store, switch, look_driver, pose_driver = poses_parts(tmp_path)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            url = d.base + "/api/expressions/pose-preview"
+            good = {"pose": pose_json(pan=20, tilt=-10, speed=60)}
+            status, _, body = await call("POST", url, body=good, headers=change_headers(d))
+            assert status == 409
+            assert json.loads(body) == {"error": "Connect the robot to move its head."}
+            pose_driver.on_robot(True, True)
+            for bad in (
+                {"pose": pose_json(pan=61)},
+                {"pose": {"pan": 0, "tilt": 0}},
+                {"pose": {**pose_json(), "roll": 1}},
+                {"pose": {"pan": True, "tilt": 0, "speed": 90}},
+                {"pose": None},
+                {},
+            ):
+                status, _, body = await call("POST", url, body=bad, headers=change_headers(d))
+                errors = json.loads(body)["errors"]
+                assert status == 400 and errors and all(isinstance(e, str) for e in errors), bad
+            status, _, body = await call("POST", url, body=["x"], headers=change_headers(d))
+            assert status == 400
+            assert not pose_driver.previewing
+            status, _, body = await call("POST", url, body=good, headers=change_headers(d))
+            assert (status, json.loads(body)) == (200, {"ok": True})
+            assert pose_driver.previewing
+            assert switch.sent[-1] == ("pose", Pose(20, -10, 60))
+            pose_driver.on_state("thinking")  # busy now: refused
+            status, _, body = await call("POST", url, body=good, headers=change_headers(d))
+            assert status == 409 and "busy" in json.loads(body)["error"]
+            pose_driver.on_state("idle")
+            status, _, _ = await call("POST", url, body=good, headers=change_headers(d))
+            assert status == 200 and pose_driver.previewing
+            status, _, body = await call("POST", url + "/stop", headers=change_headers(d))
+            assert (status, json.loads(body)) == (200, {"ok": True})
+            assert not pose_driver.previewing
+            assert switch.sent[-1] == ("pose", default_library().head["idle"])
+
+    asyncio.run(run())
+
+
+def test_the_pose_preview_never_touches_the_look_preview(tmp_path):
+    store, _, look_driver, pose_driver = poses_parts(tmp_path)
+    look_driver.on_robot(True, True)
+    pose_driver.on_robot(True, True)
+    look = dict(default_library().look("neutral").to_json(), color="#00ff00")
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            await call(
+                "POST",
+                d.base + "/api/expressions/preview",
+                body={"look": look},
+                headers=change_headers(d),
+            )
+            await call(
+                "POST",
+                d.base + "/api/expressions/pose-preview",
+                body={"pose": pose_json(pan=20)},
+                headers=change_headers(d),
+            )
+            assert look_driver.previewing and pose_driver.previewing
+            await call(
+                "POST", d.base + "/api/expressions/pose-preview/stop", headers=change_headers(d)
+            )
+            assert look_driver.previewing and not pose_driver.previewing
+            await call("POST", d.base + "/api/expressions/preview/stop", headers=change_headers(d))
+            assert not look_driver.previewing
+
+    asyncio.run(run())
+
+
+def test_a_closing_page_socket_ends_the_pose_preview(tmp_path):
+    store, switch, look_driver, pose_driver = poses_parts(tmp_path)
+    pose_driver.on_robot(True, True)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin):
+                status, _, _ = await call(
+                    "POST",
+                    d.base + "/api/expressions/pose-preview",
+                    body={"pose": pose_json(pan=20)},
+                    headers=change_headers(d),
+                )
+                assert status == 200 and pose_driver.previewing
+            async with asyncio.timeout(2):
+                while pose_driver.previewing:
+                    await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert switch.sent[-1] == ("pose", default_library().head["idle"])
+
+
+def test_a_failing_pose_page_closed_hook_still_ends_the_look_preview(tmp_path, caplog):
+    store, _, look_driver = looks_parts(tmp_path)
+    look_driver.on_robot(True, True)
+    look = default_library().look("neutral").to_json()
+    closed = []
+
+    class Broken:
+        robot_poses = False
+
+        def on_page_closed(self):
+            closed.append(True)
+            raise RuntimeError("boom")
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=Broken()
+        ) as d:
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin):
+                await call(
+                    "POST",
+                    d.base + "/api/expressions/preview",
+                    body={"look": look},
+                    headers=change_headers(d),
+                )
+                assert look_driver.previewing
+            async with asyncio.timeout(2):
+                while not closed or look_driver.previewing:
+                    await asyncio.sleep(0.01)
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
+                d.bus.publish("state", name="idle")
+                assert json.loads(await asyncio.wait_for(ws.recv(), 2))["type"] == "state"
+
+    asyncio.run(run())
+    assert "the pose driver's page-closed hook failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-CARL-Token": TOKEN},  # no Origin
+        {"Origin": "ORIGIN"},  # no token
+        {"Origin": "ORIGIN", "X-CARL-Token": "wrong"},
+        {"Origin": "http://evil.example", "X-CARL-Token": TOKEN},
+        {"Origin": "ORIGIN", "X-CARL-Token": TOKEN, "Host": "evil.example:HOSTPORT"},
+    ],
+)
+def test_pose_changes_need_our_host_origin_and_token(tmp_path, headers):
+    store, switch, look_driver, pose_driver = poses_parts(tmp_path)
+    pose_driver.on_robot(True, True)
+    sent_before = list(switch.sent)
+
+    async def run():
+        async with running(
+            tmp_path, expressions=store, look_driver=look_driver, pose_driver=pose_driver
+        ) as d:
+            sent = {
+                k: (d.origin if v == "ORIGIN" else v.replace("HOSTPORT", str(d.port)))
+                for k, v in headers.items()
+            }
+            return [
+                (await call(method, d.base + path, body=body, headers=sent))[0]
+                for method, path, body in POSE_CHANGES
+            ]
+
+    assert asyncio.run(run()) == [403] * len(POSE_CHANGES)
+    assert switch.sent == sent_before and not pose_driver.previewing
+
+
+@pytest.mark.parametrize("which", ["no pose driver", "no store", "no look driver"])
+def test_the_pose_endpoints_are_a_503_without_the_store_or_a_driver(tmp_path, which):
+    store, _, look_driver, pose_driver = poses_parts(tmp_path)
+    pose_driver.on_robot(True, True)
+    extra = {
+        "no pose driver": {"expressions": store, "look_driver": look_driver},
+        "no store": {"look_driver": look_driver, "pose_driver": pose_driver},
+        "no look driver": {"expressions": store, "pose_driver": pose_driver},
+    }[which]
+
+    async def run():
+        async with running(tmp_path, **extra) as d:
+            return [
+                (await call(method, d.base + path, body=body, headers=change_headers(d)))
+                for method, path, body in POSE_CHANGES
+            ]
+
+    for status, _, body in asyncio.run(run()):
+        assert status == 503 and "error" in json.loads(body)
+    assert not pose_driver.previewing
+
+
+def test_get_and_put_still_work_without_the_pose_driver(tmp_path):
+    store, _, look_driver = looks_parts(tmp_path)
+
+    async def run():
+        async with running(tmp_path, expressions=store, look_driver=look_driver) as d:
+            lib = default_library().to_json()
+            lib["head"]["asleep"] = pose_json(tilt=-20)
+            put = await call(
+                "PUT", d.base + "/api/expressions", body=lib, headers=change_headers(d)
+            )
+            get = await call("GET", d.base + "/api/expressions")
+            return put, get
+
+    put, get = asyncio.run(run())
+    assert put[0] == 200 and get[0] == 200
+    assert json.loads(get[2])["library"]["head"]["asleep"] == pose_json(tilt=-20)

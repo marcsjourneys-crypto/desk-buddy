@@ -307,6 +307,7 @@ async def _run(settings: Settings) -> None:
             control=dashboard_control(on_key, events),
             expressions=expression_store,
             look_driver=look_driver,
+            pose_driver=pose_driver,
         )
         dashboard = await start_dashboard(dashboard_app, settings.dashboard_port)
         if dashboard is not None:  # never fatal: CARL runs without it
