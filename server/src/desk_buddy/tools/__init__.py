@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from desk_buddy.tools.media import MediaKeys
     from desk_buddy.tools.skill_tools import SkillTools
     from desk_buddy.tools.spotify import MusicTools
+    from desk_buddy.tools.timers import TimerTools
     from desk_buddy.tools.youtube import YouTubeTools
 
 
@@ -32,8 +33,10 @@ def build_tools(
     youtube: YouTubeTools | None = None,
     media: MediaKeys | None = None,
     skills: SkillTools | None = None,
+    timers: TimerTools | None = None,
 ) -> ToolRegistry:
-    """Every tool CARL has, given the settings. Note tools need a vault path; music tools
+    """Every tool CARL has, given the settings. Note tools need a vault path; the timer
+    tools whenever they are passed in (they aren't computer control); music tools
     are passed in only when computer control is on and Spotify is logged in; the app and
     website tools only when computer control is on (each only if its list isn't empty);
     the YouTube tools only when computer control is on (play_youtube only with a key);
@@ -55,6 +58,8 @@ def build_tools(
         tools += youtube.tools()
     if media is not None:
         tools += media.tools()
+    if timers is not None:  # before the skills, so they take the strict budget first
+        tools += timers.tools()
     if skills is not None:
         budget = MAX_STRICT_TOOLS - sum(1 for t in tools if t.strict)
         for tool in skills.tools():

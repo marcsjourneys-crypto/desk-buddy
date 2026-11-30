@@ -513,10 +513,71 @@ def test_spoken_length(seconds, text):
 
 @pytest.mark.parametrize(
     ("seconds", "text"),
-    [(900, "15-minute"), (60, "1-minute"), (30, "30-second"), (90, ""), (5400, "90-minute")],
+    [
+        (900, "15-minute"),
+        (60, "1-minute"),
+        (30, "30-second"),
+        (90, ""),
+        (5400, "90-minute"),
+        (7140, "119-minute"),
+        (3600, "1-hour"),
+        (7200, "2-hour"),
+        (86400, "24-hour"),
+        (9000, ""),  # 2 hours 30 minutes: said in full instead
+        (7260, ""),
+    ],
 )
 def test_length_label(seconds, text):
     assert length_label(seconds) == text
+
+
+def test_hour_long_timers_are_named_in_hours(rig):
+    t = rig.timers
+    assert t.set_timer(7200, "") == "Set a 2-hour timer."
+    assert t.set_timer(86400, "tea") == "Replaced the 2-hour timer. Set a 24-hour tea timer."
+    assert t.set_timer(9000, "") == (
+        "Replaced the 24-hour tea timer. Set a timer for 2 hours 30 minutes."
+    )
+    assert timer_line(3600, "") == "Your 1-hour timer is done."
+    assert timer_line(9000, "") == "Your timer is done."
+
+
+def test_labels_are_trimmed_and_their_spaces_collapsed(rig):
+    t = rig.timers
+    assert t.set_timer(60, "  pasta   sauce ") == "Set a 1-minute pasta sauce timer."
+    assert t.chest_state().timer == (60, 60, "pasta sauce")
+    assert (
+        t.set_timer(60, "    ") == "Replaced the 1-minute pasta sauce timer. Set a 1-minute timer."
+    )
+    assert t.chest_state().timer == (60, 60, "")
+    assert t.set_timer(60, "  " + "x" * 20 + "  ").startswith("Replaced")
+    with pytest.raises(ValueError):
+        t.set_timer(60, "a\tb")  # only spaces are collapsed
+
+
+@pytest.mark.parametrize("action", ["pause", "skip", "stop", "restart"])
+def test_a_stale_phase_callback_does_nothing(rig, action):
+    t = rig.timers
+    t.start_pomodoro(Lengths())
+    [(due, _, callback, _)] = rig.call_later.live()
+    if action == "pause":
+        t.pause_pomodoro()
+    elif action == "skip":
+        t.skip_pomodoro()
+    elif action == "stop":
+        t.stop_pomodoro()
+    else:
+        t.start_pomodoro(Lengths())
+
+    def seen():
+        pomodoro = t.chest_state().pomodoro
+        return (pomodoro and pomodoro[1:], len(rig.changes), len(rig.call_later.live()))
+
+    before = seen()
+    rig.clock.now = due + 1  # its moment has come, but it was replaced
+    callback()
+    assert rig.alerts == []
+    assert seen() == before
 
 
 @pytest.mark.parametrize(

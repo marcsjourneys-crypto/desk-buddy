@@ -41,3 +41,22 @@ def test_take_note_tool_writes_into_the_vault(tmp_path):
     outcome = tools.run("take_note", {"text": "hello", "kind": "note", "title": ""})
     assert not outcome.is_error
     assert list((tmp_path / "Daily").glob("*.md"))
+
+
+def _timer_tools():
+    from desk_buddy.timers import Timers
+    from desk_buddy.tools.timers import TimerTools
+
+    return TimerTools(Timers(call_later=lambda delay, fn: None), post=lambda fn: fn())
+
+
+def test_timer_tools_are_added_strict_even_with_computer_control_off(tmp_path):
+    settings = Settings(anthropic_api_key="k", obsidian_vault_path=str(tmp_path))
+    assert not settings.computer_control
+    tools = build_tools(settings, timers=_timer_tools())
+    schemas = {s["name"]: s for s in tools.schemas()}
+    assert list(schemas) == ["take_note", "read_notes", "timer", "pomodoro"]
+    assert schemas["timer"]["strict"] and schemas["pomodoro"]["strict"]
+    outcome = tools.run("timer", {"action": "check", "minutes": 0, "label": ""})
+    assert outcome.text == "No timer is running." and not outcome.is_error
+    assert "timer" not in build_tools(settings)

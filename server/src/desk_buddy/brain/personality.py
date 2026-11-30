@@ -125,6 +125,7 @@ def system_prompt(
     skills: bool = False,
     think_harder: bool = False,
     hints: Sequence[tuple[str, str]] | None = None,
+    timers: bool = False,
 ) -> str:
     """The editable character, what the user said about themselves (if anything), then the
     locked rules. Joined, never formatted: nothing the user wrote is ever read as a
@@ -134,7 +135,8 @@ def system_prompt(
     `computer_control` only changes why they aren't; `think_harder`: the handover tool
     may be offered (Haiku's prompt only, never the smart model's); `hints`: the emotion
     tags CARL may use, [(name, hint)] in order (expressions.hints; the built-ins' when
-    None or empty)."""
+    None or empty); `timers`: timer and pomodoro are offered (nothing is said without
+    them)."""
     parts = [character.strip()]
     if about is not None and not about.is_blank():
         parts.append(_about_block(about))
@@ -142,10 +144,23 @@ def system_prompt(
     parts.append(_opening_text(apps, websites, computer_control, pages))
     parts.append(_youtube_text(youtube, youtube_search, music, computer_control))
     parts.append(_media_text(media, music, computer_control))
+    if timers:
+        parts.append(TIMERS_TEXT)
     parts.append(_skills_text(skills, computer_control, pages))
     if think_harder:
         parts.append(THINK_HARDER_TEXT)
     return "\n\n".join(parts)
+
+
+TIMERS_TEXT = (
+    "timer and pomodoro set and check timers on the server; they need no yes and work "
+    "with computer control off. There is one countdown timer and one pomodoro, and both "
+    "can run at once. Call them only when the user asks for a timer or a pomodoro. Never "
+    "say a timer is set or cancelled, or a pomodoro started, paused, resumed, skipped or "
+    "stopped, unless the tool's result says so. Give times in plain speech, like "
+    '"fourteen minutes left", never as digits like 14:00. When time is up the server '
+    "plays a chime and says so itself, so never promise to remind the user any other way."
+)
 
 
 THINK_HARDER_TEXT = (

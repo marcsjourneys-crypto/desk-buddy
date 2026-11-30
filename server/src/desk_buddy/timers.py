@@ -50,6 +50,7 @@ CHEST_LIMITS: Mapping[str, Any] = MappingProxyType(
 )
 
 _LABEL = re.compile(rf"[A-Za-z0-9 ]{{0,{LABEL_MAX}}}")
+_SPACES = re.compile(" {2,}")
 
 WORK, SHORT, LONG = "work", "short", "long"
 
@@ -135,12 +136,21 @@ def spoken_length(seconds: int) -> str:
 
 
 def length_label(seconds: int) -> str:
-    """ "15-minute" for whole minutes, "30-second" under a minute, else ""."""
+    """ "30-second" under a minute, "2-hour" for whole hours, "15-minute" or "90-minute"
+    for other whole minutes under 2 hours, else "" (the length is then said in full)."""
     if seconds < 60:
         return f"{seconds}-second"
-    if seconds % 60 == 0:
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}-hour"
+    if seconds % 60 == 0 and seconds < 7200:
         return f"{seconds // 60}-minute"
     return ""
+
+
+def clean_label(label: str) -> str:
+    """The label with its outer spaces trimmed and inner runs of spaces collapsed (only
+    spaces: any other whitespace stays, for the label check to refuse)."""
+    return _SPACES.sub(" ", label.strip(" "))
 
 
 def _timer_name(length: int, label: str) -> str:
@@ -236,10 +246,14 @@ class Timers:
 
     def set_timer(self, seconds: int, label: str) -> str:
         """Sets (or replaces) the timer. seconds 1-86400; label "" or up to 20 ASCII
-        letters, digits and spaces (checked by the tools first; ValueError otherwise)."""
+        letters, digits and spaces once cleaned (clean_label; checked by the tools first;
+        ValueError otherwise)."""
         if type(seconds) is not int or not 1 <= seconds <= MAX_TIMER_SECONDS:
             raise ValueError(f"seconds must be 1-{MAX_TIMER_SECONDS}")
-        if not isinstance(label, str) or not _LABEL.fullmatch(label):
+        if not isinstance(label, str):
+            raise ValueError("bad label")
+        label = clean_label(label)
+        if not _LABEL.fullmatch(label):
             raise ValueError("bad label")
         old = self._timer
         if old is not None:

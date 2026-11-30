@@ -902,10 +902,12 @@ def _union(prop):
 
 def test_every_tool_kind_and_20_skills_stay_within_the_strict_limits(tmp_path):
     from desk_buddy.apps_store import AppEntry, Bookmark
+    from desk_buddy.timers import Timers
     from desk_buddy.tools import MAX_STRICT_TOOLS
     from desk_buddy.tools.launch import LaunchTools
     from desk_buddy.tools.media import MediaKeys
     from desk_buddy.tools.spotify import MusicTools
+    from desk_buddy.tools.timers import TimerTools
     from desk_buddy.tools.urls import SearchResults
     from desk_buddy.tools.youtube import YouTubeTools
 
@@ -940,12 +942,16 @@ def test_every_tool_kind_and_20_skills_stay_within_the_strict_limits(tmp_path):
         ),
         youtube=YouTubeTools(guard, object()),
         media=MediaKeys(guard),
+        timers=TimerTools(Timers(call_later=lambda delay, fn: None), post=lambda fn: fn()),
         skills=skills,
     )
     schemas = registry.schemas()
     strict = [s for s in schemas if s["strict"]]
-    assert len(schemas) == 12 + 20
+    assert len(schemas) == 14 + 20
     assert len(strict) <= MAX_STRICT_TOOLS == 20
+    # The timers come before the skills, so they take the strict budget first.
+    assert {"timer", "pomodoro"} <= {s["name"] for s in strict}
+    assert sum(1 for s in strict if s["name"].startswith("skill_")) == MAX_STRICT_TOOLS - 14
     props = [
         (name, p) for s in strict for name, p in s["input_schema"].get("properties", {}).items()
     ]

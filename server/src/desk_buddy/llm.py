@@ -781,6 +781,7 @@ def prompt_for(
         youtube=tools is not None and "play_youtube" in tools,
         youtube_search=tools is not None and "youtube_search" in tools,
         media=tools is not None and "media_control" in tools,
+        timers=tools is not None and "timer" in tools,
         skills=tools is not None and any(n.startswith(SKILL_TOOL_PREFIX) for n in tools.names()),
         computer_control=settings.computer_control,
         character=personality.character,

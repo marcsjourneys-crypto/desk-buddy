@@ -13,8 +13,46 @@ from desk_buddy.brain.personality import (
     REFUSAL_LINE,
     TASK_DONE,
     THINK_HARDER_TEXT,
+    TIMERS_TEXT,
     system_prompt,
 )
+
+
+def test_the_timer_rules_are_only_there_with_the_timer_tools():
+    assert TIMERS_TEXT not in system_prompt(2)
+    assert TIMERS_TEXT not in system_prompt(2, timers=False)
+    for computer_control in (False, True):
+        prompt = system_prompt(2, timers=True, computer_control=computer_control)
+        assert TIMERS_TEXT in prompt
+    for words in (
+        "timer and pomodoro",
+        "no yes",
+        "computer control off",
+        "only when the user asks",
+        "fourteen minutes left",
+        "14:00",
+        "chime",
+    ):
+        assert words in TIMERS_TEXT
+    # After the media rules, before the skills.
+    prompt = system_prompt(2, timers=True, media=True, computer_control=True)
+    assert prompt.index("media_control presses") < prompt.index(TIMERS_TEXT)
+    assert prompt.index(TIMERS_TEXT) < prompt.index("You can't run the user's skills")
+
+
+def test_prompt_for_offers_the_timer_rules_from_the_tools():
+    from desk_buddy.brain.personality import Personality
+    from desk_buddy.config import Settings
+    from desk_buddy.llm import prompt_for
+    from desk_buddy.timers import Timers
+    from desk_buddy.tools import build_tools
+    from desk_buddy.tools.timers import TimerTools
+
+    settings = Settings(anthropic_api_key="k")
+    timers = TimerTools(Timers(call_later=lambda delay, fn: None), post=lambda fn: fn())
+    assert TIMERS_TEXT in prompt_for(settings, build_tools(settings, timers=timers), Personality())
+    assert TIMERS_TEXT not in prompt_for(settings, build_tools(settings), Personality())
+    assert TIMERS_TEXT not in prompt_for(settings, None, Personality())
 
 
 def test_the_think_harder_rule_is_only_there_when_asked_for():
