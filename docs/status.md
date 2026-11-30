@@ -4,34 +4,28 @@ Where the project stands, so work can resume after a break. Update this when a m
 
 ## Waiting for your check
 
-1. **Timers and the chest display** (`docs/plans/2026-11-29-timers.md`; firmware `0.6.0-chest` is flashed):
-   1. Ask for a 1-minute timer: it shows on the chest, then the chime and CARL's line, and the chest flashes.
-   2. Ask how long is left, then set one and cancel it.
-   3. Start a pomodoro with 1-minute work and 1-minute breaks: it moves from work to break to work by itself; pause, resume and skip work.
-   4. Run both at once: the chest shows both.
-   5. Is the dimmed chest (after 2 minutes) readable, and do both eyes stay clean while it draws?
-2. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
+1. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
    1. Flash the new firmware (`pio run -t upload` from PowerShell, with the serial monitor closed) and run `pio test` on the board.
    2. On the Eyes tab, tune happy with **Show on robot** on: the robot matches the page. Save.
    3. Add `smug` with a hint, ask CARL something smug-worthy, and see the Live tab show `smug`.
    4. Change the listening state's look and say "Hey CARL": the robot shows it.
    5. Stop the server: the robot shows the asleep look you set. Then restart it.
-3. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"). **Partly done:** on 2026-11-28 the user built, tried and installed a 5-day forecast recipe, which covers building, Try and Install (steps 1 and 2). Still to check: asking it by voice, and steps 3 and 4.
+2. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"). **Partly done:** on 2026-11-28 the user built, tried and installed a 5-day forecast recipe, which covers building, Try and Install (steps 1 and 2). Still to check: asking it by voice, and steps 3 and 4.
    1. Ask for "the temperature where I am". The card lists the sites, the plain-words summary ("How it works") and what to say; **Try it** gives a sensible sentence.
    2. **Install** it (it's ticked with a "recipe" badge), then ask CARL by voice: it answers with the temperature.
    3. Build "the top 3 BBC world headlines", with pages: CARL reads 3 headlines, and "open number 2" asks for a yes, then opens it.
    4. **Change** the weather skill ("say it in Celsius"), Try it, Install: the new version answers.
-4. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
-5. **Morning brief**: tick it off (it already works in real use).
-6. **A TV evening** counting false wakes on the Live tab.
+3. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
+4. **Morning brief**: tick it off (it already works in real use).
+5. **A TV evening** counting false wakes on the Live tab.
 
-## 2026-11-29 — Timers and the chest display (user check pending)
+## 2026-11-29 — Timers and the chest display (user check passed)
 
 - **Built:** `docs/plans/2026-11-29-timers.md` (design in `…-timers-design.md`). By voice, one countdown timer and one pomodoro, which can run at once (`timer` and `pomodoro`, plain tools that work with computer control off). When time is up CARL plays a chime and says one line, once he's idle (after 60 s an alert takes the place of a follow-up window). The pomodoro moves from work to break by itself. The server keeps the time (`timers.py`) and sends `chest` to a robot that says `"chest": 1` (`chest_driver.py`). Nothing is saved. Why: `docs/decisions.md`.
 - **Chest OLED brought up** earlier the same day: the serial `oled` test passed with both eyes clean (wiring in `docs/wiring.md`).
 - **Firmware** `0.6.0-chest`: the chest draws the timers, counts down locally, flashes when time runs out, dims after 2 minutes and goes dark on link loss. Built and **flashed**; **125/125 Unity tests pass on the board**.
 - **Tests:** 3662 server tests pass (30 integration tests deselected).
-- **Not pushed yet.** Push only when the user asks.
+- **User check passed** (2026-11-29): timer, check and cancel, the pomodoro moving on by itself with pause, resume and skip, both at once, the dimmed chest readable and the eyes clean. Pushed 2026-11-29.
 
 ## 2026-11-29 — Head poses (user check passed)
 
