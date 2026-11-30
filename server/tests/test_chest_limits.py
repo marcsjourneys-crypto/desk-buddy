@@ -4,17 +4,14 @@ the firmware's chest_view.h (the robot refuses a chest message outside them)."""
 import re
 from pathlib import Path
 
-import pytest
+from desk_buddy import timers
 
 HEADER = Path(__file__).parents[2] / "firmware" / "include" / "chest_view.h"
 _LINE = re.compile(r"constexpr Limits kLimits = \{([^}]*)\};")
 
 
 def test_firmware_chest_limits_match_the_server():
-    if not HEADER.is_file():
-        pytest.skip("no firmware checkout next to the server")
-    # timers.py comes with the server's timers task; until then there's nothing to compare.
-    timers = pytest.importorskip("desk_buddy.timers")
+    assert HEADER.is_file(), f"no firmware header at {HEADER}"
     line = _LINE.search(HEADER.read_text(encoding="utf-8"))
     assert line, "chest_view.h has no one-line kLimits"
     numbers = [int(v) for v in re.findall(r"\d+", line.group(1))]

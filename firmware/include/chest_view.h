@@ -118,7 +118,9 @@ struct Board {
   void apply(const State& s, uint32_t now) {
     if (flash != Flash::None && now - flashStart >= kFlashMs) flash = Flash::None;  // over
     if (!has || shownChanged(st, s)) changedAt = now;
-    if (s.flash != Flash::None) {
+    // A flash for a part that isn't there has nothing to show: it's no flash.
+    const bool flashes = s.flash == Flash::Timer || (s.flash == Flash::Pomodoro && s.pomo.on);
+    if (flashes) {
       flash = s.flash;
       flashStart = now;
       changedAt = now;
@@ -169,7 +171,8 @@ struct Board {
           strcpy(v.title, "PAUSED");
           v.bigHidden = (now - since) % kBlinkMs >= kBlinkMs - kBlinkOffMs;
         } else if (st.pomo.phase == Phase::Work) {
-          snprintf(v.title, sizeof(v.title), "WORK %u/%u", st.pomo.round, st.pomo.rounds);
+          snprintf(v.title, sizeof(v.title), "WORK %u/%u", static_cast<unsigned>(st.pomo.round),
+                   static_cast<unsigned>(st.pomo.rounds));
         } else {
           strcpy(v.title, phaseName(st.pomo.phase));
         }
@@ -179,11 +182,7 @@ struct Board {
       } else if (st.timer.on) {
         formatClock(tLeft, v.big, sizeof(v.big));
         strcpy(v.title, st.timer.label[0] ? st.timer.label : "TIMER");
-        v.barPx = st.timer.length
-                      ? static_cast<int8_t>(static_cast<uint32_t>(kBarMaxPx) * tLeft /
-                                            st.timer.length)
-                      : 0;
-        if (v.barPx > kBarMaxPx) v.barPx = kBarMaxPx;
+        v.barPx = barPx(tLeft, st.timer.length);
         if (st.pomo.on) pomoSmall(v, pLeft);
       }
     }
@@ -200,6 +199,14 @@ struct Board {
   bool has = false;
   uint32_t since = 0, changedAt = 0, flashStart = 0;
   Flash flash = Flash::None;  // the newest flash; over once kFlashMs have passed
+
+  // The bar's width for `left` of `length`: clamped in 32 bits before the cast, so a bad
+  // left > length gives a full bar, never a wrapped one; no length gives an empty bar.
+  static int8_t barPx(uint32_t left, uint32_t length) {
+    if (length == 0) return 0;
+    const uint64_t px = static_cast<uint64_t>(kBarMaxPx) * left / length;
+    return static_cast<int8_t>(px > static_cast<uint64_t>(kBarMaxPx) ? kBarMaxPx : px);
+  }
 
   // Anything shown but the seconds (judgement call 15).
   static bool shownChanged(const State& a, const State& b) {
@@ -223,6 +230,29 @@ struct Board {
     snprintf(v.small, sizeof(v.small), "%s %s",
              st.pomo.paused ? "PAUSED" : phaseName(st.pomo.phase), t);
   }
+};
+
+// When to redraw: only when the view changed since it was last drawn, and at most every
+// kMinRedrawMs. The panel starts off (asleep), so an off view is due only after a reset().
+struct RedrawGate {
+  bool due(const View& v, uint32_t now) const {
+    if (known && v == last) return false;
+    return !ever || now - drawnAt >= kMinRedrawMs;
+  }
+  void drawn(const View& v, uint32_t now) {
+    last = v;
+    drawnAt = now;
+    known = true;
+    ever = true;
+  }
+  // The panel was used for something else (the `oled` test): draw the next view whatever it is.
+  void reset() { known = false; }
+
+ private:
+  View last;  // off
+  uint32_t drawnAt = 0;
+  bool known = true;  // `last` is what the panel shows
+  bool ever = false;  // drawn at least once (the rate limit counts from then)
 };
 
 }  // namespace chest

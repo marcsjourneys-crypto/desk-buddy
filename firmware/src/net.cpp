@@ -6,6 +6,7 @@
 
 #include "audio.h"
 #include "backoff.h"
+#include "chest.h"
 #include "eyes.h"
 #include "link_msg.h"
 #include "link_policy.h"
@@ -185,8 +186,8 @@ bool open() {
          state == State::Linked;
 }
 
-// The link is gone: stop the audio and put the eyes and head to sleep (the server's asleep
-// look and pose, if saved; else the built-in ones).
+// The link is gone: stop the audio, put the eyes and head to sleep (the server's asleep
+// look and pose, if saved; else the built-in ones) and the chest dark.
 void linkDown() {
   gate.onLink(false, millis());
   applyMic();  // Off: the mic reader lets go, the wake engine pauses, the servos thaw
@@ -198,6 +199,7 @@ void linkDown() {
   serverState[0] = '\0';
   strcpy(emotion, "neutral");
   serverLooks = false;
+  chestui::clear();  // the server owns the timers: dark until it sends them again
   eye::Look asleep;
   if (settings::sleepLook(&asleep)) {
     eyes::showLook(asleep);
@@ -286,6 +288,9 @@ void onText(const char* text, size_t len) {
     case Msg::SleepPose:
       settings::setSleepPose(m.pose);
       break;
+    case Msg::Chest:
+      chestui::apply(m.chest);  // stored only; loop() draws
+      break;
     case Msg::WakeConfig:
       if (m.hasEnabled) {
         serverWake.hasEnabled = true;
@@ -311,7 +316,9 @@ void onEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED: {
       if (state != State::Connecting) return;
-      char hello[640];  // a 256-char token, escaped, fits
+      // A 256-char token (no quotes or backslashes, so nothing to escape) plus fw_version,
+      // looks, poses and chest is under 400 bytes; buildHello returns 0 rather than overflow.
+      char hello[640];
       const size_t n = linkmsg::buildHello(hello, sizeof(hello), settings::token(), fw);
       if (n == 0 || !ws.sendTXT(hello, n)) {
         quietShut();

@@ -6,6 +6,7 @@
 #include <iterator>
 
 #include "audio.h"
+#include "chest.h"
 #include "dsp.h"
 #include "eyes.h"
 #include "net.h"
@@ -18,7 +19,7 @@
 
 namespace {
 
-constexpr char kFwVersion[] = "0.5.0-poses";
+constexpr char kFwVersion[] = "0.6.0-chest";
 
 char line[301];  // room for "token " plus a 256-char token
 size_t lineLen = 0;
@@ -520,6 +521,7 @@ void handle(char* cmd) {
     }
   } else if (!strcmp(name, "oled")) {
     oled::test(keyPressed);
+    chestui::redraw();  // the test left the panel dark: show the chest's view again
   } else if (!strcmp(name, "servo")) {
     Serial.println("Servo sweep (press any letter to stop)");
     if (servos::sweep(serviceAndCheckKey)) {
@@ -581,6 +583,7 @@ void setup() {
   } else {
     eyes::show("sleep");
   }
+  if (!oled::begin()) Serial.println("OLED: not started");  // dark until a timer runs
   if (!audio::beginSpeaker()) Serial.println("Speaker: not started");
   if (!audio::beginMic()) Serial.println("Mic: not started");
   if (servos::begin()) {
@@ -606,6 +609,7 @@ void loop() {
   settings::loop(millis());
   servos::update(millis());
   eyes::update(millis());
+  chestui::update(millis());
   pollSerial();
   delay(1);
 }

@@ -2133,6 +2133,64 @@ void test_board_dims() {
   TEST_ASSERT_TRUE(b.view(0xFFFFFF00u + 120000u).dim);
 }
 
+void test_board_bar_clamps() {
+  chest::Board b;
+  b.apply(timerState(1800, 900, ""), 0);  // parseChest refuses this; the board copes anyway
+  TEST_ASSERT_EQUAL_INT8(chest::kBarMaxPx, b.view(0).barPx);
+  b.apply(timerState(86400, 1, ""), 0);
+  TEST_ASSERT_EQUAL_INT8(chest::kBarMaxPx, b.view(0).barPx);
+  b.apply(timerState(10, 0, ""), 0);  // no length: an empty bar
+  TEST_ASSERT_EQUAL_INT8(0, b.view(0).barPx);
+}
+
+void test_board_pomodoro_flash_without_pomodoro() {
+  chest::Board b;
+  chest::State s;
+  s.flash = chest::Flash::Pomodoro;  // nothing to show: no flash
+  b.apply(s, 1000);
+  TEST_ASSERT_TRUE(b.view(1000).off);
+  // With a timer running, the timer shows as usual, not inverted.
+  s = timerState(60, 60, "tea");
+  s.flash = chest::Flash::Pomodoro;
+  b.apply(s, 2000);
+  const chest::View v = b.view(2000);
+  TEST_ASSERT_FALSE(v.off);
+  TEST_ASSERT_FALSE(v.invert);
+  TEST_ASSERT_EQUAL_STRING("tea", v.title);
+  TEST_ASSERT_EQUAL_STRING("1:00", v.big);
+}
+
+void test_redraw_gate() {
+  chest::RedrawGate g;
+  chest::View off;
+  TEST_ASSERT_FALSE(g.due(off, 0));  // the panel starts off: nothing to draw
+  chest::Board b;
+  b.apply(timerState(60, 60, ""), 0);
+  chest::View v = b.view(0);
+  TEST_ASSERT_TRUE(g.due(v, 0));
+  g.drawn(v, 0);
+  TEST_ASSERT_FALSE(g.due(v, 500));  // unchanged
+  const chest::View later = b.view(1000);
+  TEST_ASSERT_TRUE(g.due(later, 1000));
+  g.drawn(later, 1000);
+  // A change inside kMinRedrawMs waits for it.
+  const chest::View flash = b.view(1000);
+  chest::View inverted = flash;
+  inverted.invert = true;
+  TEST_ASSERT_FALSE(g.due(inverted, 1000 + chest::kMinRedrawMs - 1));
+  TEST_ASSERT_TRUE(g.due(inverted, 1000 + chest::kMinRedrawMs));
+  // Across the millis() wrap.
+  g.drawn(v, 0xFFFFFFF0u);
+  TEST_ASSERT_FALSE(g.due(later, 0xFFFFFFF0u + chest::kMinRedrawMs - 1));
+  TEST_ASSERT_TRUE(g.due(later, 0xFFFFFFF0u + chest::kMinRedrawMs));
+  // Off after on is a change too, and reset() forgets what was drawn.
+  TEST_ASSERT_TRUE(g.due(off, 0xFFFFFFF0u + 1000));
+  g.drawn(off, 0xFFFFFFF0u + 1000);
+  TEST_ASSERT_FALSE(g.due(off, 0xFFFFFFF0u + 2000));
+  g.reset();
+  TEST_ASSERT_TRUE(g.due(off, 0xFFFFFFF0u + 2000));
+}
+
 void test_chest_limits() {
   TEST_ASSERT_EQUAL_UINT32(86400, chest::kLimits.maxLeft);
   TEST_ASSERT_EQUAL_UINT32(20, chest::kLimits.label);
@@ -2265,6 +2323,9 @@ void setup() {
   RUN_TEST(test_board_paused_blinks);
   RUN_TEST(test_board_flash);
   RUN_TEST(test_board_dims);
+  RUN_TEST(test_board_bar_clamps);
+  RUN_TEST(test_board_pomodoro_flash_without_pomodoro);
+  RUN_TEST(test_redraw_gate);
   RUN_TEST(test_chest_limits);
   UNITY_END();
 }
