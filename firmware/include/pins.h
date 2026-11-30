@@ -16,6 +16,11 @@ constexpr int kEyeCsLeft = 13;
 constexpr int kEyeCsRight = 14;
 constexpr int kEyeBacklight = 18;  // reserved, not wired yet
 
+// Chest display: a 2.42" 128x64 OLED (SSD1309) on the eyes' SPI2 bus (SCK, MOSI and DC
+// shared), with its own chip select and reset.
+constexpr int kOledCs = 38;
+constexpr int kOledRst = 39;
+
 // Speaker: MAX98357A on I2S (TX). SD left unconnected = mono at default gain.
 constexpr int kAmpBclk = 15;
 constexpr int kAmpLrc = 16;

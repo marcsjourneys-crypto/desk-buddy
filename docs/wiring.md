@@ -44,6 +44,8 @@ Hosyond ESP32-S3 DevKit N16R8 (16 MB flash, 8 MB octal PSRAM). It connects to th
 | | RST (shared, driven by the left panel only) | 9 | wired |
 | | CS left / CS right | 13 / 14 | wired |
 | | Backlight (both) | 18 | reserved |
+| Chest OLED (2.42" SSD1309, SPI, on the eyes' bus) | SCL / SDA / DC (shared with the eyes) | 12 / 11 / 10 | wired |
+| | CS / RES | 38 / 39 | wired (bring-up passed 2026-11-29) |
 | Amp MAX98357A (I2S0 TX) | BCLK / LRC / DIN | 15 / 16 / 17 | wired |
 | Mic INMP441 (I2S1 RX) | SCK / WS / SD (L/R to GND) | 4 / 5 / 6 | wired |
 | Touch pad | touch channel 7 | 7 | planned |
@@ -73,6 +75,22 @@ GPIO 13 is SPI2's default MISO line, but the panels never send data back, so the
 | RST | GPIO 9 | GPIO 9 |
 | CS | **GPIO 13** | **GPIO 14** |
 | BLK | GPIO 18 (reserved; unconnected = full brightness) | GPIO 18 (reserved) |
+
+### Chest display: 2.42" 128×64 OLED (SSD1309)
+
+| OLED pin | Connects to |
+|---|---|
+| GND | GND (not the mic's GND pin) |
+| VCC | 3V3 |
+| SCL (really SCK) | GPIO 12 (shared with the eyes) |
+| SDA (really MOSI) | GPIO 11 (shared with the eyes) |
+| RES | GPIO 39 |
+| DC | GPIO 10 (shared with the eyes) |
+| CS | GPIO 38 |
+
+- The module comes set for SPI (resistors R3/R4/R5); leave them. Don't solder R18, which would tie CS to ground and make the OLED listen to the eyes' traffic.
+- The firmware holds CS high from boot, so the OLED ignores the eyes. Its own bus runs at 8 MHz; the eyes keep 80 MHz.
+- An OLED has no backlight: a blank panel is completely dark. The serial `oled` command lights every pixel for 2 s, then draws a test pattern.
 
 ### Speaker amp: MAX98357A and a 3 W speaker
 

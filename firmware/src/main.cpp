@@ -9,6 +9,7 @@
 #include "dsp.h"
 #include "eyes.h"
 #include "net.h"
+#include "oled.h"
 #include "pins.h"
 #include "servos.h"
 #include "settings.h"
@@ -85,6 +86,7 @@ void printHelp() {
   Serial.println("  mic                       mic levels for 10 s");
   Serial.println("  rec / play                record 3 s, play it back");
   Serial.println("  servo                     eased pan/tilt sweep");
+  Serial.println("  oled                      5 s test pattern on the chest display");
   Serial.println("  wake info                 the wake word model: ops, tensors, arenas, heap");
   Serial.println("  wake test                 detect \"Hey CARL\": HEARD lines, timing, memory, fps");
   Serial.println("  wake raw                  the live score, for tuning");
@@ -465,7 +467,7 @@ void handle(char* cmd) {
   const bool blocksLink = !strcmp(name, "tone") || !strcmp(name, "mic") ||
                           !strcmp(name, "rec") || !strcmp(name, "play") ||
                           !strcmp(name, "servo") || !strcmp(name, "fps") ||
-                          !strcmp(name, "wake");
+                          !strcmp(name, "wake") || !strcmp(name, "oled");
   if (blocksLink && net::connected()) {
     Serial.println("Not while the robot link is connected");
     return;
@@ -516,6 +518,8 @@ void handle(char* cmd) {
     } else {
       Serial.println("Usage: wake info|test|raw|on|off|threshold <0.50-0.99>");
     }
+  } else if (!strcmp(name, "oled")) {
+    oled::test(keyPressed);
   } else if (!strcmp(name, "servo")) {
     Serial.println("Servo sweep (press any letter to stop)");
     if (servos::sweep(serviceAndCheckKey)) {
@@ -569,6 +573,7 @@ void setup() {
   blinkLed();
   printInfo();
   settings::load();
+  oled::quiet();  // deselect the chest display before the eyes use the shared bus
   if (!eyes::begin()) Serial.println("Eyes: not started");
   eye::Look asleep;  // until the link is up: the server's asleep look, if one is saved
   if (settings::sleepLook(&asleep)) {

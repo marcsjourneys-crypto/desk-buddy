@@ -56,7 +56,7 @@ firmware/               ESP32-S3 firmware (PlatformIO, Arduino framework)
                         wake_logic, wake_mode, pre_roll, mic_route, head_pose)
   src/                  main.cpp (serial menu), net (Wi-Fi + WebSocket link),
                         settings (NVS), eyes, audio (incl. streaming tasks and the
-                        mic reader), wake (the wake word engine), servos
+                        mic reader), wake (the wake word engine), servos, oled (the chest display)
   models/               hey_carl.json (the manifest); the model and its generated
                         header are gitignored (personal-use training data)
   test/                 Unity tests — they run on the board (`pio test`)
@@ -203,6 +203,7 @@ Anyone (or any TV) near the robot can talk to it.
 
 - Hosyond ESP32-S3 DevKit N16R8 (16 MB flash, 8 MB octal PSRAM, two USB-C ports)
 - 2× GC9A01 1.28" 240×240 round TFT (SPI, shared bus, separate CS) — the eyes
+- 2.42" 128×64 SPI OLED (SSD1309) in the chest, on the eyes' bus with its own CS (38) and RES (39); bring-up passed 2026-11-29 (the serial `oled` test)
 - INMP441 I2S MEMS mic (L/R pin to GND)
 - NULLLAB MAX98357A I2S amp + small 3 W speaker
 - 2× MG90S servos (pan, tilt), 608ZZ bearing for the neck

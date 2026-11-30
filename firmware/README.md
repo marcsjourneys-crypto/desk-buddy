@@ -57,7 +57,8 @@ What to expect in the monitor: `Wi-Fi: joining …`, `Wi-Fi connected <ip>`, the
 - `Wi-Fi: still joining … (network not found)`: check the name (2.4 GHz only). `connect failed (password?)`: check the password.
 - `Can't connect to …, retry in Ns`: CARL isn't running, the IP is wrong, `SERVER_HOST` isn't `0.0.0.0`, or the firewall rule is missing. Without the rule each attempt also hangs for about 5 s.
 - `Server refused the robot (bad token or protocol) - check: token <value>`: the token doesn't match `ROBOT_TOKEN`. After repeated bad tokens the server also blocks the robot's IP for 60 s. The robot retries every 5 minutes, or at once after a new `token` command.
-- While the link is connected, `tone`, `mic`, `rec`, `play`, `servo`, `fps`, `wake test` and `wake raw` are refused (they would fight the link for the speaker, the mic, the wake engine or the main loop). `wake info`, `wake on|off` and `wake threshold` work at any time.
+- `oled` checks the chest display (wiring in `docs/wiring.md`): every pixel on for 2 s, then a 5 s test pattern while the eyes keep animating.
+- While the link is connected, `tone`, `mic`, `rec`, `play`, `servo`, `fps`, `oled`, `wake test` and `wake raw` are refused (they would fight the link for the speaker, the mic, the wake engine or the main loop). `wake info`, `wake on|off` and `wake threshold` work at any time.
 
 ## Wake word ("Hey CARL")
 
