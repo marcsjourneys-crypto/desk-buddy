@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "chest_view.h"
 #include "eye_model.h"
 #include "head_pose.h"
 
@@ -13,7 +14,7 @@ namespace linkmsg {
 
 enum class Msg {
   Welcome, State, Emotion, AudioStart, AudioEnd, AudioStop, WakeConfig, Look, SleepLook,
-  Pose, SleepPose, Unknown, Bad
+  Pose, SleepPose, Chest, Unknown, Bad
 };
 
 // wake_config's threshold range (the same as wake_mode.h's; kept here so this stays standalone).
@@ -30,6 +31,7 @@ struct Parsed {
   float threshold = 0;
   eye::Look look;  // look and sleep_look
   head::Pose pose;  // pose and sleep_pose
+  chest::State chest;  // chest
 };
 
 // A number from the server: a JSON number (never a bool or text) that's finite.
@@ -151,6 +153,92 @@ inline bool parsePose(JsonDocument& doc, head::Pose& out) {
   return true;
 }
 
+// A whole number from the server in lo..hi: a JSON integer (never a float, a bool or text).
+inline bool readUint(JsonVariantConst v, uint32_t lo, uint32_t hi, uint32_t* out) {
+  if (v.is<bool>() || !v.is<long>()) return false;
+  const long n = v.as<long>();
+  if (n < 0 || static_cast<unsigned long>(n) < lo || static_cast<unsigned long>(n) > hi) {
+    return false;
+  }
+  *out = static_cast<uint32_t>(n);
+  return true;
+}
+
+// chest's timer: left, length and label each required; left <= length.
+inline bool parseChestTimer(JsonVariantConst v, chest::Timer* out) {
+  if (!v.is<JsonObjectConst>()) return false;
+  chest::Timer t;
+  if (!readUint(v["left"], 0, chest::kLimits.maxLeft, &t.left) ||
+      !readUint(v["length"], 1, chest::kLimits.maxLeft, &t.length) || t.left > t.length) {
+    return false;
+  }
+  JsonVariantConst label = v["label"];
+  if (!label.is<const char*>()) return false;
+  const char* s = label.as<const char*>();
+  if (!chest::labelOk(s)) return false;
+  strncpy(t.label, s, sizeof(t.label) - 1);
+  t.on = true;
+  *out = t;
+  return true;
+}
+
+// chest's pomodoro: left, phase, round, rounds and paused each required; round 1..rounds.
+inline bool parseChestPomo(JsonVariantConst v, chest::Pomo* out) {
+  if (!v.is<JsonObjectConst>()) return false;
+  chest::Pomo p;
+  uint32_t round = 0, rounds = 0;
+  if (!readUint(v["left"], 0, chest::kLimits.maxLeft, &p.left) ||
+      !readUint(v["rounds"], chest::kLimits.roundsMin, chest::kLimits.roundsMax, &rounds) ||
+      !readUint(v["round"], 1, rounds, &round)) {
+    return false;
+  }
+  const char* phase = v["phase"].as<const char*>();
+  if (phase == nullptr) return false;
+  if (!strcmp(phase, "work")) {
+    p.phase = chest::Phase::Work;
+  } else if (!strcmp(phase, "short")) {
+    p.phase = chest::Phase::Short;
+  } else if (!strcmp(phase, "long")) {
+    p.phase = chest::Phase::Long;
+  } else {
+    return false;
+  }
+  JsonVariantConst paused = v["paused"];
+  if (!paused.is<bool>()) return false;
+  p.paused = paused.as<bool>();
+  p.round = static_cast<uint8_t>(round);
+  p.rounds = static_cast<uint8_t>(rounds);
+  p.on = true;
+  *out = p;
+  return true;
+}
+
+// The body of chest (docs/protocol.md, Chest), checked as the server's timers.ChestState
+// builds it: timer and pomodoro each missing or null (off) or an object with every field
+// in range; flash missing, null, "timer" or "pomodoro". Keys it doesn't use are ignored.
+// False (and `out` untouched) if anything is wrong.
+inline bool parseChest(JsonDocument& doc, chest::State& out) {
+  chest::State s;
+  JsonVariantConst timer = doc["timer"];
+  if (!timer.isNull() && !parseChestTimer(timer, &s.timer)) return false;
+  JsonVariantConst pomo = doc["pomodoro"];
+  if (!pomo.isNull() && !parseChestPomo(pomo, &s.pomo)) return false;
+  JsonVariantConst flash = doc["flash"];
+  if (!flash.isNull()) {
+    const char* f = flash.as<const char*>();
+    if (f == nullptr) return false;
+    if (!strcmp(f, "timer")) {
+      s.flash = chest::Flash::Timer;
+    } else if (!strcmp(f, "pomodoro")) {
+      s.flash = chest::Flash::Pomodoro;
+    } else {
+      return false;
+    }
+  }
+  out = s;
+  return true;
+}
+
 // {"type": "wake_config", "enabled": true, "threshold": 0.97}: enabled a bool, threshold a
 // number from 0.5 to 0.99.
 inline void parseWakeConfig(JsonDocument& doc, Parsed& out) {
@@ -199,15 +287,17 @@ inline Parsed parseServerText(const char* text, size_t len) {
     if (parseLook(doc, out.look)) out.type = type[0] == 'l' ? Msg::Look : Msg::SleepLook;
   } else if (!strcmp(type, "pose") || !strcmp(type, "sleep_pose")) {
     if (parsePose(doc, out.pose)) out.type = type[0] == 'p' ? Msg::Pose : Msg::SleepPose;
+  } else if (!strcmp(type, "chest")) {
+    if (parseChest(doc, out.chest)) out.type = Msg::Chest;
   } else {
     out.type = Msg::Unknown;
   }
   return out;
 }
 
-// Writes {"type":"hello","token":...,"fw_version":...,"looks":1,"poses":1} with proper
-// escaping ("looks": 1 says this firmware takes look and sleep_look, "poses": 1 pose and
-// sleep_pose).
+// Writes {"type":"hello","token":...,"fw_version":...,"looks":1,"poses":1,"chest":1} with
+// proper escaping ("looks": 1 says this firmware takes look and sleep_look, "poses": 1 pose
+// and sleep_pose, "chest": 1 chest).
 // Returns its length, or 0 if it doesn't fit in `cap` (NUL included).
 inline size_t buildHello(char* out, size_t cap, const char* token, const char* fw) {
   JsonDocument doc;
@@ -216,6 +306,7 @@ inline size_t buildHello(char* out, size_t cap, const char* token, const char* f
   doc["fw_version"] = fw;
   doc["looks"] = 1;
   doc["poses"] = 1;
+  doc["chest"] = 1;
   if (cap == 0 || doc.overflowed() || measureJson(doc) >= cap) {
     if (cap) out[0] = '\0';
     return 0;

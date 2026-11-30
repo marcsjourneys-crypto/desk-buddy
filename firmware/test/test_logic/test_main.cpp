@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "backoff.h"
+#include "chest_view.h"
 #include "dc_block.h"
 #include "dsp.h"
 #include "ease.h"
@@ -511,6 +512,9 @@ void test_build_hello_round_trips() {
   TEST_ASSERT_NOT_NULL(strstr(out, "\"poses\":1"));
   TEST_ASSERT_TRUE(doc["poses"].is<int>());
   TEST_ASSERT_EQUAL_INT(1, doc["poses"].as<int>());
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"chest\":1"));
+  TEST_ASSERT_TRUE(doc["chest"].is<int>());
+  TEST_ASSERT_EQUAL_INT(1, doc["chest"].as<int>());
 }
 
 // --- Looks from the server (M9) ---
@@ -1741,6 +1745,402 @@ void test_mic_keep_from_lead() {
   TEST_ASSERT_EQUAL_UINT32(5u, r2.count());
 }
 
+// --- The chest display (timers) ---
+
+void test_chest_format_clock() {
+  char out[10];
+  const struct {
+    uint32_t secs;
+    const char* text;
+  } cases[] = {{0, "0:00"},         {5, "0:05"},        {899, "14:59"},
+               {3599, "59:59"},     {3600, "1:00:00"},  {5399, "1:29:59"},
+               {86400, "24:00:00"}};
+  for (const auto& c : cases) {
+    TEST_ASSERT_EQUAL_UINT32(strlen(c.text), chest::formatClock(c.secs, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING(c.text, out);
+  }
+  // Too small (the NUL must fit): 0, and an empty string.
+  TEST_ASSERT_EQUAL_UINT32(0, chest::formatClock(899, out, 5));
+  TEST_ASSERT_EQUAL_STRING("", out);
+  TEST_ASSERT_EQUAL_UINT32(0, chest::formatClock(3600, out, 7));
+  TEST_ASSERT_EQUAL_UINT32(4, chest::formatClock(5, out, 5));  // "0:05" just fits
+  TEST_ASSERT_EQUAL_UINT32(0, chest::formatClock(5, out, 0));
+}
+
+void test_chest_left_at() {
+  TEST_ASSERT_EQUAL_UINT32(60, chest::leftAt(60, 1000, 1000));
+  TEST_ASSERT_EQUAL_UINT32(60, chest::leftAt(60, 1000, 1999));
+  TEST_ASSERT_EQUAL_UINT32(59, chest::leftAt(60, 1000, 2000));
+  TEST_ASSERT_EQUAL_UINT32(0, chest::leftAt(60, 1000, 61000));
+  TEST_ASSERT_EQUAL_UINT32(0, chest::leftAt(60, 1000, 500000));  // past zero
+  TEST_ASSERT_EQUAL_UINT32(0, chest::leftAt(0, 1000, 1000));
+  // Across the millis() wrap: 1000 ms before it, then 2000 ms after.
+  TEST_ASSERT_EQUAL_UINT32(57, chest::leftAt(60, 0xFFFFFC18u, 2000));
+}
+
+void test_chest_label_ok() {
+  TEST_ASSERT_TRUE(chest::labelOk(""));
+  TEST_ASSERT_TRUE(chest::labelOk("pasta"));
+  TEST_ASSERT_TRUE(chest::labelOk("Tea 2 go"));
+  TEST_ASSERT_TRUE(chest::labelOk("abcdefghijklmnopqrst"));    // 20
+  TEST_ASSERT_FALSE(chest::labelOk("abcdefghijklmnopqrstu"));  // 21
+  TEST_ASSERT_FALSE(chest::labelOk("a<b"));
+  TEST_ASSERT_FALSE(chest::labelOk("caf\xc3\xa9"));
+  TEST_ASSERT_FALSE(chest::labelOk("tab\there"));
+  TEST_ASSERT_FALSE(chest::labelOk(nullptr));
+}
+
+const char kChestTimer[] = "{\"left\":899,\"length\":900,\"label\":\"pasta\"}";
+const char kChestPomo[] =
+    "{\"left\":1499,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":false}";
+
+// A chest message with the given parts ("null" for none, nullptr to leave a key out).
+linkmsg::Parsed parseChestMsg(const char* timer, const char* pomo, const char* flash) {
+  char buf[400];
+  int n = snprintf(buf, sizeof(buf), "{\"type\":\"chest\"");
+  if (timer) n += snprintf(buf + n, sizeof(buf) - n, ",\"timer\":%s", timer);
+  if (pomo) n += snprintf(buf + n, sizeof(buf) - n, ",\"pomodoro\":%s", pomo);
+  if (flash) n += snprintf(buf + n, sizeof(buf) - n, ",\"flash\":%s", flash);
+  snprintf(buf + n, sizeof(buf) - n, "}");
+  return parse(buf);
+}
+
+void test_parse_chest_good() {
+  using linkmsg::Msg;
+  linkmsg::Parsed m = parseChestMsg(kChestTimer, kChestPomo, "null");
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_TRUE(m.chest.timer.on);
+  TEST_ASSERT_EQUAL_UINT32(899, m.chest.timer.left);
+  TEST_ASSERT_EQUAL_UINT32(900, m.chest.timer.length);
+  TEST_ASSERT_EQUAL_STRING("pasta", m.chest.timer.label);
+  TEST_ASSERT_TRUE(m.chest.pomo.on);
+  TEST_ASSERT_EQUAL_UINT32(1499, m.chest.pomo.left);
+  TEST_ASSERT_TRUE(m.chest.pomo.phase == chest::Phase::Work);
+  TEST_ASSERT_EQUAL_UINT8(2, m.chest.pomo.round);
+  TEST_ASSERT_EQUAL_UINT8(4, m.chest.pomo.rounds);
+  TEST_ASSERT_FALSE(m.chest.pomo.paused);
+  TEST_ASSERT_TRUE(m.chest.flash == chest::Flash::None);
+  // The edges, the other phases and flashes, an empty label, and keys it doesn't use.
+  m = parseChestMsg("{\"left\":86400,\"length\":86400,\"label\":\"\",\"x\":1}",
+                    "{\"left\":0,\"phase\":\"short\",\"round\":8,\"rounds\":8,\"paused\":true}",
+                    "\"timer\"");
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_EQUAL_UINT32(86400, m.chest.timer.left);
+  TEST_ASSERT_EQUAL_STRING("", m.chest.timer.label);
+  TEST_ASSERT_TRUE(m.chest.pomo.phase == chest::Phase::Short);
+  TEST_ASSERT_TRUE(m.chest.pomo.paused);
+  TEST_ASSERT_TRUE(m.chest.flash == chest::Flash::Timer);
+  m = parseChestMsg("{\"left\":0,\"length\":1,\"label\":\"a\"}",
+                    "{\"left\":9,\"phase\":\"long\",\"round\":1,\"rounds\":2,\"paused\":false}",
+                    "\"pomodoro\"");
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_TRUE(m.chest.pomo.phase == chest::Phase::Long);
+  TEST_ASSERT_TRUE(m.chest.flash == chest::Flash::Pomodoro);
+}
+
+void test_parse_chest_off_and_missing_parts() {
+  using linkmsg::Msg;
+  linkmsg::Parsed m = parseChestMsg("null", "null", "null");
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_FALSE(m.chest.timer.on);
+  TEST_ASSERT_FALSE(m.chest.pomo.on);
+  m = parseChestMsg(nullptr, nullptr, nullptr);  // all left out
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_FALSE(m.chest.timer.on);
+  TEST_ASSERT_FALSE(m.chest.pomo.on);
+  TEST_ASSERT_TRUE(m.chest.flash == chest::Flash::None);
+  m = parseChestMsg(kChestTimer, nullptr, nullptr);
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_TRUE(m.chest.timer.on);
+  TEST_ASSERT_FALSE(m.chest.pomo.on);
+  m = parseChestMsg(nullptr, kChestPomo, nullptr);
+  TEST_ASSERT_TRUE(m.type == Msg::Chest);
+  TEST_ASSERT_FALSE(m.chest.timer.on);
+  TEST_ASSERT_TRUE(m.chest.pomo.on);
+}
+
+void test_parse_chest_bad_timer() {
+  using linkmsg::Msg;
+  const char* const timers[] = {
+      // A field missing.
+      "{\"length\":900,\"label\":\"pasta\"}", "{\"left\":899,\"label\":\"pasta\"}",
+      "{\"left\":899,\"length\":900}",
+      // Out of range, or left past length.
+      "{\"left\":-1,\"length\":900,\"label\":\"\"}", "{\"left\":86401,\"length\":86401,\"label\":\"\"}",
+      "{\"left\":0,\"length\":0,\"label\":\"\"}", "{\"left\":901,\"length\":900,\"label\":\"\"}",
+      "{\"left\":5000000000,\"length\":900,\"label\":\"\"}",
+      // A float, a bool, a string, null.
+      "{\"left\":1.5,\"length\":900,\"label\":\"\"}", "{\"left\":true,\"length\":900,\"label\":\"\"}",
+      "{\"left\":\"1\",\"length\":900,\"label\":\"\"}", "{\"left\":1,\"length\":null,\"label\":\"\"}",
+      "{\"left\":1,\"length\":900.0,\"label\":\"\"}", "{\"left\":1,\"length\":900,\"label\":5}",
+      "{\"left\":1,\"length\":900,\"label\":true}",
+      // A label too long or with a bad character.
+      "{\"left\":1,\"length\":900,\"label\":\"abcdefghijklmnopqrstu\"}",
+      "{\"left\":1,\"length\":900,\"label\":\"<b>\"}",
+      "{\"left\":1,\"length\":900,\"label\":\"caf\\u00e9\"}",
+      // Not an object.
+      "5", "\"pasta\"", "[1]", "true",
+  };
+  for (const char* t : timers) {
+    TEST_ASSERT_TRUE_MESSAGE(parseChestMsg(t, "null", "null").type == Msg::Bad, t);
+  }
+}
+
+void test_parse_chest_bad_pomodoro_and_flash() {
+  using linkmsg::Msg;
+  const char* const pomos[] = {
+      // A field missing.
+      "{\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":2,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":2,\"rounds\":4}",
+      // Out of range.
+      "{\"left\":86401,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":-1,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":0,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":5,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":1,\"rounds\":1,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":1,\"rounds\":9,\"paused\":false}",
+      // A bad phase.
+      "{\"left\":1,\"phase\":\"nap\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"Work\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":1,\"round\":2,\"rounds\":4,\"paused\":false}",
+      // A float, a bool, a string.
+      "{\"left\":1.5,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":true,\"rounds\":4,\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":2,\"rounds\":\"4\",\"paused\":false}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":0}",
+      "{\"left\":1,\"phase\":\"work\",\"round\":2,\"rounds\":4,\"paused\":\"no\"}",
+      // Not an object.
+      "1", "[]", "false",
+  };
+  for (const char* p : pomos) {
+    TEST_ASSERT_TRUE_MESSAGE(parseChestMsg("null", p, "null").type == Msg::Bad, p);
+  }
+  const char* const flashes[] = {"\"both\"", "\"Timer\"", "\"\"", "1", "true", "{}", "[]"};
+  for (const char* f : flashes) {
+    TEST_ASSERT_TRUE_MESSAGE(parseChestMsg("null", "null", f).type == Msg::Bad, f);
+  }
+  // A bad part leaves the parsed state off.
+  const linkmsg::Parsed m = parseChestMsg(kChestTimer, "5", "null");
+  TEST_ASSERT_FALSE(m.chest.timer.on);
+}
+
+void test_build_hello_has_chest() {
+  char out[160];
+  TEST_ASSERT_GREATER_THAN_UINT32(0, linkmsg::buildHello(out, sizeof(out), "t", "1"));
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"chest\":1"));
+}
+
+// Board helpers.
+chest::State timerState(uint32_t left, uint32_t length, const char* label) {
+  chest::State s;
+  s.timer.on = true;
+  s.timer.left = left;
+  s.timer.length = length;
+  strncpy(s.timer.label, label, sizeof(s.timer.label) - 1);
+  return s;
+}
+
+chest::State pomoState(uint32_t left, chest::Phase phase, uint8_t round, uint8_t rounds,
+                       bool paused) {
+  chest::State s;
+  s.pomo.on = true;
+  s.pomo.left = left;
+  s.pomo.phase = phase;
+  s.pomo.round = round;
+  s.pomo.rounds = rounds;
+  s.pomo.paused = paused;
+  return s;
+}
+
+void test_board_off() {
+  chest::Board b;
+  TEST_ASSERT_TRUE(b.view(0).off);
+  b.apply(chest::State(), 1000);
+  TEST_ASSERT_TRUE(b.view(1000).off);
+  b.apply(timerState(60, 60, ""), 2000);
+  TEST_ASSERT_FALSE(b.view(2000).off);
+  b.clear();
+  TEST_ASSERT_TRUE(b.view(2000).off);
+  TEST_ASSERT_TRUE(b.view(2000) == chest::View());
+}
+
+void test_board_timer_only() {
+  chest::Board b;
+  b.apply(timerState(900, 900, "pasta"), 5000);
+  chest::View v = b.view(5000);
+  TEST_ASSERT_FALSE(v.off);
+  TEST_ASSERT_EQUAL_STRING("15:00", v.big);
+  TEST_ASSERT_EQUAL_STRING("pasta", v.title);
+  TEST_ASSERT_EQUAL_STRING("", v.small);
+  TEST_ASSERT_EQUAL_INT8(124, v.barPx);
+  TEST_ASSERT_EQUAL_UINT8(0, v.dots);
+  TEST_ASSERT_FALSE(v.invert);
+  TEST_ASSERT_FALSE(v.bigHidden);
+  TEST_ASSERT_FALSE(v.dim);
+  TEST_ASSERT_EQUAL_STRING("15:00", b.view(5999).big);
+  TEST_ASSERT_EQUAL_STRING("14:59", b.view(6000).big);
+  v = b.view(5000 + 450000);
+  TEST_ASSERT_EQUAL_STRING("7:30", v.big);
+  TEST_ASSERT_EQUAL_INT8(62, v.barPx);  // half
+  v = b.view(5000 + 900000);
+  TEST_ASSERT_EQUAL_STRING("0:00", v.big);
+  TEST_ASSERT_EQUAL_INT8(0, v.barPx);
+  TEST_ASSERT_EQUAL_STRING("0:00", b.view(5000 + 2000000).big);  // stops at 0
+  // No label: "TIMER".
+  b.apply(timerState(30, 60, ""), 10);
+  v = b.view(10);
+  TEST_ASSERT_EQUAL_STRING("TIMER", v.title);
+  TEST_ASSERT_EQUAL_STRING("0:30", v.big);
+  TEST_ASSERT_EQUAL_INT8(62, v.barPx);
+}
+
+void test_board_pomodoro_only() {
+  chest::Board b;
+  b.apply(pomoState(1499, chest::Phase::Work, 2, 4, false), 0);
+  chest::View v = b.view(0);
+  TEST_ASSERT_EQUAL_STRING("24:59", v.big);
+  TEST_ASSERT_EQUAL_STRING("WORK 2/4", v.title);
+  TEST_ASSERT_EQUAL_INT8(-1, v.barPx);
+  TEST_ASSERT_EQUAL_UINT8(4, v.dots);
+  TEST_ASSERT_EQUAL_UINT8(2, v.dotsFilled);
+  TEST_ASSERT_EQUAL_STRING("24:58", b.view(1000).big);
+  b.apply(pomoState(300, chest::Phase::Short, 2, 4, false), 0);
+  TEST_ASSERT_EQUAL_STRING("BREAK", b.view(0).title);
+  b.apply(pomoState(900, chest::Phase::Long, 4, 6, false), 0);
+  v = b.view(0);
+  TEST_ASSERT_EQUAL_STRING("LONG BREAK", v.title);
+  TEST_ASSERT_EQUAL_STRING("15:00", v.big);
+  TEST_ASSERT_EQUAL_UINT8(6, v.dots);
+  TEST_ASSERT_EQUAL_UINT8(4, v.dotsFilled);
+}
+
+void test_board_both() {
+  chest::Board b;
+  chest::State s = timerState(192, 300, "tea");
+  s.pomo = pomoState(720, chest::Phase::Work, 1, 4, false).pomo;
+  b.apply(s, 0);
+  chest::View v = b.view(0);
+  TEST_ASSERT_EQUAL_STRING("3:12", v.big);  // the timer is sooner
+  TEST_ASSERT_EQUAL_STRING("tea", v.title);
+  TEST_ASSERT_EQUAL_STRING("WORK 12:00", v.small);
+  TEST_ASSERT_EQUAL_INT8(124 * 192 / 300, v.barPx);
+  TEST_ASSERT_EQUAL_UINT8(0, v.dots);
+  // The order changes: the pomodoro is big now, the timer small.
+  s.timer.left = 900;
+  s.timer.length = 900;
+  s.timer.label[0] = '\0';
+  s.pomo.left = 192;
+  s.pomo.phase = chest::Phase::Short;
+  b.apply(s, 0);
+  v = b.view(0);
+  TEST_ASSERT_EQUAL_STRING("3:12", v.big);
+  TEST_ASSERT_EQUAL_STRING("BREAK", v.title);
+  TEST_ASSERT_EQUAL_STRING("TIMER 15:00", v.small);
+  TEST_ASSERT_EQUAL_INT8(-1, v.barPx);
+  TEST_ASSERT_EQUAL_UINT8(4, v.dots);
+  // A running timer beats a paused pomodoro, even one that's sooner.
+  s.pomo.paused = true;
+  s.pomo.phase = chest::Phase::Work;
+  b.apply(s, 0);
+  v = b.view(0);
+  TEST_ASSERT_EQUAL_STRING("15:00", v.big);
+  TEST_ASSERT_EQUAL_STRING("TIMER", v.title);
+  TEST_ASSERT_EQUAL_STRING("PAUSED 3:12", v.small);
+  TEST_ASSERT_EQUAL_STRING("PAUSED 3:12", b.view(5000).small);  // paused: no countdown
+  TEST_ASSERT_FALSE(b.view(700).bigHidden);  // only a paused big blinks
+}
+
+void test_board_paused_blinks() {
+  chest::Board b;
+  b.apply(pomoState(600, chest::Phase::Work, 1, 4, true), 1000);
+  chest::View v = b.view(1000);
+  TEST_ASSERT_EQUAL_STRING("PAUSED", v.title);
+  TEST_ASSERT_EQUAL_STRING("10:00", v.big);
+  TEST_ASSERT_FALSE(v.bigHidden);
+  TEST_ASSERT_FALSE(b.view(1599).bigHidden);
+  TEST_ASSERT_TRUE(b.view(1600).bigHidden);  // the last 400 ms of each second
+  TEST_ASSERT_TRUE(b.view(1999).bigHidden);
+  TEST_ASSERT_FALSE(b.view(2000).bigHidden);
+  TEST_ASSERT_EQUAL_STRING("10:00", b.view(60000).big);  // no countdown while paused
+}
+
+void test_board_flash() {
+  chest::Board b;
+  // Time's up on the timer: the timer is gone and the flash screen shows.
+  chest::State s;
+  s.flash = chest::Flash::Timer;
+  b.apply(s, 1000);
+  chest::View v = b.view(1000);
+  TEST_ASSERT_FALSE(v.off);
+  TEST_ASSERT_TRUE(v.invert);
+  TEST_ASSERT_EQUAL_STRING("0:00", v.big);
+  TEST_ASSERT_EQUAL_STRING("TIME'S UP", v.title);
+  TEST_ASSERT_FALSE(v.dim);
+  TEST_ASSERT_TRUE(b.view(1249).invert);
+  TEST_ASSERT_FALSE(b.view(1250).invert);
+  TEST_ASSERT_TRUE(b.view(1500).invert);
+  TEST_ASSERT_FALSE(b.view(5999).off);
+  TEST_ASSERT_TRUE(b.view(6000).off);  // 5 s on, then the rest (nothing)
+  // A later message without a flash doesn't cut one short.
+  b.apply(s, 10000);
+  s.flash = chest::Flash::None;
+  b.apply(s, 11000);
+  TEST_ASSERT_FALSE(b.view(11000).off);
+  TEST_ASSERT_TRUE(b.view(15000).off);
+  // A pomodoro flash shows the new phase.
+  s = pomoState(300, chest::Phase::Short, 1, 4, false);
+  s.flash = chest::Flash::Pomodoro;
+  b.apply(s, 20000);
+  v = b.view(20000);
+  TEST_ASSERT_TRUE(v.invert);
+  TEST_ASSERT_EQUAL_STRING("BREAK", v.title);
+  TEST_ASSERT_EQUAL_STRING("5:00", v.big);
+  v = b.view(25000);
+  TEST_ASSERT_FALSE(v.invert);
+  TEST_ASSERT_EQUAL_STRING("BREAK", v.title);
+  TEST_ASSERT_EQUAL_STRING("4:55", v.big);
+  // clear() ends a flash.
+  b.apply(s, 30000);
+  b.clear();
+  TEST_ASSERT_TRUE(b.view(30000).off);
+}
+
+void test_board_dims() {
+  chest::Board b;
+  b.apply(pomoState(1500, chest::Phase::Work, 1, 4, false), 0);
+  TEST_ASSERT_FALSE(b.view(119999).dim);
+  TEST_ASSERT_TRUE(b.view(120000).dim);
+  // A resend with only `left` changed doesn't undim.
+  b.apply(pomoState(1380, chest::Phase::Work, 1, 4, false), 120000);
+  TEST_ASSERT_TRUE(b.view(120000).dim);
+  // A phase change does.
+  b.apply(pomoState(300, chest::Phase::Short, 1, 4, false), 130000);
+  TEST_ASSERT_FALSE(b.view(130000).dim);
+  TEST_ASSERT_TRUE(b.view(250000).dim);
+  // So does a pause, and a timer appearing.
+  b.apply(pomoState(180, chest::Phase::Short, 1, 4, true), 260000);
+  TEST_ASSERT_FALSE(b.view(260000).dim);
+  chest::State s = pomoState(180, chest::Phase::Short, 1, 4, true);
+  s.timer = timerState(60, 60, "x").timer;
+  b.apply(s, 500000);
+  TEST_ASSERT_FALSE(b.view(500000).dim);
+  // And across the millis() wrap.
+  b.apply(pomoState(600, chest::Phase::Work, 2, 4, false), 0xFFFFFF00u);
+  TEST_ASSERT_FALSE(b.view(1000).dim);
+  TEST_ASSERT_TRUE(b.view(0xFFFFFF00u + 120000u).dim);
+}
+
+void test_chest_limits() {
+  TEST_ASSERT_EQUAL_UINT32(86400, chest::kLimits.maxLeft);
+  TEST_ASSERT_EQUAL_UINT32(20, chest::kLimits.label);
+  TEST_ASSERT_EQUAL_UINT32(2, chest::kLimits.roundsMin);
+  TEST_ASSERT_EQUAL_UINT32(8, chest::kLimits.roundsMax);
+  TEST_ASSERT_EQUAL_UINT32(chest::kLimits.label + 1, sizeof(chest::Timer().label));
+}
+
 void setup() {
   delay(2000);  // let the serial port settle
   UNITY_BEGIN();
@@ -1850,6 +2250,22 @@ void setup() {
   RUN_TEST(test_mic_route_backlog_drains_once);
   RUN_TEST(test_mic_mode_change);
   RUN_TEST(test_mic_keep_from_lead);
+  RUN_TEST(test_chest_format_clock);
+  RUN_TEST(test_chest_left_at);
+  RUN_TEST(test_chest_label_ok);
+  RUN_TEST(test_parse_chest_good);
+  RUN_TEST(test_parse_chest_off_and_missing_parts);
+  RUN_TEST(test_parse_chest_bad_timer);
+  RUN_TEST(test_parse_chest_bad_pomodoro_and_flash);
+  RUN_TEST(test_build_hello_has_chest);
+  RUN_TEST(test_board_off);
+  RUN_TEST(test_board_timer_only);
+  RUN_TEST(test_board_pomodoro_only);
+  RUN_TEST(test_board_both);
+  RUN_TEST(test_board_paused_blinks);
+  RUN_TEST(test_board_flash);
+  RUN_TEST(test_board_dims);
+  RUN_TEST(test_chest_limits);
   UNITY_END();
 }
 
