@@ -651,8 +651,9 @@ class Orchestrator:
         synth = asyncio.ensure_future(asyncio.to_thread(self.synthesizer.synthesize, line.text))
         finished = False
         try:
-            self._set_state(State.SPEAKING)
+            # The emotion first, so the look driver works out "speaking" once, from it.
             self._emit_emotion(line.emotion)
+            self._set_state(State.SPEAKING)
             if self._chime:
                 await asyncio.to_thread(self.speaker.play, self._chime, token)
             try:
