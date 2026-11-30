@@ -4,20 +4,34 @@ Where the project stands, so work can resume after a break. Update this when a m
 
 ## Waiting for your check
 
-1. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
+1. **Head poses** (`docs/plans/2026-11-29-head-poses.md`, the Eyes tab's Head section; firmware `0.5.0-poses` is flashed):
+   1. Say "Hey CARL" and ask something: the head stays still while you talk, takes the thinking tilt, then faces you while speaking.
+   2. On the Eyes tab, drag the thinking pose with **Move on robot** on: the head follows. Save.
+   3. Stop CARL: the head droops. Start it again: it comes back up.
+   4. No false wakes from the servos moving (watch the Live tab, also during step 2).
+   5. Confirm the directions: the thinking pose (pan 10) turns a little to one side, and a positive tilt lifts the chin. If either runs the wrong way, flip `kPanSign` or `kTiltSign` in `firmware/src/servos.cpp` and reflash.
+2. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
    1. Flash the new firmware (`pio run -t upload` from PowerShell, with the serial monitor closed) and run `pio test` on the board.
    2. On the Eyes tab, tune happy with **Show on robot** on: the robot matches the page. Save.
    3. Add `smug` with a hint, ask CARL something smug-worthy, and see the Live tab show `smug`.
    4. Change the listening state's look and say "Hey CARL": the robot shows it.
    5. Stop the server: the robot shows the asleep look you set. Then restart it.
-2. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"). **Partly done:** on 2026-11-28 the user built, tried and installed a 5-day forecast recipe, which covers building, Try and Install (steps 1 and 2). Still to check: asking it by voice, and steps 3 and 4.
+3. **Recipe skills** (`docs/plans/2026-11-27-recipe-skills.md`, Apps tab, "Build a skill"). **Partly done:** on 2026-11-28 the user built, tried and installed a 5-day forecast recipe, which covers building, Try and Install (steps 1 and 2). Still to check: asking it by voice, and steps 3 and 4.
    1. Ask for "the temperature where I am". The card lists the sites, the plain-words summary ("How it works") and what to say; **Try it** gives a sensible sentence.
    2. **Install** it (it's ticked with a "recipe" badge), then ask CARL by voice: it answers with the temperature.
    3. Build "the top 3 BBC world headlines", with pages: CARL reads 3 headlines, and "open number 2" asks for a yes, then opens it.
    4. **Change** the weather skill ("say it in Celsius"), Try it, Install: the new version answers.
-3. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
-4. **Morning brief**: tick it off (it already works in real use).
-5. **A TV evening** counting false wakes on the Live tab.
+4. **Dashboard controls** (`docs/plans/2026-11-26-dashboard-controls.md`): hold Talk, ask and let go (robot and, with no robot, the PC mic); Stop during a long answer; Forget, then "what did I just ask?"; hold Talk and switch tabs; hold Talk and close the tab (CARL should stop listening at once, not after 60 s); Stop during "Shall I open…?" then "yes" (nothing opens).
+5. **Morning brief**: tick it off (it already works in real use).
+6. **A TV evening** counting false wakes on the Live tab.
+
+## 2026-11-29 — Head poses (user check pending)
+
+- **Built:** `docs/plans/2026-11-29-head-poses.md` (design in `…-head-poses-design.md`). The head (pan and tilt servos) takes a pose per state: idle, thinking, speaking and asleep. A **Head** section on the Eyes tab tunes them (turn, tilt and speed), and **Move on robot** previews edits live while CARL is idle. The server works out the pose (`expressions.resolve_pose`, `pose_driver.py`) and sends `pose` and `sleep_pose` to a robot that says `"poses": 1`. Listening has no pose: the head holds still while the mic streams. Why: `docs/decisions.md`.
+- **Firmware** `0.5.0-poses`: non-blocking eased servos driven from the main loop, frozen while the mic streams (the newest pose is applied after), the asleep pose kept in NVS (moved to on link loss, jumped to at boot), and a serial `pose` command. Built and **flashed**; **106/106 Unity tests pass on the board**.
+- **Tests:** 3413 server tests pass.
+- **Wi-Fi once refused:** after one flash on 2026-11-29 the board logged "Association refused too many times". That's the router's side; check whether it happens again.
+- **Not pushed yet.** Push only when the user asks.
 
 ## 2026-11-29 — Breadboards rebuilt, servo sweep passed
 

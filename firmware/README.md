@@ -41,12 +41,15 @@ Then:
 |---|---|
 | `config` | The settings, with the password and token masked (`****` plus the token's last 2 characters), and the saved wake word settings. |
 | `net` | Wi-Fi status, IP and signal strength; the link state (`NoConfig`, `WifiConnecting`, `Connecting`, `WaitingWelcome`, `Linked`, `Backoff`, `Refused`); reconnects; mic frames sent and dropped; wake mode (see below); free heap. |
-| `forget` | Wipes the Wi-Fi, server and token (not the wake word settings or the asleep look). |
+| `forget` | Wipes the Wi-Fi, server and token (not the wake word settings, the asleep look or the asleep pose). |
 | `look` | The asleep look the server saved (kind, colour and its numbers), or `none saved` (the built-in sleep look). Read only. |
+| `pose` | The asleep head pose the server saved (pan, tilt and speed), or `none saved` (the built-in droop: pan 0, tilt -15). Read only. |
 
 What to expect in the monitor: `Wi-Fi: joining …`, `Wi-Fi connected <ip>`, then `Linked to <server>`, and the eyes wake up. At boot the firmware also prints `Last reset:` (power-on, software restart, or a crash such as `PANIC`), so a crash reboot can be told from a power-on. CARL greets the robot unless it only just started. Hold Right Ctrl in the CARL window on the PC to talk.
 
 **Looks (M9, firmware `0.4.0-looks`):** the eyes show the looks the server sends, so the dashboard's Eyes tab (`../server/README.md`) decides them. This needs a server with M9; with an older server the robot still links and uses its built-in looks. The server's asleep look is saved on the robot (at most one write a minute) and shown at boot and whenever the link is down.
+
+**Poses (firmware `0.5.0-poses`):** the head (pan and tilt servos) moves to the poses the server sends, one per state, tuned on the Eyes tab's Head section. Moves are eased and don't block the main loop. **The head never moves while the mic streams** (a wake's pre-roll waiting, or audio going to the server): the servos stop at once, and the newest pose is held and applied when the mic stops. The server's asleep pose is saved on the robot (at most one write a minute); the head moves to it whenever the link drops, and at boot it jumps straight there (the real position is unknown). With none saved, the built-in droop. With an older server the head stays at its asleep pose. If pan or tilt turns the wrong way on your build, flip `kPanSign` or `kTiltSign` in `src/servos.cpp` (never the data on the server).
 
 **Never paste the `wifi` or `token` lines into a chat, an issue or a screenshot.** The firmware never prints them back in full.
 

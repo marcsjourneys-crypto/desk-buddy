@@ -67,8 +67,10 @@ CARL's eye looks live in an expression library on the dashboard's **Eyes** tab (
 - **Add an expression:** **Add expression**, a name of 2–20 lowercase letters (like `smug`), and a one-line hint for CARL ("pleased with itself"). With **CARL may use it** ticked, the name becomes an emotion tag CARL can start a reply with, from the next question. The seven built-ins (neutral, happy, sad, surprised, sleepy, thinking, curious) can't be removed or renamed; **Delete** removes your own, unless a state uses it. At most 24 expressions.
 - **States:** pick the look for idle, listening, thinking and asleep. The robot keeps a copy of the asleep look and shows it whenever CARL isn't running.
 - **Show on robot** (needs the robot connected, with firmware `0.4.0-looks` or newer): your edits show on the robot's eyes as you move the sliders, while CARL is idle. It stops, and the real look comes back, when you switch it off, leave or hide the tab, after 60 s without an edit, or as soon as CARL starts listening ("Hey CARL" or the key always win).
+- **Head:** where CARL's head points in each state: idle, thinking, speaking and asleep, each with a turn (−60 to 60°), a tilt (−20 to 20°, positive is chin up) and a speed (20–180°/s). **Save**, **Revert** and **Reset to default** (saves the defaults at once). There's no listening pose: the head holds still while CARL listens (the servos are loud next to the mic), then turns to the thinking pose. The robot keeps a copy of the asleep pose for when CARL isn't running.
+- **Move on robot** (needs the robot connected, with firmware `0.5.0-poses` or newer): the head follows the pose you're editing, while CARL is idle. It stops, and the real pose comes back, when you switch it off, leave or hide the tab, after 60 s without an edit, or as soon as CARL starts listening (the head then just holds still).
 - **Two tabs:** if the library was saved in another tab since you opened this one, Save is refused and the page reloads the library.
-- An older robot firmware keeps its own built-in looks; the new expressions then only show on the page.
+- An older robot firmware keeps its own built-in looks; the new expressions then only show on the page. A firmware older than `0.5.0-poses` gets no poses, and its head stays still.
 
 ## Smarter answers
 
