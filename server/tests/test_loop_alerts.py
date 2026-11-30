@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import threading
 
 from test_loop import ONE_SECOND, FakeChat, FakeClock, FakeMic, FakeSpeaker, FakeSynth, make, until
 
@@ -10,6 +11,7 @@ import desk_buddy.loop as loop_module
 from desk_buddy.brain.personality import GREETING
 from desk_buddy.loop import ALERT_EMOTION, ALERT_MAX_WAIT, HandsFree, State
 from desk_buddy.timers import Alert
+from desk_buddy.tools.confirm import Confirmations, PendingAction
 from desk_buddy.vad import Event
 
 CHIME = b"CHIME"  # FakeSpeaker decodes what it plays
@@ -388,6 +390,201 @@ def test_an_alert_event_with_nothing_waiting_does_nothing():
     orch, parts, states = rig()
     asyncio.run(orch.handle("alert"))
     assert parts["speaker"].played == [] and states == []
+
+
+class GatedSynth(FakeSynth):
+    """Holds the first synthesis of `text` until released."""
+
+    def __init__(self, text):
+        self.text, self.held = text, 1
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def synthesize(self, text):
+        if text == self.text and self.held:
+            self.held -= 1
+            self.started.set()
+            self.release.wait(5)
+        return super().synthesize(text)
+
+
+class GateSpeaker(FakeSpeaker):
+    """Blocks every play until the next stop()."""
+
+    def __init__(self):
+        super().__init__(block=True)
+
+    def play(self, pcm, token):
+        self._release.clear()
+        super().play(pcm, token)
+
+
+def test_the_alert_leaves_idle_at_once_and_chimes_while_the_line_is_synthesized():
+    synth = GatedSynth(PASTA.text)
+    orch, parts, states = rig(synthesizer=synth)
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(synth.started.wait, 2)
+        await until(lambda: parts["speaker"].played == ["CHIME"])
+        assert orch.state is State.SPEAKING  # a wake now isn't silently dropped
+        synth.release.set()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["CHIME", PASTA.text]
+    assert parts["speaker"].tokens == [0, 0]
+    assert states == [State.SPEAKING, State.IDLE]
+
+
+def test_a_reset_while_the_line_is_synthesized_puts_the_alert_back():
+    synth = GatedSynth(PASTA.text)
+    orch, parts, states = rig(synthesizer=synth)
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(synth.started.wait, 2)
+        await orch.handle("reset")  # a robot connected
+        synth.release.set()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["CHIME", "CHIME", PASTA.text]
+    assert states[-1] is State.IDLE
+
+
+def test_a_reset_during_the_chime_puts_the_alert_back_first_with_its_queue_time():
+    speaker = FakeSpeaker(block=True)
+    orch, parts, _ = rig(speaker=speaker)
+    clock = parts["clock"]
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(speaker.started.wait, 2)
+        clock.now += 5
+        orch.queue_alert(BREAK)  # waits behind it
+        await orch.handle("reset")
+        assert [(t, a) for t, a, *_ in orch._alerts] == [(0.0, PASTA), (5.0, BREAK)]
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert speaker.played == ["CHIME", "CHIME", PASTA.text, "CHIME", BREAK.text]
+
+
+def test_an_alert_cut_off_by_two_resets_is_dropped(caplog):
+    speaker = GateSpeaker()
+    orch, parts, states = rig(speaker=speaker)
+
+    async def scenario():
+        with caplog.at_level(logging.INFO, logger="desk_buddy.loop"):
+            orch.queue_alert(PASTA)
+            await until(lambda: speaker.played == ["CHIME"])
+            await orch.handle("reset")
+            await until(lambda: speaker.played == ["CHIME", "CHIME"])
+            await orch.handle("reset")
+            await settle(orch)
+
+    asyncio.run(scenario())
+    assert speaker.played == ["CHIME", "CHIME"]
+    assert orch._alerts == [] and states[-1] is State.IDLE
+    assert "Alert put back" in caplog.text and "Alert dropped" in caplog.text
+
+
+def test_a_key_press_during_synthesis_uses_the_alert_up():
+    synth = GatedSynth(PASTA.text)
+    orch, parts, _ = rig(synthesizer=synth)
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(synth.started.wait, 2)
+        await orch.handle("down")
+        synth.release.set()
+        await orch.handle("up")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["CHIME", *REPLY]
+
+
+def test_forget_during_synthesis_uses_the_alert_up():
+    synth = GatedSynth(PASTA.text)
+    orch, parts, _ = rig(synthesizer=synth)
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(synth.started.wait, 2)
+        await orch.handle("forget")
+        synth.release.set()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert PASTA.text not in parts["speaker"].played
+    assert parts["speaker"].played.count("CHIME") == 1
+
+
+class YesChat(FakeChat):
+    """The first question proposes an action that needs a yes (the server then asks),
+    and queues an alert that has already waited ALERT_MAX_WAIT."""
+
+    def __init__(self, hook, confirmations):
+        super().__init__()
+        self.hook, self.confirmations = hook, confirmations
+
+    async def stream_reply(self, history, text):
+        if not self.prompts:
+            self.hook()
+            self.confirmations.propose(
+                PendingAction("open_search_result", "{}", "{}", "the page on bbc.co.uk", str)
+            )
+        async for delta in super().stream_reply(history, text):
+            yield delta
+
+
+def test_a_waiting_yes_keeps_the_follow_up_window_over_an_old_alert(caplog):
+    holder = {}
+    clock = FakeClock()
+    confirmations = Confirmations()
+
+    def hook():
+        holder["orch"].queue_alert(PASTA)
+        clock.now += ALERT_MAX_WAIT
+
+    orch, parts, states, mic, script = hands_free_rig(
+        chat=YesChat(hook, confirmations), clock=clock, confirmations=confirmations
+    )
+    holder["orch"] = orch
+    ask = "Shall I open the page on bbc.co.uk?"
+
+    async def scenario():
+        await orch.handle("wake 0.9")
+        await end_recording(mic, script, Event.END)
+        await until(lambda: states[-1] is State.LISTENING and len(states) > 3)
+        await settle(orch)
+        assert parts["speaker"].played == [*REPLY, ask]  # the window is open, no alert
+        assert confirmations.pending is not None and confirmations.pending.armed
+        await end_recording(mic, script, Event.NO_SPEECH)
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [*REPLY, ask, "CHIME", PASTA.text]
+
+
+def test_a_failed_synth_with_no_chime_warns_with_the_alerts_kind(caplog):
+    class Synth(FakeSynth):
+        def synthesize(self, text):
+            raise RuntimeError("no voice")
+
+    orch, parts, _ = rig(synthesizer=Synth(), chime=b"")
+
+    async def scenario():
+        with caplog.at_level(logging.WARNING, logger="desk_buddy.loop"):
+            orch.queue_alert(PASTA)
+            await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("timer alert played nothing" in m for m in warnings)
+    assert orch._alerts == []  # used up
 
 
 def test_queue_alert_never_raises(monkeypatch):

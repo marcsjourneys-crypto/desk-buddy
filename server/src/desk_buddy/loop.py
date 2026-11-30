@@ -210,9 +210,11 @@ class Orchestrator:
         self._follow_ups = 0  # follow-up windows in a row
         self._warned_no_model = False
         # Timer alerts waiting to play, oldest first, with the clock time each was
-        # queued; at most one per kind.
+        # queued and whether a reset already put it back once; at most one per kind.
         self._chime = chime
-        self._alerts: list[tuple[float, Alert]] = []
+        self._alerts: list[tuple[float, Alert, bool]] = []
+        # True while a "reset" drops everything: an alert cut off then is put back.
+        self._resetting = False
 
     # --- events ---
 
@@ -259,8 +261,13 @@ class Orchestrator:
             _, gen, name = event.split()
             self._endpoint(int(gen), name)
         elif event == "reset":
-            # A robot attached or detached: drop whatever was happening and wait.
-            await self._drop_everything("the robot link changed")
+            # A robot attached or detached: drop whatever was happening and wait. An
+            # alert it cuts off is put back (the user never chose to stop it).
+            self._resetting = True
+            try:
+                await self._drop_everything("the robot link changed")
+            finally:
+                self._resetting = False
         elif event == "greet":
             self._greet()
         elif event in ("stop", "forget"):
@@ -503,9 +510,14 @@ class Orchestrator:
         """After a reply to a hands-free question, listen again for a short while, after
         a short gap. Runs at the end of the turn's task, so a key press (an interrupt)
         cancels it like the reply. An alert that has waited ALERT_MAX_WAIT takes the
-        window's place: CARL goes idle and the alert plays."""
+        window's place (CARL goes idle and the alert plays), unless an action waits for
+        the user's yes to this reply: then the window opens and the alert waits."""
         try:
-            if self._alerts and self._clock() - self._alerts[0][0] >= ALERT_MAX_WAIT:
+            if (
+                self._alerts
+                and self._clock() - self._alerts[0][0] >= ALERT_MAX_WAIT
+                and not self._yes_waiting()
+            ):
                 log.info("No follow-up: an alert has waited %.0f s", ALERT_MAX_WAIT)
                 self._set_state(State.IDLE)
                 return
@@ -608,8 +620,8 @@ class Orchestrator:
         as CARL is idle with no turn running. A waiting alert of the same kind is
         replaced. On the event loop; never raises."""
         try:
-            self._alerts = [(t, a) for t, a in self._alerts if a.kind != alert.kind]
-            self._alerts.append((self._clock(), alert))
+            self._alerts = [w for w in self._alerts if w[1].kind != alert.kind]
+            self._alerts.append((self._clock(), alert, False))
             log.info("Alert queued: %s", alert.text)
             self._post("alert")
         except Exception:
@@ -618,40 +630,92 @@ class Orchestrator:
     def _start_alert(self) -> None:
         """Start the oldest waiting alert, only when idle with no turn running. Anything
         else (a key press, a wake, a reply, a canned line) goes first: the next IDLE posts
-        "alert" again. An alert that started is used up, even if it's cut off."""
+        "alert" again. An alert that started is used up, even if it's cut off, unless a
+        reset cut it off before its line finished (see _put_back)."""
         if not self._alerts or self.state is not State.IDLE:
             return
         if self._turn and not self._turn.done():
             return
-        _, alert = self._alerts.pop(0)
+        waiting = self._alerts.pop(0)
         self._t0 = time.perf_counter()
-        self._turn = asyncio.create_task(self._alert_turn(alert))
+        self._turn = asyncio.create_task(self._alert_turn(waiting))
 
-    async def _alert_turn(self, alert: Alert) -> None:
-        """The chime and the alert's line, back to back, as a turn: a key press cuts it
-        off like any canned line, and it's never remembered."""
+    async def _alert_turn(self, waiting: tuple[float, Alert, bool]) -> None:
+        """The chime and the alert's line, as a turn: a key press cuts it off like any
+        canned line, and it's never remembered. CARL leaves idle at once (so a wake isn't
+        lost meanwhile) and the chime plays while the line is synthesized; both use the
+        same speaker token, so one key press stops both."""
+        alert = waiting[1]
         token = self.speaker.current_token()
         line = Line(ALERT_EMOTION, alert.text)
+        synth = asyncio.ensure_future(asyncio.to_thread(self.synthesizer.synthesize, line.text))
+        finished = False
         try:
-            try:
-                pcm: bytes | None = await asyncio.to_thread(self.synthesizer.synthesize, line.text)
-            except Exception as exc:
-                log.warning("Couldn't say the alert %r (the chime only): %s", line.text, exc)
-                pcm = None
+            self._set_state(State.SPEAKING)
             self._emit_emotion(line.emotion)
+            if self._chime:
+                await asyncio.to_thread(self.speaker.play, self._chime, token)
+            try:
+                pcm: bytes | None = await synth
+            except Exception as exc:
+                if self._chime:
+                    log.warning(
+                        "Couldn't say the %s alert %r (the chime only): %s",
+                        alert.kind,
+                        line.text,
+                        exc,
+                    )
+                else:
+                    log.warning(
+                        "The %s alert played nothing (no chime, couldn't say %r): %s",
+                        alert.kind,
+                        line.text,
+                        exc,
+                    )
+                pcm = None
             if pcm is not None:
                 log.info("CARL [%s]: %s", line.emotion, line.text)
                 self._publish("line", text=line.text, emotion=line.emotion, alert=alert.kind)
-            if self._chime:
-                self._set_state(State.SPEAKING)
-                await asyncio.to_thread(self.speaker.play, self._chime, token)
-            if pcm is not None:
                 await self._play((line.text, pcm), token, [])
+            finished = True
+        except asyncio.CancelledError:
+            if self._resetting and not finished:
+                self._put_back(waiting)
+            raise
         except Exception:
             log.exception("Couldn't play the alert %r", line.text)
         finally:
+            if synth.done():
+                if not synth.cancelled():
+                    synth.exception()  # retrieved, so it's never reported as lost
+            else:
+                synth.cancel()  # its thread runs on; the result is dropped
             if not asyncio.current_task().cancelling():
                 self._set_state(State.IDLE)
+
+    def _put_back(self, waiting: tuple[float, Alert, bool]) -> None:
+        """A reset (a robot connected or dropped) cut off an alert before its line had
+        finished: put it back at the front, with its first queue time, to play at the
+        next idle. Only once per alert, and not if a newer one of its kind waits."""
+        queued_at, alert, put_back = waiting
+        if put_back:
+            log.info("Alert dropped (cut off by a reset again): %s", alert.text)
+            return
+        if any(w[1].kind == alert.kind for w in self._alerts):
+            return
+        self._alerts.insert(0, (queued_at, alert, True))
+        log.info("Alert put back (cut off by a reset): %s", alert.text)
+
+    def _yes_waiting(self) -> bool:
+        """An action waits for the user's spoken yes to this question's ask."""
+        if self._confirmations is None:
+            return False
+        try:
+            action = self._confirmations.pending
+        except Exception:
+            log.debug("Couldn't read the pending action", exc_info=True)
+            return False
+        return action is not None and action.armed and action.question == self._questions
 
     # --- internals ---
 

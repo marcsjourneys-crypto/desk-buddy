@@ -53,7 +53,8 @@ def call_on_loop(loop: asyncio.AbstractEventLoop, *, timeout: float = 2.0) -> Po
     schedules fn with call_soon_threadsafe and waits up to `timeout`; on the loop's own
     thread it just calls fn. fn's exception comes back unchanged; a closed loop or a
     timeout is ToolError(NO_ANSWER), and a call that timed out before it started never
-    runs later; one the loop had already started is waited for."""
+    runs later; one the loop had already started is waited for, up to `timeout` again.
+    A BaseException from fn is ToolError(NO_ANSWER) here (and still raised on the loop)."""
 
     def post(fn: Callable[[], str]) -> str:
         try:
@@ -71,6 +72,9 @@ def call_on_loop(loop: asyncio.AbstractEventLoop, *, timeout: float = 2.0) -> Po
                 future.set_result(fn())
             except Exception as exc:
                 future.set_exception(exc)
+            except BaseException:
+                future.set_exception(ToolError(NO_ANSWER))
+                raise
 
         try:
             loop.call_soon_threadsafe(run)
@@ -79,10 +83,13 @@ def call_on_loop(loop: asyncio.AbstractEventLoop, *, timeout: float = 2.0) -> Po
         try:
             return future.result(timeout)
         except concurrent.futures.TimeoutError:
-            if not future.cancel():
-                # The loop already started fn: it will finish (it's short), so wait for
-                # it, or a timer that was set would be reported as not answered.
-                return future.result()
+            if future.cancel():
+                raise ToolError(NO_ANSWER) from None
+        # The loop already started fn: it should finish soon (it's short), so wait for
+        # it, or a timer that was set would be reported as not answered. Bounded too.
+        try:
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError:
             raise ToolError(NO_ANSWER) from None
 
     return post

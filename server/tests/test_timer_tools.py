@@ -6,6 +6,7 @@ import concurrent.futures
 import logging
 import math
 import threading
+import time
 
 import pytest
 
@@ -362,6 +363,40 @@ def test_call_on_loop_waits_for_a_call_that_started_before_the_timeout(loop_thre
         return "Set a 15-minute timer."
 
     assert call_on_loop(loop, timeout=0.05)(fn) == "Set a 15-minute timer."
+
+
+def test_call_on_loop_gives_up_on_a_started_call_that_never_finishes(loop_thread, monkeypatch):
+    """The loop started fn but it's stuck: the second wait is bounded too."""
+    loop, _ = loop_thread
+    release = threading.Event()
+
+    def fn():
+        release.wait(5)
+        return "late"
+
+    try:
+        with pytest.raises(ToolError) as caught:
+            call_on_loop(loop, timeout=0.05)(fn)
+        assert str(caught.value) == NO_ANSWER
+    finally:
+        release.set()
+
+
+class Escape(BaseException):
+    pass
+
+
+def test_call_on_loop_with_fn_raising_a_base_exception_answers_at_once(loop_thread):
+    loop, _ = loop_thread
+
+    def fn():
+        raise Escape
+
+    started = time.monotonic()
+    with pytest.raises(ToolError) as caught:
+        call_on_loop(loop, timeout=2)(fn)
+    assert str(caught.value) == NO_ANSWER
+    assert time.monotonic() - started < 1  # set at once, not left to the timeout
 
 
 def test_call_on_loop_with_a_closed_loop():
