@@ -2035,9 +2035,17 @@
     line.className = "msg error";
   }
 
+  // A 403 on the Eyes tab means the page is stale (CARL restarted with a new token).
+  // Not reloaded for the user, unlike the other tabs: that would drop unsaved edits.
+  const STALE_PAGE =
+    "This page is out of date: CARL has restarted since it was opened. Reload the page (F5) and make the change again.";
+
   function eyesFailed(error, prefix, fallback) {
     const errors = error.data && Array.isArray(error.data.errors) ? error.data.errors : null;
-    if (errors) showEyesErrors(errors, prefix, fallback);
+    if (error.status === 403) {
+      $("eyes-msg").textContent = STALE_PAGE;
+      $("eyes-msg").className = "msg error";
+    } else if (errors) showEyesErrors(errors, prefix, fallback);
     else {
       $("eyes-msg").textContent = error.message;
       $("eyes-msg").className = "msg error";
@@ -2209,7 +2217,7 @@
       message.className = "msg";
     } catch (error) {
       const errors = error.data && Array.isArray(error.data.errors) ? error.data.errors : [error.message];
-      message.textContent = errors.join(" ");
+      message.textContent = error.status === 403 ? STALE_PAGE : errors.join(" ");
       message.className = "msg error";
       if (ex.view) renderStates(); // back to what's saved
     }
@@ -2505,9 +2513,10 @@
   }
 
   function headFailed(error, fallback) {
-    if (error.data && Array.isArray(error.data.errors)) showHeadErrors(error.data.errors, "head", fallback);
-    else {
-      $("head-msg").textContent = error.message;
+    if (error.status !== 403 && error.data && Array.isArray(error.data.errors)) {
+      showHeadErrors(error.data.errors, "head", fallback);
+    } else {
+      $("head-msg").textContent = error.status === 403 ? STALE_PAGE : error.message;
       $("head-msg").className = "msg error";
     }
   }
