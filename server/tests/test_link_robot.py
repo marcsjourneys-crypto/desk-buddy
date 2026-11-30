@@ -8,6 +8,7 @@ from fastapi import WebSocketDisconnect
 from desk_buddy import expressions
 from desk_buddy.audio import BYTES_PER_SECOND, CHUNK_BYTES
 from desk_buddy.link.robot import ROBOT_CHUNK_BYTES, RobotLink, RobotMic, RobotPlayer
+from desk_buddy.timers import ChestState
 
 
 class FakeWebSocket:
@@ -478,4 +479,76 @@ def test_a_closed_link_says_it_sent_no_pose():
         return link.send_pose(THINKING), link.send_sleep_pose(ASLEEP_POSE)
 
     assert asyncio.run(run()) == (False, False)
+    assert ws.sent == []
+
+
+# --- chest (the timers on the chest display) ---
+
+CHEST = ChestState(timer=(899, 900, "pasta"), pomodoro=(1499, "work", 2, 4, False))
+
+
+def chest_sent_by(chest, *sends, **kw):
+    """As sent_by(), for a link with this `chest` value (and any other hello flags)."""
+    ws = FakeWebSocket()
+
+    async def run():
+        if chest is not None:
+            kw["chest"] = chest
+        link = RobotLink(ws, asyncio.get_running_loop(), "1.0", **kw)
+        sender = asyncio.create_task(link.run_sender())
+        results = [send(link) for send in sends]
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+        return link, results
+
+    link, results = asyncio.run(run())
+    return link, ws.sent, results
+
+
+def test_a_link_has_no_chest_by_default():
+    link, sent, results = chest_sent_by(None, lambda link: link.send_chest(CHEST))
+    assert link.chest == 0
+    assert sent == [] and results == [False]
+
+
+def test_a_link_without_chest_sends_none_even_with_looks_and_poses():
+    _link, sent, results = chest_sent_by(0, lambda link: link.send_chest(CHEST), looks=1, poses=1)
+    assert sent == [] and results == [False]
+
+
+def test_a_link_with_chest_sends_it():
+    link, sent, results = chest_sent_by(
+        1, lambda link: link.send_chest(CHEST), lambda link: link.send_chest(CHEST.to_json())
+    )
+    assert link.chest == 1 and link.looks == 0 and link.poses == 0
+    assert results == [True, True]
+    assert sent == [{"type": "chest", **CHEST.to_json()}] * 2
+
+
+def test_a_bad_chest_raises_before_anything_is_sent():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), chest=1)
+        sender = asyncio.create_task(link.run_sender())
+        with pytest.raises(ValueError):
+            link.send_chest({"flash": "alarm"})
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert ws.sent == []
+
+
+def test_a_closed_link_says_it_sent_no_chest():
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), chest=1)
+        await link.close()
+        return link.send_chest(CHEST)
+
+    assert asyncio.run(run()) is False
     assert ws.sent == []

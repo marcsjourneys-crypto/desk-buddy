@@ -17,6 +17,7 @@ from desk_buddy.fake_robot import FakeRobot, Playback, close_reason, handle_fram
 from desk_buddy.link.switch import DeviceSwitch
 from desk_buddy.loop import State
 from desk_buddy.server import CLOSE_BAD_TOKEN, CLOSE_REPLACED, create_app, start_server
+from desk_buddy.timers import ChestState
 
 TOKEN = "t" * 20
 HAPPY = expressions.BUILTINS[1].look
@@ -267,9 +268,16 @@ def test_the_hello_announces_looks_unless_told_not_to():
     robot.ws = FramesConnection([])
     asyncio.run(robot.send_hello())
     assert robot.ws.sent == [
-        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1, "poses": 1}
+        {
+            "type": "hello",
+            "token": TOKEN,
+            "fw_version": "fake-robot",
+            "looks": 1,
+            "poses": 1,
+            "chest": 1,
+        }
     ]
-    old = FakeRobot("ws://unused", TOKEN, looks=False, poses=False)
+    old = FakeRobot("ws://unused", TOKEN, looks=False, poses=False, chest=False)
     old.ws = FramesConnection([])
     asyncio.run(old.send_hello())
     assert old.ws.sent == [{"type": "hello", "token": TOKEN, "fw_version": "fake-robot"}]
@@ -280,8 +288,82 @@ def test_the_hello_leaves_poses_out_when_told_to():
     robot.ws = FramesConnection([])
     asyncio.run(robot.send_hello())
     assert robot.ws.sent == [
-        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1}
+        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1, "chest": 1}
     ]
+
+
+def test_the_hello_leaves_chest_out_when_told_to():
+    robot = FakeRobot("ws://unused", TOKEN, chest=False)
+    robot.ws = FramesConnection([])
+    asyncio.run(robot.send_hello())
+    assert robot.ws.sent == [
+        {"type": "hello", "token": TOKEN, "fw_version": "fake-robot", "looks": 1, "poses": 1}
+    ]
+
+
+CHEST_MSG = {"type": "chest", **ChestState(timer=(899, 900, "pasta")).to_json()}
+
+
+def test_handle_frame_logs_the_chest(caplog):
+    caplog.set_level("INFO")
+    playback = RecordingPlayback()
+    pomo = {"left": 1499, "phase": "work", "round": 2, "rounds": 4, "paused": False}
+    handle_frame({"type": "chest", "timer": None, "pomodoro": pomo, "flash": "pomodoro"}, playback)
+    handle_frame(CHEST_MSG, playback)
+    assert "Robot chest: timer=none pomodoro=work 1499s round 2/4 flash=pomodoro" in caplog.text
+    assert "Robot chest: timer=pasta 899/900s pomodoro=none flash=none" in caplog.text
+    assert playback.fed == [] and playback.stops == 0
+
+
+def test_handle_frame_logs_a_paused_pomodoro(caplog):
+    caplog.set_level("INFO")
+    pomo = {"left": 60, "phase": "short", "round": 1, "rounds": 4, "paused": True}
+    handle_frame({"type": "chest", "timer": None, "pomodoro": pomo}, RecordingPlayback())
+    assert "pomodoro=short 60s round 1/4 paused flash=none" in caplog.text
+
+
+def test_the_fake_robot_keeps_the_last_chest():
+    later = {"type": "chest", "timer": None, "pomodoro": None, "flash": None}
+    robot = FakeRobot("ws://unused", TOKEN)
+    assert robot.last_chest is None
+    robot.ws = FramesConnection([json.dumps(f) for f in (CHEST_MSG, later)])
+
+    async def run():
+        first = await robot.recv()
+        kept = robot.last_chest
+        return first, kept, await robot.recv()
+
+    assert asyncio.run(run()) == (CHEST_MSG, CHEST_MSG, later)
+    assert robot.last_chest == later
+
+
+@pytest.mark.parametrize("chest", [True, False])
+def test_the_chest_reaches_the_fake_robot_through_a_real_server_only_if_announced(chest):
+    state = ChestState(timer=(899, 900, "pasta"), flash="timer")
+
+    async def run():
+        switch = DeviceSwitch(object(), object())
+        app = create_app(
+            token=TOKEN, switch=switch, events=asyncio.Queue(), current_state=lambda: "idle"
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN, chest=chest)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert switch.robot.chest == int(chest)
+            assert switch.send_chest(state) is chest
+            switch.send_state(State.SPEAKING)  # always delivered: a marker after the chest
+            await robot.recv_until("state")
+            if chest:
+                assert robot.last_chest == {"type": "chest", **state.to_json()}
+            else:
+                assert robot.last_chest is None
+            await robot.close()
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    asyncio.run(run())
 
 
 def test_handle_frame_logs_poses(caplog):

@@ -1,6 +1,6 @@
 # Robot ↔ server protocol
 
-Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), for the wake word (2026-11-26), for looks in M9 (2026-11-28), and for head poses (2026-11-29). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
+Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-24), for the wake word (2026-11-26), for looks in M9 (2026-11-28), for head poses (2026-11-29), and for the chest display's timers (2026-11-29). The server code is in `server/src/desk_buddy/server.py` and `server/src/desk_buddy/link/`. Two clients follow it:
 - the robot firmware (`firmware/src/net.cpp`);
 - the fake robot (`python -m desk_buddy.fake_robot`), a reference client in Python.
 
@@ -19,13 +19,14 @@ Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-2
 1. The robot opens the WebSocket.
 2. Within **5 s**, its first frame must be a `hello` text frame:
    ```json
-   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1}
+   {"type": "hello", "token": "<ROBOT_TOKEN>", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1, "chest": 1}
    ```
    - `token`: the same value as `ROBOT_TOKEN` in the server's `.env` (at least 16 characters, at most 256). It is compared in constant time and never logged. The firmware also refuses tokens with spaces, quotes or backslashes.
    - `fw_version`: optional, any string. The server keeps the first 64 characters for its log.
    - `looks`: optional. `1` means the robot takes [`look` and `sleep_look`](#looks). Only a JSON integer counts: any integer of 1 or more means 1, and anything else (missing, `0`, `true`, `1.0`, `"1"`) means 0. It's never an error.
    - `poses`: optional. `1` means the robot takes [`pose` and `sleep_pose`](#poses). The same rule as `looks`, and independent of it.
-3. The server replies, in this order: `welcome`; `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`); `sleep_look` (the asleep look, only to a robot that said `"looks": 1`); `sleep_pose` (the asleep pose, only to a robot that said `"poses": 1`); `look` (the look to show now, looks only); `pose` (the pose to take now, poses only; left out while the state is `listening`); then the current `state`:
+   - `chest`: optional. `1` means the robot takes [`chest`](#chest). The same rule again, independent of `looks` and `poses`.
+3. The server replies, in this order: `welcome`; `wake_config` (the server's `WAKE_WORD` and, if set, `WAKE_THRESHOLD`); `sleep_look` (the asleep look, only to a robot that said `"looks": 1`); `sleep_pose` (the asleep pose, only to a robot that said `"poses": 1`); `look` (the look to show now, looks only); `pose` (the pose to take now, poses only; left out while the state is `listening`); the current `state`; then `chest` (the timers now, only to a robot that said `"chest": 1`):
    ```json
    {"type": "welcome"}
    {"type": "wake_config", "enabled": true, "threshold": 0.97}
@@ -34,6 +35,7 @@ Final as of M4 (2026-11-24), updated in M6 when the real robot joined (2026-11-2
    {"type": "look", "kind": "shape", …}
    {"type": "pose", "pan": 0, "tilt": 0, "speed": 90}
    {"type": "state", "name": "idle"}
+   {"type": "chest", "timer": null, "pomodoro": null, "flash": null}
    ```
 4. Messages then flow both ways until either side closes.
 
@@ -58,7 +60,7 @@ If `ROBOT_TOKEN` is blank, the server doesn't listen at all and logs `Robot link
 
 | Message | Example | Notes |
 |---|---|---|
-| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1}` | First frame only. A later `hello` is logged and ignored. `looks` and `poses` are optional (see [Connecting](#connecting)). |
+| `hello` | `{"type": "hello", "token": "…", "fw_version": "0.2.0-m6", "looks": 1, "poses": 1, "chest": 1}` | First frame only. A later `hello` is logged and ignored. `looks`, `poses` and `chest` are optional (see [Connecting](#connecting)). |
 | `button` | `{"type": "button", "action": "down"}` / `{"type": "button", "action": "up"}` | **Optional** push-to-talk on the robot (the M6 robot has none; the PC key does this). Down starts a recording; up ends it and starts the turn. Down while CARL is thinking or speaking interrupts it. Rate-limited (see [Hardening](#hardening)). |
 | `touch` | `{"type": "touch"}` | The head touch pad. Logged only (not used yet). |
 | `stats` | `{"type": "stats", "data": {"rssi": -58, "heap": 123456}}` | Free-form diagnostics. `data` must be an object; it is logged at debug level. |
@@ -100,6 +102,7 @@ After a reply to a question that started with the wake word (or with a follow-up
 | `sleep_look` | `{"type": "sleep_look", "kind": "shape", …}` | The look to show with no link; the robot keeps it (NVS). Same fields as `look`, and the same rule. |
 | `pose` | `{"type": "pose", "pan": 10, "tilt": 8, "speed": 90}` | The head's pose to move to now, as numbers (see [Poses](#poses)). Only to a robot whose `hello` said `"poses": 1`. (Before M9 the servos' message was called `look`.) |
 | `sleep_pose` | `{"type": "sleep_pose", "pan": 0, "tilt": -15, "speed": 90}` | The pose to take with no link; the robot keeps it (NVS). Same fields as `pose`, and the same rule. |
+| `chest` | `{"type": "chest", "timer": {"left": 899, "length": 900, "label": "pasta"}, "pomodoro": null, "flash": null}` | The timer and pomodoro for the chest display, and whether one just ran out (see [Chest](#chest)). Only to a robot whose `hello` said `"chest": 1`. |
 | `led` | `{"type": "led", "mode": "pulse"}` | **Reserved** for the antenna LED (not wired yet). |
 | `volume` | `{"type": "volume", "level": 70}` | **Reserved.** |
 | `wake_config` | `{"type": "wake_config", "enabled": true, "threshold": 0.97}` | The wake word on or off, and optionally its detection threshold (a number from 0.5 to 0.99). Both fields are optional for the robot; the server always sends `enabled` and leaves `threshold` out when `WAKE_THRESHOLD` is blank, so the robot keeps whatever it has. A threshold the server sent earlier stays in force until the robot restarts: blanking `WAKE_THRESHOLD` brings back the robot's own (NVS) threshold only after a robot restart. Sent right after `welcome`, and again at once when either setting changes on the dashboard. It overrides the robot's own NVS settings until the robot restarts. With `WAKE_WORD` off the server also ignores any `wake` that still arrives. |
@@ -150,6 +153,41 @@ The server also holds a pose for the head (the pan and tilt servos) for each sta
 **What the robot does:** a good `pose` starts an eased move of both servos at its speed, with no pulses once they arrive. **The head never moves while the mic streams** (a wake's pre-roll waiting, or audio going to the server): a pose that arrives then is held (the newest wins) and applied when the mic stops. A message that fails any check is dropped (the serial log says so once per connection) and the head stays put. It saves `sleep_pose` in NVS (only when it differs, at most once a minute) and moves to it whenever the link drops; at boot it goes straight there, without easing (the real position is unknown). With none saved, its built-in droop (pan 0, tilt −15).
 
 **Compatibility.** An older robot (no `poses` in its hello) gets no `pose` or `sleep_pose`, and its head stays still. Older servers never send `pose`, so a new robot's head stays at its asleep pose.
+
+### Chest
+
+CARL runs one countdown timer and one pomodoro (by voice), and the server sends them to the chest OLED of a robot that announces `"chest": 1`. The fields, as `link/protocol.py` (`chest()`, with `timers.CHEST_LIMITS`) checks them before anything is sent:
+
+```json
+{"type": "chest",
+ "timer": {"left": 899, "length": 900, "label": "pasta"},
+ "pomodoro": {"left": 1499, "phase": "work", "round": 2, "rounds": 4, "paused": false},
+ "flash": null}
+```
+
+| Field | Rule |
+|---|---|
+| `timer` | `null` (no timer) or an object with exactly these three keys |
+| `timer.left` | integer 0–86400, at most `length`: seconds left, rounded up |
+| `timer.length` | integer 1–86400: the timer's full length (the bar's full width) |
+| `timer.label` | 0–20 characters, ASCII letters, digits and spaces (`""` for none) |
+| `pomodoro` | `null` (no pomodoro) or an object with exactly these five keys |
+| `pomodoro.left` | integer 0–86400: seconds left in this phase, rounded up |
+| `pomodoro.phase` | `work`, `short` or `long` (the break) |
+| `pomodoro.round` | integer 1–`rounds`: the work round within this cycle (back to 1 after the long break) |
+| `pomodoro.rounds` | integer 2–8 |
+| `pomodoro.paused` | `true` or `false` (a real bool) |
+| `flash` | `"timer"`, `"pomodoro"` or `null` |
+
+- Integers are real JSON integers (never a bool or `1.0`). The server always sends all three top-level keys. The firmware checks the same rules (`firmware/include/link_msg.h` `parseChest`, with `chest_view.h` `chest::kLimits`) and ignores keys it doesn't use.
+
+**When it's sent.** On every change (a timer set, checked or cancelled; a pomodoro started, paused, resumed, skipped or stopped; a phase or timer ending), every 30 s while anything runs (to correct drift), and once right after `state` when a robot is attached. Each message is the whole picture: a part that is `null` is off.
+
+**`flash`** is set only on the one message sent when time runs out: `"timer"` when the timer ends (it is then `null` in the same message), `"pomodoro"` when a phase ends (the message already carries the new phase). The robot flashes its screen (inverting it every 250 ms for 5 s; for a timer, a big `0:00` under "TIME'S UP"), then shows the rest. Periodic and attach sends carry `flash: null`, and a flash that wasn't delivered is never resent. The user's own pause, resume, skip and stop never flash.
+
+**What the robot does:** it counts down locally from `millis()` between messages (a paused pomodoro stays still), so the screen ticks every second without traffic, and each message resets the count. A message that fails any check is dropped and the screen keeps what it shows. With nothing running the screen is off. **When the link drops, the screen goes off**, since the server holds the timers and a reconnect sends them again.
+
+**Compatibility.** An older robot (no `chest` in its hello) gets no `chest`; the timers still alert by voice. Older servers never send `chest`, so a new robot's chest screen stays dark.
 
 A typical turn, as the robot sees it:
 

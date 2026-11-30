@@ -13,6 +13,7 @@ from typing import Any
 
 from desk_buddy.audio import SAMPLE_RATE
 from desk_buddy.expressions import Look, Pose, check_look, check_pose
+from desk_buddy.timers import CHEST_LIMITS, ChestState
 
 MAX_TOKEN_CHARS = 256
 BUTTON_ACTIONS = ("down", "up")
@@ -66,7 +67,12 @@ def parse(text: str) -> Message:
         looks = 1 if type(looks) is int and looks >= 1 else 0
         poses = obj.get("poses")  # the head's poses: the same rule, independent of looks
         poses = 1 if type(poses) is int and poses >= 1 else 0
-        return Message(kind, {"token": token, "fw_version": fw, "looks": looks, "poses": poses})
+        chest = obj.get("chest")  # the chest display: the same rule, independent of both
+        chest = 1 if type(chest) is int and chest >= 1 else 0
+        return Message(
+            kind,
+            {"token": token, "fw_version": fw, "looks": looks, "poses": poses, "chest": chest},
+        )
     if kind == "button":
         action = obj.get("action")
         if action not in BUTTON_ACTIONS:
@@ -166,3 +172,83 @@ def pose(pose: Pose | Mapping[str, Any]) -> dict[str, Any]:
 def sleep_pose(pose: Pose | Mapping[str, Any]) -> dict[str, Any]:
     """The pose the robot takes with no link (it keeps it in NVS). Checked like pose()."""
     return _checked_pose("sleep_pose", pose)
+
+
+# --- chest (docs/protocol.md, Chest; the firmware's parseChest checks the same) ---
+
+_CHEST_PARTS = frozenset({"timer", "pomodoro", "flash"})
+_TIMER_KEYS = frozenset({"left", "length", "label"})
+_POMODORO_KEYS = frozenset({"left", "phase", "round", "rounds", "paused"})
+_CHEST_PHASES = ("work", "short", "long")
+_CHEST_FLASHES = ("timer", "pomodoro")
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+
+
+def _int_in(value: Any, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high  # never a bool or a float
+
+
+def _chest_keys(part: Any, keys: frozenset[str], name: str) -> dict[str, Any]:
+    if not isinstance(part, Mapping):
+        raise ValueError(f"chest: {name} must be an object or null")
+    if set(part) != keys:
+        raise ValueError(f"chest: {name} needs exactly {', '.join(sorted(keys))}")
+    return dict(part)
+
+
+def _chest_timer(part: Any) -> dict[str, Any]:
+    t = _chest_keys(part, _TIMER_KEYS, "timer")
+    top = CHEST_LIMITS["max_left"]
+    if not _int_in(t["length"], 1, top):
+        raise ValueError(f"chest: timer length must be an integer from 1 to {top}")
+    if not _int_in(t["left"], 0, t["length"]):
+        raise ValueError("chest: timer left must be an integer from 0 to its length")
+    label = t["label"]
+    if (
+        not isinstance(label, str)
+        or len(label) > CHEST_LIMITS["label"]
+        or not _LABEL_CHARS.issuperset(label)
+    ):
+        raise ValueError(
+            f"chest: timer label must be at most {CHEST_LIMITS['label']} ASCII letters, "
+            "digits and spaces"
+        )
+    return t
+
+
+def _chest_pomodoro(part: Any) -> dict[str, Any]:
+    p = _chest_keys(part, _POMODORO_KEYS, "pomodoro")
+    top = CHEST_LIMITS["max_left"]
+    low, high = CHEST_LIMITS["rounds"]
+    if not _int_in(p["left"], 0, top):
+        raise ValueError(f"chest: pomodoro left must be an integer from 0 to {top}")
+    if p["phase"] not in _CHEST_PHASES:
+        raise ValueError("chest: pomodoro phase must be work, short or long")
+    if not _int_in(p["rounds"], low, high):
+        raise ValueError(f"chest: pomodoro rounds must be an integer from {low} to {high}")
+    if not _int_in(p["round"], 1, p["rounds"]):
+        raise ValueError("chest: pomodoro round must be an integer from 1 to its rounds")
+    if type(p["paused"]) is not bool:
+        raise ValueError("chest: pomodoro paused must be true or false")
+    return p
+
+
+def chest(state: ChestState | Mapping[str, Any]) -> dict[str, Any]:
+    """What the chest display shows (only for a robot whose hello said "chest": 1): the
+    timer, the pomodoro (each None when off) and the flash ("timer", "pomodoro" or None).
+    A missing part counts as None. Raises ValueError("chest: ...") for anything out of
+    range or of the wrong type (never sent)."""
+    raw = state.to_json() if isinstance(state, ChestState) else state
+    if not isinstance(raw, Mapping):
+        raise ValueError("chest: must be an object")
+    if not _CHEST_PARTS.issuperset(raw):
+        raise ValueError("chest: only timer, pomodoro and flash are allowed")
+    timer, pomodoro, flash = raw.get("timer"), raw.get("pomodoro"), raw.get("flash")
+    if flash is not None and (not isinstance(flash, str) or flash not in _CHEST_FLASHES):
+        raise ValueError("chest: flash must be timer, pomodoro or null")
+    return {
+        "type": "chest",
+        "timer": None if timer is None else _chest_timer(timer),
+        "pomodoro": None if pomodoro is None else _chest_pomodoro(pomodoro),
+        "flash": flash,
+    }

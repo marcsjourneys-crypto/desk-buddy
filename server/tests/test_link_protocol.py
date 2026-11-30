@@ -6,12 +6,13 @@ from desk_buddy import expressions
 from desk_buddy.expressions import PARAM_FIELDS
 from desk_buddy.link import protocol
 from desk_buddy.link.protocol import ProtocolError, parse
+from desk_buddy.timers import ChestState
 
 
 def test_hello():
     msg = parse('{"type": "hello", "token": "t", "fw_version": "0.1"}')
     assert msg.type == "hello"
-    assert msg.data == {"token": "t", "fw_version": "0.1", "looks": 0, "poses": 0}
+    assert msg.data == {"token": "t", "fw_version": "0.1", "looks": 0, "poses": 0, "chest": 0}
 
 
 def test_hello_fw_version_is_optional():
@@ -329,3 +330,141 @@ def test_a_pose_is_rounded_by_check_pose():
 def test_pose_builders_refuse_bad_poses(builder, bad):
     with pytest.raises(ValueError):
         builder(bad)
+
+
+# --- chest (the timers on the chest display) ---
+
+
+def test_hello_without_chest_means_0():
+    assert parse('{"type": "hello", "token": "t"}').data["chest"] == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "chest"),
+    [
+        ("1", 1),
+        ("2", 1),
+        ("0", 0),
+        ("-1", 0),
+        ('"1"', 0),
+        ("true", 0),
+        ("1.0", 0),
+        ("null", 0),
+    ],
+)
+def test_hello_chest(value, chest):
+    msg = parse('{"type": "hello", "token": "t", "chest": ' + value + "}")
+    assert msg.data["chest"] == chest
+    assert type(msg.data["chest"]) is int
+
+
+@pytest.mark.parametrize(
+    ("looks", "poses", "chest"),
+    [(0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1), (0, 0, 0)],
+)
+def test_hello_chest_is_independent_of_looks_and_poses(looks, poses, chest):
+    text = json.dumps(
+        {"type": "hello", "token": "t", "looks": looks, "poses": poses, "chest": chest}
+    )
+    msg = parse(text)
+    assert (msg.data["looks"], msg.data["poses"], msg.data["chest"]) == (looks, poses, chest)
+
+
+GOOD_TIMER = {"left": 899, "length": 900, "label": "pasta"}
+GOOD_POMO = {"left": 1499, "phase": "work", "round": 2, "rounds": 4, "paused": False}
+
+
+def test_chest_round_trips():
+    body = {"timer": GOOD_TIMER, "pomodoro": GOOD_POMO, "flash": "timer"}
+    msg = protocol.chest(body)
+    assert msg == {"type": "chest", **body}
+    assert json.loads(json.dumps(msg)) == msg
+
+
+def test_chest_from_a_chest_state():
+    state = ChestState(timer=(5, 60, ""), pomodoro=(0, "long", 4, 4, True), flash="pomodoro")
+    assert protocol.chest(state) == {"type": "chest", **state.to_json()}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"timer": None, "pomodoro": None, "flash": None},
+        {"timer": GOOD_TIMER, "pomodoro": None, "flash": None},
+        {"timer": None, "pomodoro": GOOD_POMO, "flash": "pomodoro"},
+        {},  # every part missing is off
+    ],
+)
+def test_chest_parts_may_be_none(body):
+    msg = protocol.chest(body)
+    assert msg["type"] == "chest"
+    for part in ("timer", "pomodoro", "flash"):
+        assert msg[part] == body.get(part)
+
+
+def test_chest_edges_are_fine():
+    timer = {"left": 0, "length": 86400, "label": "a" * 20}
+    pomo = {"left": 86400, "phase": "short", "round": 8, "rounds": 8, "paused": True}
+    assert protocol.chest({"timer": timer, "pomodoro": pomo, "flash": None})["timer"] == timer
+    one = {"left": 1, "length": 1, "label": "Tea 2"}
+    assert protocol.chest({"timer": one})["timer"] == one
+
+
+def _timer(**changes):
+    return {"timer": {**GOOD_TIMER, **changes}}
+
+
+def _pomo(**changes):
+    return {"pomodoro": {**GOOD_POMO, **changes}}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "chest",
+        {"timer": None, "extra": 1},  # an unknown key
+        {"timer": "pasta"},
+        {"timer": [899, 900, "pasta"]},
+        _timer(left=-1),
+        _timer(left=86401, length=86400),
+        _timer(length=0, left=0),
+        _timer(length=86401),
+        _timer(left=901),  # left > length
+        _timer(left=True),  # a bool for an int
+        _timer(length=True, left=1),
+        _timer(left=899.0),
+        _timer(left="899"),
+        _timer(label="a" * 21),
+        _timer(label="<b>"),
+        _timer(label="café"),
+        _timer(label="tea\n"),
+        _timer(label=None),
+        _timer(label=5),
+        {"timer": {"left": 1, "length": 2}},  # a missing key
+        {"timer": {**GOOD_TIMER, "colour": "red"}},  # an unknown key
+        {"pomodoro": "work"},
+        _pomo(left=-1),
+        _pomo(left=86401),
+        _pomo(left=False),
+        _pomo(phase="lunch"),
+        _pomo(phase=None),
+        _pomo(round=0),
+        _pomo(round=5),  # round > rounds
+        _pomo(rounds=1, round=1),
+        _pomo(rounds=9, round=1),
+        _pomo(round=True),
+        _pomo(rounds=4.0),
+        _pomo(paused=0),
+        _pomo(paused="false"),
+        _pomo(paused=None),
+        {"pomodoro": {k: v for k, v in GOOD_POMO.items() if k != "paused"}},
+        {"pomodoro": {**GOOD_POMO, "length": 1500}},
+        {"flash": "alarm"},
+        {"flash": True},
+        {"flash": ""},
+    ],
+)
+def test_chest_refuses_bad_bodies(bad):
+    with pytest.raises(ValueError, match="^chest: "):
+        protocol.chest(bad)

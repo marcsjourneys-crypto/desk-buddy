@@ -234,6 +234,7 @@ def create_app(
             hello.data["fw_version"],
             hello.data["looks"],
             hello.data["poses"],
+            hello.data["chest"],
         )
         # Queue welcome and state before attaching, so no state or emotion from the
         # orchestrator can reach the robot ahead of them.

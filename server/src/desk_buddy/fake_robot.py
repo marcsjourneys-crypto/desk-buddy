@@ -48,12 +48,14 @@ class FakeRobot:
         *,
         looks: bool = True,
         poses: bool = True,
+        chest: bool = True,
     ) -> None:
-        """`looks` (or `poses`) False acts like an older robot: its hello leaves "looks"
-        (or "poses") out."""
+        """`looks` (or `poses`, or `chest`) False acts like an older robot: its hello
+        leaves "looks" (or "poses", or "chest") out."""
         self.url, self.token, self.fw_version = url, token, fw_version
         self.looks = looks
         self.poses = poses
+        self.chest = chest
         self.ws: ClientConnection | None = None
         self.close_code: int | None = None
         # The last look, sleep_look, pose and sleep_pose received, as sent (for tests).
@@ -61,6 +63,7 @@ class FakeRobot:
         self.last_sleep_look: dict[str, Any] | None = None
         self.last_pose: dict[str, Any] | None = None
         self.last_sleep_pose: dict[str, Any] | None = None
+        self.last_chest: dict[str, Any] | None = None  # the last chest, as sent
 
     async def connect(self, *, hello: bool = True) -> None:
         self.ws = await connect(self.url, max_size=2**16)
@@ -73,6 +76,8 @@ class FakeRobot:
             msg["looks"] = 1
         if self.poses:
             msg["poses"] = 1
+        if self.chest:
+            msg["chest"] = 1
         await self.send(msg)
 
     async def send(self, msg: dict[str, Any]) -> None:
@@ -137,6 +142,8 @@ class FakeRobot:
                     self.last_pose = msg
                 elif msg.get("type") == "sleep_pose":
                     self.last_sleep_pose = msg
+                elif msg.get("type") == "chest":
+                    self.last_chest = msg
             return msg
 
     async def recv_until(self, kind: str, timeout: float = 5.0) -> list[Any]:
@@ -180,6 +187,22 @@ class _Playback(Protocol):
     def stop(self) -> None: ...
 
 
+def _chest_timer_text(timer: Any) -> str:
+    """ "pasta 899/900s", or "none"."""
+    if not isinstance(timer, dict):
+        return "none"
+    label = timer.get("label") or "(no label)"
+    return f"{label} {timer.get('left')}/{timer.get('length')}s"
+
+
+def _chest_pomodoro_text(pomo: Any) -> str:
+    """ "work 1499s round 2/4" (plus " paused"), or "none"."""
+    if not isinstance(pomo, dict):
+        return "none"
+    text = f"{pomo.get('phase')} {pomo.get('left')}s round {pomo.get('round')}/{pomo.get('rounds')}"
+    return text + " paused" if pomo.get("paused") else text
+
+
 def handle_frame(frame: dict[str, Any] | bytes, playback: _Playback) -> None:
     """Do what the robot would with one frame from CARL."""
     if isinstance(frame, bytes):
@@ -207,6 +230,13 @@ def handle_frame(frame: dict[str, Any] | bytes, playback: _Playback) -> None:
             frame.get("pan"),
             frame.get("tilt"),
             frame.get("speed"),
+        )
+    elif kind == "chest":
+        log.info(
+            "Robot chest: timer=%s pomodoro=%s flash=%s",
+            _chest_timer_text(frame.get("timer")),
+            _chest_pomodoro_text(frame.get("pomodoro")),
+            frame.get("flash") or "none",
         )
     else:
         log.debug("Frame %s", kind)

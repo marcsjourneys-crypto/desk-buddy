@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from desk_buddy.expressions import Look, Pose
 from desk_buddy.link import protocol
 from desk_buddy.loop import Mic, Player, State
+from desk_buddy.timers import ChestState
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class Robot(Protocol):
     def send_sleep_look(self, look: Look | Mapping[str, Any]) -> bool: ...
     def send_pose(self, pose: Pose | Mapping[str, Any]) -> bool: ...
     def send_sleep_pose(self, pose: Pose | Mapping[str, Any]) -> bool: ...
+    def send_chest(self, state: ChestState | Mapping[str, Any]) -> bool: ...
 
 
 class DeviceSwitch:
@@ -81,6 +83,13 @@ class DeviceSwitch:
         """As send_pose(), for the pose the robot takes with no link."""
         robot = self.robot
         return robot.send_sleep_pose(pose) if robot is not None else False
+
+    def send_chest(self, state: ChestState | Mapping[str, Any]) -> bool:
+        """To the attached robot, which sends it only if it announced chest and its link
+        isn't closed. False if nothing was sent (no robot, an older robot or a closed
+        link). Raises ValueError for a bad state."""
+        robot = self.robot
+        return robot.send_chest(state) if robot is not None else False
 
 
 class SwitchedMic:

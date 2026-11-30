@@ -6,6 +6,7 @@ from desk_buddy import expressions
 from desk_buddy.link.robot import RobotLink
 from desk_buddy.link.switch import DeviceSwitch
 from desk_buddy.loop import State
+from desk_buddy.timers import ChestState
 
 
 class Mic:
@@ -286,6 +287,63 @@ def test_a_real_link_gets_poses_only_if_it_announced_them(poses, expected):
         switch.attach(link)
         switch.send_pose(THINKING)
         switch.send_sleep_pose(ASLEEP_POSE)
+        await asyncio.sleep(0.05)
+        await link.close()
+        await asyncio.wait_for(sender, 2)
+
+    asyncio.run(run())
+    assert [m["type"] for m in ws.sent] == expected
+
+
+# --- chest (the timers on the chest display) ---
+
+CHEST = ChestState(timer=(60, 60, "tea"))
+
+
+class ChestRobot(Robot):
+    """A robot double that records the chest states it is asked to send."""
+
+    def __init__(self, result=True):
+        super().__init__()
+        self.chests, self.result = [], result
+
+    def send_chest(self, state):
+        self.chests.append(state)
+        return self.result
+
+
+def test_chest_without_a_robot_does_nothing():
+    switch, _, _ = make()
+    assert switch.send_chest(CHEST) is False
+
+
+def test_chest_passes_through_to_the_attached_robot():
+    switch, _, _ = make()
+    robot = ChestRobot()
+    switch.attach(robot)
+    assert switch.send_chest(CHEST) is True
+    assert robot.chests == [CHEST]
+    switch.detach(robot)
+    assert switch.send_chest(CHEST) is False
+    assert robot.chests == [CHEST]
+
+
+def test_a_robot_that_declines_a_chest_is_reported():
+    switch, _, _ = make()
+    switch.attach(ChestRobot(result=False))
+    assert switch.send_chest(CHEST) is False
+
+
+@pytest.mark.parametrize(("chest", "expected"), [(0, []), (1, ["chest"])])
+def test_a_real_link_gets_chest_only_if_it_announced_it(chest, expected):
+    ws = FakeWebSocket()
+
+    async def run():
+        link = RobotLink(ws, asyncio.get_running_loop(), looks=1, poses=1, chest=chest)
+        sender = asyncio.create_task(link.run_sender())
+        switch, _, _ = make()
+        switch.attach(link)
+        assert switch.send_chest(CHEST) is bool(chest)
         await asyncio.sleep(0.05)
         await link.close()
         await asyncio.wait_for(sender, 2)

@@ -15,6 +15,7 @@ from fastapi import WebSocketDisconnect
 from desk_buddy.audio import BYTES_PER_SECOND, PcmBuffer
 from desk_buddy.expressions import Look, Pose
 from desk_buddy.link import protocol
+from desk_buddy.timers import ChestState
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +168,7 @@ class RobotLink:
         fw_version: str = "",
         looks: int = 0,
         poses: int = 0,
+        chest: int = 0,
     ) -> None:
         self._ws = ws
         self._loop = loop
@@ -174,6 +176,7 @@ class RobotLink:
         self.fw_version = fw_version
         self.looks = looks  # from the hello: 1 if the robot takes look and sleep_look
         self.poses = poses  # from the hello: 1 if the robot takes pose and sleep_pose
+        self.chest = chest  # from the hello: 1 if the robot takes chest
         self.closed = False
         self.mic = RobotMic()
         self.player = RobotPlayer(self.send)
@@ -226,6 +229,15 @@ class RobotLink:
         if self.poses < 1 or self.closed:
             return False
         self.send(protocol.sleep_pose(pose))
+        return True
+
+    def send_chest(self, state: ChestState | Mapping[str, Any]) -> bool:
+        """Show these timers on the chest display. False (nothing sent) for a robot that
+        didn't announce chest (it has no chest display) or a closed link. Raises
+        ValueError for a bad state, before anything is sent."""
+        if self.chest < 1 or self.closed:
+            return False
+        self.send(protocol.chest(state))
         return True
 
     def _enqueue(self, item: Any) -> None:
