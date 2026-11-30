@@ -8,6 +8,7 @@ import time
 import pytest
 
 import desk_buddy.server as server_module
+import desk_buddy.timers as timers_module
 from desk_buddy import expressions
 from desk_buddy.audio import BYTES_PER_SECOND
 from desk_buddy.brain.memory import Conversation
@@ -1124,17 +1125,25 @@ def test_a_bad_welcome_pose_skips_only_that_message(caplog):
 
 
 @pytest.mark.parametrize(
-    ("announce_looks", "announce_poses"),
-    [(True, True), (True, False), (False, True), (False, False)],
+    ("announce_looks", "announce_poses", "announce_chest"),
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (False, False, False),
+    ],
 )
 def test_on_robot_gets_what_the_robot_announced_and_all_false_when_it_goes(
-    announce_looks, announce_poses
+    announce_looks, announce_poses, announce_chest
 ):
     seen = []
 
     async def run():
         async with running_with(on_robot=lambda *args: seen.append(args)) as (url, switch, _):
-            robot = FakeRobot(url, TOKEN, looks=announce_looks, poses=announce_poses)
+            robot = FakeRobot(
+                url, TOKEN, looks=announce_looks, poses=announce_poses, chest=announce_chest
+            )
             await robot.connect()
             await robot.recv_until("state")
             await robot.close()
@@ -1142,7 +1151,84 @@ def test_on_robot_gets_what_the_robot_announced_and_all_false_when_it_goes(
             await poll(lambda: len(seen) == 2)
 
     asyncio.run(run())
-    assert seen == [(True, announce_looks, announce_poses), (False, False, False)]
+    assert seen == [
+        (True, announce_looks, announce_poses, announce_chest),
+        (False, False, False, False),
+    ]
+
+
+CHEST = timers_module.ChestState(timer=(899, 900, "pasta"))
+
+
+def _chest_on_robot(switch):
+    """An on_robot that sends a chest through the switch, as the real driver does."""
+
+    def on_robot(connected, looks, poses, chest):
+        if connected and chest:
+            switch.send_chest(CHEST)
+
+    return on_robot
+
+
+def test_the_welcome_order_ends_with_state_then_chest():
+    async def run():
+        switch = DeviceSwitch(NullMic(), NullPlayer())
+        app = create_app(
+            token=TOKEN,
+            switch=switch,
+            events=asyncio.Queue(),
+            current_state=lambda: "idle",
+            wake_config=lambda: (True, 0.97),
+            looks=lambda: (ASLEEP_LOOK, HAPPY_LOOK),
+            poses=lambda: (ASLEEP_POSE, THINKING_POSE),
+            on_robot=_chest_on_robot(switch),
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN)
+            await robot.connect()
+            frames = await robot.recv_until("chest")
+            await robot.close()
+            return frames
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    assert [f["type"] for f in asyncio.run(run())] == [
+        "welcome",
+        "wake_config",
+        "sleep_look",
+        "sleep_pose",
+        "look",
+        "pose",
+        "state",
+        "chest",
+    ]
+
+
+def test_a_robot_without_chest_gets_none():
+    async def run():
+        switch = DeviceSwitch(NullMic(), NullPlayer())
+        app = create_app(
+            token=TOKEN,
+            switch=switch,
+            events=asyncio.Queue(),
+            current_state=lambda: "idle",
+            on_robot=_chest_on_robot(switch),
+        )
+        server = await start_server(app, "127.0.0.1", 0)
+        try:
+            robot = FakeRobot(f"ws://127.0.0.1:{server.port}/robot", TOKEN, chest=False)
+            await robot.connect()
+            await robot.recv_until("state")
+            assert switch.send_chest(CHEST) is False  # an older robot: nothing is sent
+            switch.send_state(State.LISTENING)  # a marker: the next frame
+            frames = await robot.recv_until("state")
+            await robot.close()
+            return frames
+        finally:
+            await asyncio.wait_for(server.stop(), 5)
+
+    assert asyncio.run(run()) == [{"type": "state", "name": "listening"}]
 
 
 def test_an_older_robot_gets_no_welcome_looks_and_the_hook_is_not_asked():
@@ -1210,7 +1296,7 @@ def test_a_replaced_looks_robot_hands_over_to_the_new_one_cleanly(tmp_path):
             events=asyncio.Queue(),
             current_state=lambda: "idle",
             looks=driver.welcome_looks,
-            on_robot=lambda connected, looks, poses: driver.on_robot(connected, looks),
+            on_robot=lambda connected, looks, poses, chest: driver.on_robot(connected, looks),
         )
         server = await start_server(app, "127.0.0.1", 0)
         try:
@@ -1244,7 +1330,7 @@ def test_a_replaced_looks_robot_hands_over_to_the_new_one_cleanly(tmp_path):
 
 
 def test_a_failing_on_robot_hook_is_not_fatal(caplog):
-    def broken(connected, looks, poses):
+    def broken(connected, looks, poses, chest):
         raise RuntimeError("boom")
 
     async def run():
@@ -1259,7 +1345,7 @@ def test_a_failing_on_robot_hook_is_not_fatal(caplog):
             await poll(lambda: switch.robot is None)
 
     asyncio.run(run())
-    assert caplog.messages.count("Robot looks and poses hook failed") == 2
+    assert caplog.messages.count("Robot looks, poses and chest hook failed") == 2
 
 
 def test_wake_config_can_be_sent_to_a_connected_robot():

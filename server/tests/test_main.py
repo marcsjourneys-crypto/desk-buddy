@@ -72,6 +72,9 @@ def fakes(monkeypatch, calls, tmp_path):
         async def shutdown(self):
             calls.append("orchestrator shutdown")
 
+        def queue_alert(self, alert):
+            calls.append(("queue_alert", alert))
+
     class FakeWatcher:
         def __init__(self, vk, on_event):
             pass
@@ -867,10 +870,80 @@ def test_create_app_gets_the_welcome_looks_and_poses_and_the_robot_hook(
     assert app_kwargs["poses"] == pose_driver.welcome_poses
     monkeypatch.setattr(driver, "on_robot", lambda *args: seen.append(args))
     robots.clear()
-    app_kwargs["on_robot"](True, True, False)
-    app_kwargs["on_robot"](False, False, False)
+    app_kwargs["on_robot"](True, True, False, False)
+    app_kwargs["on_robot"](False, False, False, False)
     assert seen == [(True, True), (False, False)]
     assert robots == [(True, False), (False, False)]
+
+
+# --- timers and the chest ---
+
+
+@pytest.fixture
+def chest(monkeypatch):
+    """The chest driver __main__ makes, and its on_robot calls."""
+    made, robots = [], []
+
+    class SpyChestDriver(entry.ChestDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+        def on_robot(self, connected, chest):
+            robots.append((connected, chest))
+
+    monkeypatch.setattr(entry, "ChestDriver", SpyChestDriver)
+    return made, robots
+
+
+def test_the_robot_hook_reaches_the_chest_driver(monkeypatch, fakes, calls, chest):
+    made, robots = chest
+    monkeypatch.setattr(
+        entry, "load_settings", lambda: Settings(anthropic_api_key="k", robot_token=TOKEN)
+    )
+    entry.main()
+    (app_kwargs,) = [c[1] for c in calls if isinstance(c, tuple) and c[0] == "create_app"]
+    (driver,) = made
+    assert isinstance(driver._switch, entry.DeviceSwitch)
+    robots.clear()
+    app_kwargs["on_robot"](True, False, False, True)
+    app_kwargs["on_robot"](False, False, False, False)
+    assert robots == [(True, True), (False, False)]
+
+
+def test_the_timer_tools_are_offered_with_computer_control_off(monkeypatch, fakes, calls):
+    tools_seen = []
+
+    def fake_chat(settings, tools=None, **_):
+        tools_seen.append(tools)
+        return object()
+
+    monkeypatch.setattr(entry, "create_chat", fake_chat)
+    monkeypatch.setattr(
+        entry, "load_settings", lambda: Settings(anthropic_api_key="k", computer_control=False)
+    )
+    assert entry.main() == 0
+    names = [s["name"] for s in tools_seen[-1].schemas()]
+    assert "timer" in names and "pomodoro" in names
+
+
+def test_timer_changes_reach_the_chest_driver_and_alerts_the_orchestrator(
+    monkeypatch, fakes, calls, chest
+):
+    made, _ = chest
+    entry.main()
+    (driver,) = made
+    timers = driver._timers
+    sent = []
+    driver.changed = lambda flash: sent.append(flash)  # the Timers' on_change looks it up
+    kwargs = orchestrator_kwargs(calls)
+    assert kwargs["chime"] == entry.timers_module.chime()
+    assert len(kwargs["chime"]) > 0
+    timers._on_change("timer")
+    assert sent == ["timer"]
+    alert = entry.timers_module.Alert("timer", "Your timer is done.")
+    timers._on_alert(alert)
+    assert ("queue_alert", alert) in calls
 
 
 def test_the_loops_emotions_are_the_brains_hints_snapshot(fakes, calls, looks, tmp_path):

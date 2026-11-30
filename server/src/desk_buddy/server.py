@@ -163,7 +163,7 @@ def create_app(
     wake_config: Callable[[], WakeConfig | None] = lambda: None,
     looks: Callable[[], tuple[Look, Look]] | None = None,
     poses: Callable[[], tuple[Pose, Pose | None]] | None = None,
-    on_robot: Callable[[bool, bool, bool], None] | None = None,
+    on_robot: Callable[[bool, bool, bool, bool], None] | None = None,
 ) -> FastAPI:
     """on_connect runs on the event loop each time a robot is attached (CARL greets it).
     Connects and disconnects are published on `bus` for the dashboard.
@@ -177,11 +177,13 @@ def create_app(
     for a robot that announced poses: (the asleep pose, the pose to take, or None while
     listening) (PoseDriver.welcome_poses). The welcome goes out in this order: `welcome`,
     `wake_config`, `sleep_look`, `sleep_pose`, `look`, `pose` (none while listening),
-    `state`; each robot gets only the looks and poses it announced.
-    on_robot(connected, looks, poses), if given, runs on the event loop: (True, whether the
-    robot announced looks, whether it announced poses) right after it is attached, with no
-    await since its welcome; (False, False, False) only when the link that goes was still
-    the attached one, so a replaced link's teardown never clears its successor."""
+    `state`, then `chest` (sent by on_robot, the chest driver, to a robot that announced
+    chest); each robot gets only the looks, poses and chest it announced.
+    on_robot(connected, looks, poses, chest), if given, runs on the event loop: (True,
+    whether the robot announced looks, poses and chest) right after it is attached, with no
+    await since its welcome, so what it sends is queued right after `state`; (False, False,
+    False, False) only when the link that goes was still the attached one, so a replaced
+    link's teardown never clears its successor."""
     app = FastAPI(title="Desk Buddy", docs_url=None, redoc_url=None, openapi_url=None)
     expected = token.encode()
     throttle = _AuthThrottle(clock)
@@ -244,7 +246,7 @@ def create_app(
         link.send(protocol.state(current_state()))
         sender = asyncio.create_task(link.run_sender())
         old = switch.attach(link)
-        _call_on_robot(on_robot, True, link.looks >= 1, link.poses >= 1)
+        _call_on_robot(on_robot, True, link.looks >= 1, link.poses >= 1, link.chest >= 1)
         events.put_nowait("reset")
         try:
             on_connect()  # after the reset, so whatever it queues comes after it
@@ -272,7 +274,7 @@ def create_app(
             finally:
                 sender.cancel()  # no-op if it finished; never leak it if we were cancelled
                 if switch.detach(link):
-                    _call_on_robot(on_robot, False, False, False)
+                    _call_on_robot(on_robot, False, False, False, False)
                     log.info("Robot disconnected")
                     bus.publish("robot", connected=False, fw_version=link.fw_version)
                     events.put_nowait("reset")
@@ -291,18 +293,19 @@ def _send_wake_config(link: RobotLink, wake_config: Callable[[], WakeConfig | No
 
 
 def _call_on_robot(
-    on_robot: Callable[[bool, bool, bool], None] | None,
+    on_robot: Callable[[bool, bool, bool, bool], None] | None,
     connected: bool,
     looks: bool,
     poses: bool,
+    chest: bool,
 ) -> None:
     """Never fatal, like _send_wake_config."""
     if on_robot is None:
         return
     try:
-        on_robot(connected, looks, poses)
+        on_robot(connected, looks, poses, chest)
     except Exception:
-        log.exception("Robot looks and poses hook failed")
+        log.exception("Robot looks, poses and chest hook failed")
 
 
 def _ask(hook: Callable[[], tuple[Any, Any]] | None, announced: int, what: str) -> tuple:

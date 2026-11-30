@@ -14,11 +14,13 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from desk_buddy import expressions
+from desk_buddy import timers as timers_module
 from desk_buddy.apps_store import AppsStore
 from desk_buddy.audio import AudioDeviceError, Microphone, Speaker, check_audio_devices
 from desk_buddy.brain.memory import Conversation
 from desk_buddy.brain.personality import DEFAULT_HINTS, Personality
 from desk_buddy.brain.smart import SmartRouter
+from desk_buddy.chest_driver import ChestDriver
 from desk_buddy.config import (
     ConfigError,
     Settings,
@@ -51,6 +53,7 @@ from desk_buddy.tools.media import MediaKeys
 from desk_buddy.tools.skill_tools import SkillTools
 from desk_buddy.tools.skills import SkillRunner, default_python, find_uv, python_ok
 from desk_buddy.tools.spotify import MusicTools, create_control
+from desk_buddy.tools.timers import TimerTools, call_on_loop
 from desk_buddy.tools.urls import SearchResults
 from desk_buddy.tools.youtube import YouTubeClient, YouTubeTools
 from desk_buddy.tts import PiperSynthesizer, SapiSynthesizer, VoiceError, load_piper
@@ -135,6 +138,18 @@ async def _run(settings: Settings) -> None:
         guard = ActionGuard(settings.computer_control, bus=bus)
         # Reads the Spotify login from disk: off the event loop.
         music = await asyncio.to_thread(_music_tools, settings, guard)
+        main_loop = asyncio.get_running_loop()
+        events: asyncio.Queue[str] = asyncio.Queue()
+        # The timer and the pomodoro live on the event loop. Their callbacks name the
+        # orchestrator and the chest driver, made further down: nothing calls them before
+        # the loop runs, by which time both exist.
+        timers = timers_module.Timers(
+            call_later=main_loop.call_later,
+            on_alert=lambda alert: orchestrator.queue_alert(alert),
+            on_change=lambda flash: chest_driver.changed(flash),
+        )
+        # The tools run on a worker thread and hand each call to the loop.
+        timer_tools = TimerTools(timers, post=call_on_loop(main_loop), bus=bus)
         brain = Brain(
             settings,
             bus=bus,
@@ -147,12 +162,14 @@ async def _run(settings: Settings) -> None:
             skill_runner=skill_runner,
             # Read at each question (Brain.before_question): one snapshot per question.
             hints=lambda: expressions.hints(expression_store.current()),
+            timers=timer_tools,
         )
         stack.callback(brain.close)  # runs after the farewell, which restores the music
         conversation = Conversation(settings.history_turns)
         # A connected robot takes over the mic, speaker and button; else the PC's are used.
         switch = DeviceSwitch(mic, speaker)
-        main_loop = asyncio.get_running_loop()
+        # The timers on the chest display of a robot that has one.
+        chest_driver = ChestDriver(timers, switch, call_later=main_loop.call_later)
         # What the eyes show, worked out here and sent to a robot that takes looks.
         look_driver = LookDriver(
             expression_store, switch, bus, call_later=loop_call_later(main_loop)
@@ -162,10 +179,12 @@ async def _run(settings: Settings) -> None:
             expression_store, switch, bus, call_later=loop_call_later(main_loop)
         )
 
-        def on_robot(connected: bool, looks: bool, poses: bool) -> None:
-            # Robots coming and going, for both drivers (each never raises).
+        def on_robot(connected: bool, looks: bool, poses: bool, chest: bool) -> None:
+            # Robots coming and going, for the drivers (each never raises). The chest goes
+            # last: what it sends follows the welcome's `state`.
             look_driver.on_robot(connected, looks)
             pose_driver.on_robot(connected, poses)
+            chest_driver.on_robot(connected, chest)
 
         live = LiveSettings(settings)
 
@@ -208,6 +227,7 @@ async def _run(settings: Settings) -> None:
             # Read at each wake and follow-up: dashboard changes apply at the next one.
             hands_free=lambda: hands_free_settings(live.latest),
             smart_router=SmartRouter(),  # one for the process: the stay outlives each chat
+            chime=timers_module.chime(),  # played before a timer's alert line
         )
         stack.push_async_callback(orchestrator.shutdown)
         live.on_question(brain.on_settings)
@@ -217,7 +237,6 @@ async def _run(settings: Settings) -> None:
         live.on_now(lambda old, new: send_wake_config(switch, old, new))  # to the robot now
         live.on_now(lambda old, new: stop_when_wake_word_off(main_loop, orchestrator, old, new))
 
-        events: asyncio.Queue[str] = asyncio.Queue()
         # The key's handler, shared with the dashboard's Talk button.
         on_key = key_handler(switch, events)
         if settings.robot_token:
@@ -382,10 +401,13 @@ class Brain:
         skills: SkillsStore | None = None,
         skill_runner: SkillRunner | None = None,
         hints: Callable[[], Sequence[tuple[str, str]]] = lambda: DEFAULT_HINTS,
+        timers: TimerTools | None = None,
     ) -> None:
         """apps_ducker: lowers other apps while CARL is busy (MUSIC_DUCK only; it needs no
         computer control). Closed with the brain. hints: the emotion tags for the prompt,
-        [(name, hint)] (expressions.hints of the library), read at each question."""
+        [(name, hint)] (expressions.hints of the library), read at each question. timers:
+        the timer and pomodoro tools, offered whatever computer control says."""
+        self._timers = timers
         self._read_hints = hints
         self.hints: tuple[tuple[str, str], ...] = DEFAULT_HINTS
         self._refresh_hints()
@@ -632,6 +654,7 @@ class Brain:
             youtube=self._youtube_tools(settings),
             media=self._media_keys(settings),
             skills=skills,
+            timers=self._timers,  # not computer control: always offered
         )
         chat = create_chat(
             settings,
