@@ -2,12 +2,14 @@
 action events and the schemas. A real Timers on a fake clock; nothing sleeps for real."""
 
 import asyncio
+import concurrent.futures
 import logging
 import math
 import threading
 
 import pytest
 
+import desk_buddy.tools.timers as timers_tools
 from desk_buddy.timers import Timers
 from desk_buddy.tools.registry import ToolError, ToolRegistry
 from desk_buddy.tools.timers import NO_ANSWER, TimerTools, call_on_loop
@@ -340,6 +342,26 @@ def test_call_on_loop_times_out_when_the_loop_is_blocked(loop_thread):
     # A call that timed out never runs later.
     assert call_on_loop(loop)(lambda: "after") == "after"
     assert ran == []
+
+
+def test_call_on_loop_waits_for_a_call_that_started_before_the_timeout(loop_thread, monkeypatch):
+    """Timed out, but the loop had already started fn: its result is returned (a timer
+    that was set is never reported as not answered)."""
+    loop, _ = loop_thread
+    cancel_tried = threading.Event()
+
+    class Future(concurrent.futures.Future):
+        def cancel(self):
+            cancel_tried.set()
+            return super().cancel()
+
+    monkeypatch.setattr(timers_tools.concurrent.futures, "Future", Future)
+
+    def fn():
+        assert cancel_tried.wait(5)  # still running when the caller gave up waiting
+        return "Set a 15-minute timer."
+
+    assert call_on_loop(loop, timeout=0.05)(fn) == "Set a 15-minute timer."
 
 
 def test_call_on_loop_with_a_closed_loop():

@@ -22,6 +22,7 @@ from desk_buddy.brain.smart import SmartRouter
 from desk_buddy.events import NULL_BUS
 from desk_buddy.llm import Chat, LLMError, LLMRefusal, SentenceSplitter
 from desk_buddy.stt import Transcriber
+from desk_buddy.timers import Alert
 from desk_buddy.tools.confirm import QUESTION, Confirmations
 from desk_buddy.tools.urls import SearchResults
 from desk_buddy.tts import Synthesizer
@@ -52,6 +53,10 @@ MAX_FOLLOW_UPS = 5  # follow-ups in a row; then only a wake or the key (the user
 # lasts EXTRA_SECONDS longer than the detector could ever take (wall clock).
 FRAME_GAP = 1.5
 EXTRA_SECONDS = 2.0
+# A timer alert waits until CARL is idle; one that has waited this long takes the place
+# of the next follow-up window (a chatty hands-free exchange never goes through idle).
+ALERT_MAX_WAIT = 60.0
+ALERT_EMOTION = "happy"
 # How a yes heard with no key held is labelled on the action (log and dashboard).
 _YES_VIA = {"wake": "yes after wake", "follow_up": "yes in follow-up"}
 # The wake phrase (or the end of it) at the start of a wake-started transcript.
@@ -155,9 +160,11 @@ class Orchestrator:
         endpointer: Callable[..., Endpointer] = Endpointer,
         smart_router: SmartRouter | None = None,
         emotions: Callable[[], Sequence[str]] = lambda: EMOTIONS,
+        chime: bytes = b"",
     ) -> None:
         """`emotions`: the tags a reply may start with (the expression library's usable
-        names), read once per turn."""
+        names), read once per turn. `chime`: 16 kHz PCM played before a timer alert's
+        line (empty: the line only)."""
         self.mic = mic
         self.transcriber = transcriber
         self.chat = chat
@@ -202,12 +209,17 @@ class Orchestrator:
         self._last_frame = 0.0  # loop time of the last robot mic frame
         self._follow_ups = 0  # follow-up windows in a row
         self._warned_no_model = False
+        # Timer alerts waiting to play, oldest first, with the clock time each was
+        # queued; at most one per kind.
+        self._chime = chime
+        self._alerts: list[tuple[float, Alert]] = []
 
     # --- events ---
 
     async def run(self, events: asyncio.Queue[str]) -> None:
         """Handle events from the queue forever: "down", "up", "reset", "greet", "stop",
-        "forget" and "wake <score>", plus the loop's own "endpoint <generation> <result>"."""
+        "forget" and "wake <score>", plus the loop's own "endpoint <generation> <result>"
+        and "alert"."""
         self._events = events
         while True:
             event = await events.get()
@@ -223,8 +235,10 @@ class Orchestrator:
         last GREET_GAP seconds; "wake <score>" (the robot heard the wake word) starts a
         hands-free question when idle; "stop" (the dashboard) ends whatever is going on,
         cancels an action waiting for a yes, and goes idle; "forget" ends it too, then
-        forgets like the spoken "forget that" and says FORGET_LINE. The key always wins
-        over hands-free listening."""
+        forgets like the spoken "forget that" and says FORGET_LINE; "alert" (posted by
+        queue_alert, and whenever CARL goes idle while alerts wait) plays the oldest
+        waiting alert if CARL is idle with no turn running. The key always wins over
+        hands-free listening, and anything queued before an "alert" wins over it."""
         if event == "down":
             # The robot's mic already dropped the tap when the key began its recording
             # (RobotMic.begin), so no frame after the press reaches the detector. One
@@ -252,6 +266,8 @@ class Orchestrator:
         elif event in ("stop", "forget"):
             await self._stop(forget=event == "forget")
             self._publish("control", action=event)
+        elif event == "alert":
+            self._start_alert()
 
     async def _drop_everything(self, why: str) -> None:
         """End any hands-free listening, interrupt a turn (a reply, PONDERING, the yes
@@ -486,8 +502,13 @@ class Orchestrator:
     async def _follow_up(self) -> None:
         """After a reply to a hands-free question, listen again for a short while, after
         a short gap. Runs at the end of the turn's task, so a key press (an interrupt)
-        cancels it like the reply."""
+        cancels it like the reply. An alert that has waited ALERT_MAX_WAIT takes the
+        window's place: CARL goes idle and the alert plays."""
         try:
+            if self._alerts and self._clock() - self._alerts[0][0] >= ALERT_MAX_WAIT:
+                log.info("No follow-up: an alert has waited %.0f s", ALERT_MAX_WAIT)
+                self._set_state(State.IDLE)
+                return
             settings = self._read_hands_free()
             if (
                 settings is None
@@ -580,14 +601,70 @@ class Orchestrator:
             if not asyncio.current_task().cancelling():
                 self._set_state(State.IDLE)
 
+    # --- timer alerts ---
+
+    def queue_alert(self, alert: Alert) -> None:
+        """A timer or pomodoro ran out: play `alert` (the chime, then its line) as soon
+        as CARL is idle with no turn running. A waiting alert of the same kind is
+        replaced. On the event loop; never raises."""
+        try:
+            self._alerts = [(t, a) for t, a in self._alerts if a.kind != alert.kind]
+            self._alerts.append((self._clock(), alert))
+            log.info("Alert queued: %s", alert.text)
+            self._post("alert")
+        except Exception:
+            log.exception("Couldn't queue the alert %r", alert.text)
+
+    def _start_alert(self) -> None:
+        """Start the oldest waiting alert, only when idle with no turn running. Anything
+        else (a key press, a wake, a reply, a canned line) goes first: the next IDLE posts
+        "alert" again. An alert that started is used up, even if it's cut off."""
+        if not self._alerts or self.state is not State.IDLE:
+            return
+        if self._turn and not self._turn.done():
+            return
+        _, alert = self._alerts.pop(0)
+        self._t0 = time.perf_counter()
+        self._turn = asyncio.create_task(self._alert_turn(alert))
+
+    async def _alert_turn(self, alert: Alert) -> None:
+        """The chime and the alert's line, back to back, as a turn: a key press cuts it
+        off like any canned line, and it's never remembered."""
+        token = self.speaker.current_token()
+        line = Line(ALERT_EMOTION, alert.text)
+        try:
+            try:
+                pcm: bytes | None = await asyncio.to_thread(self.synthesizer.synthesize, line.text)
+            except Exception as exc:
+                log.warning("Couldn't say the alert %r (the chime only): %s", line.text, exc)
+                pcm = None
+            self._emit_emotion(line.emotion)
+            if pcm is not None:
+                log.info("CARL [%s]: %s", line.emotion, line.text)
+                self._publish("line", text=line.text, emotion=line.emotion, alert=alert.kind)
+            if self._chime:
+                self._set_state(State.SPEAKING)
+                await asyncio.to_thread(self.speaker.play, self._chime, token)
+            if pcm is not None:
+                await self._play((line.text, pcm), token, [])
+        except Exception:
+            log.exception("Couldn't play the alert %r", line.text)
+        finally:
+            if not asyncio.current_task().cancelling():
+                self._set_state(State.IDLE)
+
     # --- internals ---
 
     def _set_state(self, state: State) -> None:
+        """The only place the state changes. Going idle (or staying idle at the end of
+        something) while alerts wait posts "alert", so the oldest one plays next."""
         if state is not self.state:
             self.state = state
             log.debug("state -> %s", state)
             self._publish("state", name=state.value)
             self._on_state(state)
+        if state is State.IDLE and self._alerts:
+            self._post("alert")
 
     def _line(self, name: str) -> Line:
         """A signature line as it is now (edited on the dashboard, or the default)."""
