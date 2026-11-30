@@ -181,7 +181,7 @@ CARL runs one countdown timer and one pomodoro (by voice), and the server sends 
 
 - Integers are real JSON integers (never a bool or `1.0`). The server always sends all three top-level keys. The firmware checks the same rules (`firmware/include/link_msg.h` `parseChest`, with `chest_view.h` `chest::kLimits`) and ignores keys it doesn't use.
 
-**When it's sent.** On every change (a timer set, checked or cancelled; a pomodoro started, paused, resumed, skipped or stopped; a phase or timer ending), every 30 s while anything runs (to correct drift), and once right after `state` when a robot is attached. Each message is the whole picture: a part that is `null` is off.
+**When it's sent.** On every change (a timer set or cancelled; a pomodoro started, paused, resumed, skipped or stopped; a phase or timer ending), every 30 s while anything runs (to correct drift), and once right after `state` when a robot is attached. Each message is the whole picture: a part that is `null` is off.
 
 **`flash`** is set only on the one message sent when time runs out: `"timer"` when the timer ends (it is then `null` in the same message), `"pomodoro"` when a phase ends (the message already carries the new phase). The robot flashes its screen (inverting it every 250 ms for 5 s; for a timer, a big `0:00` under "TIME'S UP"), then shows the rest. Periodic and attach sends carry `flash: null`, and a flash that wasn't delivered is never resent. The user's own pause, resume, skip and stop never flash.
 

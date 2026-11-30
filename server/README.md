@@ -83,6 +83,17 @@ CARL answers on Haiku (fast and cheap). For a hard question it uses a stronger m
 - **Settings** (the dashboard's "Thinking" group, or `.env`): **Use a smarter model for hard questions** (`SMART_THINKING`, on by default; untick it for Haiku only) and **Smart model** (`SMART_MODEL`: blank for Sonnet 5.5, or another Claude model id). A model your API key can't use is switched off until restart, with a hint in the log.
 - **Cost:** about 2–5 cents per smart question (Sonnet is about 20× Haiku per token). Most questions stay on Haiku.
 
+## Timers and the pomodoro
+
+CARL keeps one countdown timer and one pomodoro, and both can run at once. They work with computer control off and need no "yes".
+
+- **A timer:** "Hey CARL, set a timer for 15 minutes", "a 10-minute tea timer", "90 seconds". Up to 24 hours. A label is optional (up to 20 plain letters, digits and spaces, like "pasta"). Setting a new one replaces the old one. Ask "how long is left?" or "cancel the timer".
+- **A pomodoro:** "start a pomodoro". By default 25 minutes of work, 5-minute breaks, and a 15-minute long break after every 4th round. You can change any of them when you start it ("a pomodoro with 50-minute work and 10-minute breaks"): work 1–120 minutes, breaks 1–60, 2–8 rounds before the long break. It moves on by itself until you stop it. Also "pause", "resume", "skip" (to the next phase), "stop" and "where am I?".
+- **When time is up:** a chime, then one line from CARL ("Your 15-minute pasta timer is done.", "Break time: 5 minutes.", "Back to work: round 3 of 4."). Press the key to stop it. If CARL is busy (listening, thinking or talking), the alert waits until he's idle; after 60 s it takes the place of the next hands-free follow-up. It never cuts off a reply or your question.
+- **The chest display** (needs the robot with firmware `0.6.0-chest` or newer) counts down, shows both when both run, and flashes when time is up. With no robot, the chime and the line play on the PC.
+- **The Live tab** shows each timer action (`timer set 15 min pasta`, `pomodoro start 25/5/15 x4`).
+- **Nothing is saved:** restarting CARL clears the timer and the pomodoro.
+
 ## Building a skill without code
 
 You don't need to write Python to give CARL a new skill: describe it, and CARL's smart model writes it for you as a **recipe**: a short description of which addresses to look up and what sentence to say, which CARL's own interpreter runs. No code written by the model ever runs.
