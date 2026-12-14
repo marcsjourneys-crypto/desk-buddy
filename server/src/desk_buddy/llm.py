@@ -21,6 +21,7 @@ from desk_buddy.brain.smart import ASKED, HANDED_OVER, UNAVAILABLE
 from desk_buddy.config import Settings
 from desk_buddy.skills_store import TOOL_PREFIX as SKILL_TOOL_PREFIX
 from desk_buddy.tools.actions import publish_action
+from desk_buddy.tools.camera import LOOK
 from desk_buddy.tools.registry import ToolRegistry
 from desk_buddy.tools.urls import SearchResults, plain_line
 
@@ -107,6 +108,8 @@ MAX_TOKENS = 2048  # thinking counts toward this; spoken replies are short
 MAX_TOOL_ROUNDS = 3  # API calls per reply; the last one may not call tools
 # Remembered for a tool call whose result never came (the turn was cut off).
 INTERRUPTED_RESULT = "Interrupted; the action may have completed."
+# Tools that only look, so a success is no task done: they never earn TASK_DONE.
+NOT_A_TASK = frozenset({LOOK})
 
 # Anthropic's web search, a server tool: it runs on Anthropic's side and only reads, so
 # it lives outside the ToolRegistry and the ActionGuard.
@@ -647,7 +650,7 @@ class ClaudeChat:
         done = getattr(outcome, "done", True)
         if outcome.is_error:
             result["is_error"] = True
-        elif done:  # waiting for a yes isn't a success yet
+        elif done and block.name not in NOT_A_TASK:  # waiting for a yes isn't a success
             self.tools_succeeded += 1
         stored = result
         image = getattr(outcome, "image", None)

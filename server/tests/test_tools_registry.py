@@ -133,7 +133,9 @@ def test_a_plain_result_has_no_picture():
     assert registry(echo).run("echo", {"word": "hi"}).image is None
 
 
-@pytest.mark.parametrize("returned", [("a", "b"), (PICTURE, "text"), ("a", PICTURE, "c")])
+@pytest.mark.parametrize(
+    "returned", [("a", "b"), (PICTURE, "text"), ("a", PICTURE, "c"), (42, PICTURE), (None, PICTURE)]
+)
 def test_a_tuple_that_isnt_text_and_a_picture_is_a_failure(returned, caplog):
     outcome = _picture_tool(returned).run("look", {})
     assert outcome.is_error and outcome.image is None

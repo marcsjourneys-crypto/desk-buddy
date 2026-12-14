@@ -1437,7 +1437,7 @@ def test_a_picture_goes_to_the_api_as_an_image_block_with_its_text():
             ],
         }
     ]
-    assert chat.tools_succeeded == 1
+    assert chat.tools_succeeded == 0  # only looking is no task done (no TASK_DONE)
 
 
 def test_a_picture_with_no_text_sends_no_empty_text_block():
@@ -1499,3 +1499,83 @@ def test_prompt_for_has_the_look_rules_only_when_look_is_offered():
     never = prompt_for(plain, None, Personality())
     assert LOOK_TEXT not in never and NO_LOOK_TEXT not in never
     assert "camera" not in never.lower()
+
+
+def test_a_look_never_counts_toward_task_done_but_other_tools_do():
+    from desk_buddy.llm import NOT_A_TASK
+    from desk_buddy.tools.camera import LOOK
+
+    assert LOOK == "look" and NOT_A_TASK == {"look"}
+    calls = []
+    first = FakeStream([], stop_reason="tool_use", content=[look_use(), tool_use("t2", "a mug")])
+    chat, _ = make_chat(first, FakeStream(["A mug."]), tools=look_registry(calls))
+    collect(chat, "what am I holding? note it")
+    assert calls == ["look", "a mug"]
+    assert chat.tools_succeeded == 1  # the note only
+
+
+def test_an_error_outcome_carrying_a_picture_sends_plain_content():
+    from desk_buddy.tools.registry import ToolImage, ToolOutcome
+
+    class Odd(ToolRegistry):
+        def run(self, name, args):
+            return ToolOutcome("It broke.", is_error=True, image=ToolImage("image/jpeg", JPEG))
+
+    registry = Odd([Tool("look", "d", NO_INPUTS, lambda: "x")])
+    first = FakeStream([], stop_reason="tool_use", content=[look_use()])
+    chat, client = make_chat(first, FakeStream(["Sorry."]), tools=registry)
+    collect(chat, "what am I holding?")
+    (result,) = client.calls[1]["messages"][-1]["content"]
+    assert result == {
+        "type": "tool_result",
+        "tool_use_id": "l1",
+        "content": "It broke.",
+        "is_error": True,
+    }
+    assert "base64" not in repr(client.calls[1]["messages"])
+    ((_, stored),) = chat.last_tool_rounds
+    assert stored[0] is result
+
+
+def test_a_pause_after_a_look_keeps_the_picture_in_the_resumed_request():
+    from desk_buddy.brain.memory import SNAPSHOT_NOTE
+
+    calls = []
+    first = FakeStream([], stop_reason="tool_use", content=[look_use()])
+    paused_content = [text_block("Hmm.")]
+    second = FakeStream(["Hmm."], stop_reason="pause_turn", content=paused_content)
+    third = FakeStream(["A mug."])
+    chat, client = make_chat(first, second, third, tools=look_registry(calls))
+    collect(chat, "what am I holding?")
+    assert len(client.calls) == 3
+    resumed = client.calls[2]["messages"]
+    assert resumed[-1] == {"role": "assistant", "content": paused_content}
+    (result,) = resumed[-2]["content"]
+    assert [b["type"] for b in result["content"]] == ["image", "text"]
+    ((_, stored),) = chat.last_tool_rounds
+    assert stored == [{"type": "tool_result", "tool_use_id": "l1", "content": SNAPSHOT_NOTE}]
+    assert "base64" not in repr(chat.last_tool_rounds)
+
+
+def test_a_look_beside_an_action_waiting_for_a_yes_ends_the_turn_with_the_note():
+    from desk_buddy.brain.memory import SNAPSHOT_NOTE, Conversation
+    from desk_buddy.tools.registry import NotDone, ToolImage
+
+    registry = ToolRegistry(
+        [
+            Tool("look", "d", NO_INPUTS, lambda: ("Here.", ToolImage("image/jpeg", JPEG))),
+            Tool("take_note", "d", SCHEMA, lambda text: NotDone("Not done yet")),
+        ]
+    )
+    first = FakeStream(["Sure."], stop_reason="tool_use", content=[look_use(), tool_use("t2")])
+    chat, client = make_chat(first, FakeStream(["never"]), tools=registry)
+    assert collect(chat, "look and note") == ["Sure."]
+    assert len(client.calls) == 1  # the turn ends at the waiting action
+    ((_, stored),) = chat.last_tool_rounds
+    assert stored[0] == {"type": "tool_result", "tool_use_id": "l1", "content": SNAPSHOT_NOTE}
+    assert stored[1]["content"] == "Not done yet"
+    conv = Conversation()
+    conv.add("look and note", "[curious] Sure. Shall I?", tool_rounds=chat.last_tool_rounds)
+    history = repr(conv.messages())
+    assert "base64" not in history and "jpeg-bytes" not in history
+    assert SNAPSHOT_NOTE in history

@@ -71,13 +71,14 @@ class ToolOutcome:
 
 def _split(returned: Any) -> tuple[str | None, ToolImage | None]:
     """A tool's return as (text, picture): a str, a ToolImage alone (no text), or
-    (str, ToolImage). Anything else is (None, None)."""
+    (str, ToolImage). Any other tuple (text that isn't a str too) is (None, None)."""
     if isinstance(returned, ToolImage):
         return "", returned
     if isinstance(returned, tuple):
-        if len(returned) == 2 and isinstance(returned[1], ToolImage):
+        if len(returned) == 2 and isinstance(returned[0], str):
             text, image = returned
-            return (text if isinstance(text, str) else str(text)), image
+            if isinstance(image, ToolImage):
+                return text, image
         return None, None
     return (returned if isinstance(returned, str) else str(returned)), None
 
