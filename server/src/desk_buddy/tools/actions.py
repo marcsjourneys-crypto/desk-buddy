@@ -212,11 +212,21 @@ class ActionGuard:
         publish_action(self._bus, tool, args, result, outcome)
 
 
-def publish_action(bus: Any, tool: str, args: str, result: str, outcome: str) -> None:
+def publish_action(
+    bus: Any,
+    tool: str,
+    args: str,
+    result: str,
+    outcome: str,
+    *,
+    snapshot_id: int | None = None,
+) -> None:
     """An action event for the dashboard (the result can hold untrusted text: the page
-    shows it as plain text). Never raises into the caller."""
+    shows it as plain text). `snapshot_id`: the picture a `look` took, so the Live tab
+    puts it under this line. Never raises into the caller."""
     if bus is None:
         return
+    extra = {} if snapshot_id is None else {"snapshot_id": snapshot_id}
     try:
         bus.publish(
             "action",
@@ -224,6 +234,7 @@ def publish_action(bus: Any, tool: str, args: str, result: str, outcome: str) ->
             args=args,
             result=_bounded(str(result), RESULT_PREVIEW),
             outcome=outcome,
+            **extra,
         )
     except Exception:
         log.debug("Dashboard action event failed", exc_info=True)

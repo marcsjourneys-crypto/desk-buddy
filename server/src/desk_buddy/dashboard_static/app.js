@@ -188,13 +188,20 @@
     return typeof value === "number" ? `${(value / 1000).toFixed(1)} s` : "–";
   }
 
+  // The id of the picture an ok `look` took, for its snapshot to find this line.
+  function lookSnapshotId(event) {
+    const id = event.snapshot_id;
+    const ok = event.tool === "look" && event.outcome === "ok";
+    return ok && Number.isInteger(id) && id >= 1 ? String(id) : undefined;
+  }
+
   function action(event) {
     addItem(
       "actions",
       "actions-empty",
       el(
         "li",
-        { class: `action ${event.outcome}` },
+        { class: `action ${event.outcome}`, "data-snapshot-id": lookSnapshotId(event) },
         el(
           "div",
           { class: "head" },
@@ -208,29 +215,42 @@
     );
   }
 
-  // The look tool's picture, under its `look` line (the newest one without a picture, else
-  // the newest line). Fetched with the token and shown through a blob URL, revoked when
-  // the line goes. The server keeps only the last few: an older id is a 404.
+  // The look tool's picture, under the ok `look` line with its snapshot_id (else the newest
+  // ok `look` line without a picture; never a failed or refused one, and no such line means
+  // no picture). Fetched with the token and shown through a blob URL, revoked when the line
+  // goes. The server keeps only the last few: an older id is a 404.
   function snapshot(event) {
     const id = event.snapshot_id;
     if (!Number.isInteger(id) || id < 1) return;
     const lines = [...$("actions").children].reverse();
-    const isLook = (li) => {
+    const isOkLook = (li) => {
       const tool = li.querySelector(".tool");
-      return tool !== null && tool.textContent === "look" && !li.querySelector(".snapshot");
+      return li.classList.contains("ok") && tool !== null && tool.textContent === "look";
     };
-    const line = lines.find(isLook) || lines[0];
+    const free = (li) => !li.querySelector(".snapshot");
+    const line =
+      lines.find((li) => isOkLook(li) && free(li) && li.getAttribute("data-snapshot-id") === String(id)) ||
+      lines.find((li) => isOkLook(li) && free(li) && !li.hasAttribute("data-snapshot-id"));
     if (!line) return;
     const holder = el("div", { class: "snapshot", text: "(loading the picture)" });
     line.append(holder);
     api("GET", `/api/camera/snapshot/${id}`, undefined, { raw: true, cache: "no-store" })
       .then(async (response) => {
         if (!response.ok) {
-          holder.textContent = response.status === 404 ? "(no longer kept)" : "(couldn't load the picture)";
+          holder.textContent =
+            response.status === 404
+              ? "(no longer kept)"
+              : response.status === 403
+                ? "(reload the page to see it)" // a restarted server has a new token
+                : "(couldn't load the picture)";
           return;
         }
         const blob = await response.blob();
         if (!holder.isConnected) return; // the line went meanwhile: no URL to leak
+        if (blob.type !== "image/jpeg") {
+          holder.textContent = "(couldn't load the picture)";
+          return;
+        }
         const url = URL.createObjectURL(blob);
         holder.replaceChildren(el("img", { class: "snapshot-img", src: url, alt: "What CARL saw" }));
       })

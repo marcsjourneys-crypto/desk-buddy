@@ -88,7 +88,7 @@ class CameraTools:
             log.exception("Camera: snapshot failed unexpectedly")
             publish_action(self._bus, LOOK, "", NO_ANSWER, "failed")
             return NO_ANSWER
-        publish_action(self._bus, LOOK, "", "ok", "ok")
+        publish_action(self._bus, LOOK, "", "ok", "ok", snapshot_id=snap.id)
         if self._bus is not None:
             try:
                 # Not `id`: the bus gives every event its own `id`, which would replace it.

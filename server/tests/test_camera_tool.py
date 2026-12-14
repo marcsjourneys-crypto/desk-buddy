@@ -63,7 +63,11 @@ def test_a_picture_goes_back_with_its_text_and_the_live_tab_gets_its_id():
     assert result[0] == "Here is the picture."
     assert hub.calls == [(LOOP, 3.0)]
     assert bus.events == [
-        ("action", True, {"tool": "look", "args": "", "result": "ok", "outcome": "ok"}),
+        (
+            "action",
+            True,
+            {"tool": "look", "args": "", "result": "ok", "outcome": "ok", "snapshot_id": 7},
+        ),
         ("snapshot", True, {"snapshot_id": 7}),
     ]
 

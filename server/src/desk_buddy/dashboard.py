@@ -87,13 +87,14 @@ def build_status(
     dashboard_port: int,
     computer_control: bool | None = None,
     expressions_error: str | None = None,
-    camera: Any = None,
+    camera: CameraHub | None = None,
 ) -> dict[str, Any]:
     """What the page's status bar shows. Whether things are on, never their secrets.
     `computer_control` is what's in force now (turning it off applies at once).
     `expressions_error`: why the expressions file couldn't be used (a banner on any tab).
     `camera`: the CameraHub, if there is one (whether a camera is connected, its sensor)."""
     names = set(tools)
+    connected = camera is not None and bool(camera.connected)
     if computer_control is None:
         computer_control = settings.computer_control
     return {
@@ -110,8 +111,8 @@ def build_status(
         },
         "camera": {
             "enabled": bool(settings.camera_token),
-            "connected": camera is not None and bool(camera.connected),
-            "sensor": (camera.sensor or "") if camera is not None and camera.connected else "",
+            "connected": connected,
+            "sensor": (camera.sensor or "") if connected and camera is not None else "",
         },
         "dashboard": f"http://{HOST}:{dashboard_port}",
         "expressions_error": expressions_error,

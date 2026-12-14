@@ -3,6 +3,7 @@ the page's token and our Origin, the WebSocket needs our Origin, foreign Host he
 (DNS rebinding) are refused, it binds 127.0.0.1, and a busy port isn't fatal."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -2126,6 +2127,8 @@ def test_no_snapshot_bytes_reach_any_event(tmp_path):
 
     history, sent = asyncio.run(run())
     assert '"snapshot"' in history and '"snapshot_id": 9' in history
+    assert '"outcome": "ok", "snapshot_id": 9' in history  # the look line carries it too
     for text in (history, *sent):
         assert "PLANTED-SNAPSHOT-BYTES" not in text
-        assert "UExBTlRFRC1TTkFQU0hPVC1CWVRFU" not in text  # nor as base64
+        assert base64.b64encode(JPEG).decode() not in text  # nor as base64
+        assert JPEG.hex() not in text  # nor as hex

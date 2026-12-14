@@ -862,6 +862,21 @@ def test_a_snapshot_is_fetched_with_the_token_and_shown_through_a_blob_url():
     assert '"(no longer kept)"' in body and "404" in body
     assert "isConnected" in body  # a line removed meanwhile never gets a URL
     assert 'case "snapshot":' in JS
+    assert '"(reload the page to see it)"' in body and "403" in body  # no reload by itself
+    assert "location.reload" not in body
+    assert 'blob.type !== "image/jpeg"' in body
+    assert body.index('blob.type !== "image/jpeg"') < body.index("URL.createObjectURL")
+
+
+def test_a_snapshot_goes_under_its_own_ok_look_line_or_nowhere():
+    body = _fn("snapshot")
+    assert 'li.classList.contains("ok")' in body and 'tool.textContent === "look"' in body
+    assert 'li.getAttribute("data-snapshot-id") === String(id)' in body
+    assert "lines[0]" not in body  # no guessing: no matching line, no picture
+    line = _fn("action")
+    assert '"data-snapshot-id": lookSnapshotId(event)' in line
+    ids = _fn("lookSnapshotId")
+    assert 'event.tool === "look" && event.outcome === "ok"' in ids
 
 
 def test_every_removed_line_lets_go_of_its_snapshot():
