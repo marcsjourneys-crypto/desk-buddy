@@ -12,6 +12,7 @@ from desk_buddy.settings_store import EDITABLE, LiveSettings, SettingsStore
 SECRET_KEY = "sk-ant-PLANTED-SECRET-0001"
 SECRET_TOKEN = "robot-token-PLANTED-0002"
 SECRET_SPOTIFY = "spotify-id-PLANTED-0003"
+SECRET_CAMERA = "camera-token-PLANTED-0004"
 
 
 @pytest.fixture
@@ -19,7 +20,8 @@ def env(tmp_path):
     path = tmp_path / ".env"
     path.write_text(
         f"ANTHROPIC_API_KEY={SECRET_KEY}\nROBOT_TOKEN={SECRET_TOKEN}\n"
-        f"SPOTIFY_CLIENT_ID={SECRET_SPOTIFY}\nMAX_SENTENCES=3\nTTS_ENGINE=sapi\n",
+        f"SPOTIFY_CLIENT_ID={SECRET_SPOTIFY}\nMAX_SENTENCES=3\nTTS_ENGINE=sapi\n"
+        f"CAMERA_TOKEN={SECRET_CAMERA}\n",
         encoding="utf-8",
     )
     return path
@@ -79,6 +81,9 @@ def test_the_camera_group_applies_at_once(store):
     assert kinds["EYES_FOLLOW"] == ("switch", True)
     assert kinds["PRESENCE_AWAY"] == ("int", 3)
     assert kinds["PRESENCE_GREET_AFTER"] == ("int", 10)
+    labels = {e["key"]: e["label"] for e in camera}
+    assert labels["PRESENCE_AWAY"] == "Asleep after (minutes away, 1-60)"
+    assert labels["PRESENCE_GREET_AFTER"] == "Welcome back after (minutes away, 0-240; 0 = never)"
     assert "CAMERA_TOKEN" not in {e["key"] for e in store.view()}
     assert {e.key for e in EDITABLE} == DASHBOARD_KEYS
     settings, errors = store.update({"CAMERA": True, "PRESENCE_GREET_AFTER": 0})
@@ -96,7 +101,7 @@ def test_the_camera_token_can_never_be_set_from_the_dashboard(store):
 
 def test_the_view_never_holds_a_secret(store):
     text = json.dumps(store.view())
-    for secret in (SECRET_KEY, SECRET_TOKEN, SECRET_SPOTIFY):
+    for secret in (SECRET_KEY, SECRET_TOKEN, SECRET_SPOTIFY, SECRET_CAMERA):
         assert secret not in text
 
 

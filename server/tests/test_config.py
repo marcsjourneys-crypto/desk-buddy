@@ -576,6 +576,25 @@ def test_camera_token_must_be_long_enough_and_never_leaks():
     assert "s3cret" not in str(excinfo.value)
 
 
+def test_camera_token_must_differ_from_the_robot_token():
+    same = "s" * 20
+    with pytest.raises(ConfigError, match="CAMERA_TOKEN must differ from ROBOT_TOKEN") as excinfo:
+        load_settings(
+            env_path=None,
+            environ={"ANTHROPIC_API_KEY": "k", "ROBOT_TOKEN": same, "CAMERA_TOKEN": same},
+        )
+    assert same not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("robot", "camera"), [("r" * 20, "c" * 20), ("", "c" * 20), ("r" * 20, ""), ("", "")]
+)
+def test_two_different_tokens_or_a_blank_one_are_fine(robot, camera):
+    environ = {"ANTHROPIC_API_KEY": "k", "ROBOT_TOKEN": robot, "CAMERA_TOKEN": camera}
+    s = load_settings(env_path=None, environ=environ)
+    assert (s.robot_token, s.camera_token) == (robot, camera)
+
+
 def test_camera_token_is_not_in_repr():
     s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "CAMERA_TOKEN": "y" * 20})
     assert s.camera_token == "y" * 20

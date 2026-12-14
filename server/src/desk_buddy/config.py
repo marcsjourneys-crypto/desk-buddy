@@ -322,6 +322,12 @@ def _load(
     device = _choice(get, "STT_DEVICE", Settings.stt_device, STT_DEVICES)
     engine = _choice(get, "TTS_ENGINE", Settings.tts_engine, TTS_ENGINES)
 
+    robot_token = _token(get, "ROBOT_TOKEN")
+    camera_token = _token(get, "CAMERA_TOKEN")
+    if camera_token and camera_token == robot_token:
+        # Separate links: one token leaking must not open the other. Never name either.
+        raise ConfigError("CAMERA_TOKEN must differ from ROBOT_TOKEN")
+
     ptt_key = get("PTT_KEY", Settings.ptt_key)
     try:
         parse_key(ptt_key)
@@ -355,7 +361,7 @@ def _load(
         obsidian_ideas_folder=_vault_folder(
             get, "OBSIDIAN_IDEAS_FOLDER", Settings.obsidian_ideas_folder
         ),
-        robot_token=_token(get, "ROBOT_TOKEN"),
+        robot_token=robot_token,
         server_host=get("SERVER_HOST", Settings.server_host),
         server_port=_port(get, "SERVER_PORT", Settings.server_port),
         computer_control=_switch(get, "COMPUTER_CONTROL", Settings.computer_control),
@@ -376,7 +382,7 @@ def _load(
         wake_end_silence=_float_between(
             get, "WAKE_END_SILENCE", Settings.wake_end_silence, MIN_END_SILENCE, MAX_END_SILENCE
         ),
-        camera_token=_token(get, "CAMERA_TOKEN"),
+        camera_token=camera_token,
         camera=_switch(get, "CAMERA", Settings.camera),
         eyes_follow=_switch(get, "EYES_FOLLOW", Settings.eyes_follow),
         presence_away=_int_between(
