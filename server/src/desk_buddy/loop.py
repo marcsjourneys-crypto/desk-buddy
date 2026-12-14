@@ -53,9 +53,15 @@ MAX_FOLLOW_UPS = 5  # follow-ups in a row; then only a wake or the key (the user
 # lasts EXTRA_SECONDS longer than the detector could ever take (wall clock).
 FRAME_GAP = 1.5
 EXTRA_SECONDS = 2.0
-# A timer alert waits until CARL is idle; one that has waited this long takes the place
-# of the next follow-up window (a chatty hands-free exchange never goes through idle).
+# An alert (a timer's, the pomodoro's, the welcome back) waits until CARL is idle. A
+# timer or pomodoro alert that has waited this long takes the place of the next
+# follow-up window (a chatty hands-free exchange never goes through idle); an optional
+# one (the welcome back) never does.
 ALERT_MAX_WAIT = 60.0
+# The welcome back is an optional alert: dropped when the user starts talking (a key
+# press, a wake, Stop or Forget), or instead of playing once it has waited this long.
+WELCOME_KIND = "welcome"
+WELCOME_MAX_WAIT = 15.0
 # How a yes heard with no key held is labelled on the action (log and dashboard).
 _YES_VIA = {"wake": "yes after wake", "follow_up": "yes in follow-up"}
 # The wake phrase (or the end of it) at the start of a wake-started transcript.
@@ -248,6 +254,7 @@ class Orchestrator:
             # that clip, so the wake question is dropped as a tap and the key's question
             # goes on as usual. The key still wins.
             self._follow_ups = 0
+            self._drop_optional_alerts("the key was pressed")
             self._stop_hands_free(keep_recording=True, why="the key took over")
             await self._interrupt()
             self.mic.start()
@@ -293,6 +300,7 @@ class Orchestrator:
         like the spoken "forget that" (which expires it) and says FORGET_LINE."""
         log.info("Stopped from the dashboard")
         self._follow_ups = 0
+        self._drop_optional_alerts("stopped from the dashboard")
         await self._drop_everything("stopped from the dashboard")
         if forget:
             self._forget_everything()
@@ -349,6 +357,7 @@ class Orchestrator:
             log.debug("Ignored a wake (score %.2f): no robot owns the mic", score)
             return
         self._follow_ups = 0
+        self._drop_optional_alerts("a wake")
         log.info("Wake (score %.2f): listening", score)
         self._publish("wake", score=score)
 
@@ -508,13 +517,17 @@ class Orchestrator:
     async def _follow_up(self) -> None:
         """After a reply to a hands-free question, listen again for a short while, after
         a short gap. Runs at the end of the turn's task, so a key press (an interrupt)
-        cancels it like the reply. An alert that has waited ALERT_MAX_WAIT takes the
-        window's place (CARL goes idle and the alert plays), unless an action waits for
-        the user's yes to this reply: then the window opens and the alert waits."""
+        cancels it like the reply. A timer or pomodoro alert that has waited
+        ALERT_MAX_WAIT takes the window's place (CARL goes idle and the alert plays),
+        unless an action waits for the user's yes to this reply: then the window opens and
+        the alert waits. An optional alert (the welcome back) never takes it."""
         try:
+            now = self._clock()
             if (
-                self._alerts
-                and self._clock() - self._alerts[0][0] >= ALERT_MAX_WAIT
+                any(
+                    not a.optional and now - queued_at >= ALERT_MAX_WAIT
+                    for queued_at, a, _ in self._alerts
+                )
                 and not self._yes_waiting()
             ):
                 log.info("No follow-up: an alert has waited %.0f s", ALERT_MAX_WAIT)
@@ -615,9 +628,11 @@ class Orchestrator:
     # --- timer alerts ---
 
     def queue_alert(self, alert: Alert) -> None:
-        """A timer or pomodoro ran out: play `alert` (the chime, then its line) as soon
-        as CARL is idle with no turn running. A waiting alert of the same kind is
-        replaced. On the event loop; never raises."""
+        """Play `alert` (a timer or pomodoro ran out, or the welcome back) as soon as
+        CARL is idle with no turn running: the chime first if `alert.chime`, then its
+        line with `alert.emotion`. A waiting alert of the same kind is replaced. An
+        optional alert may be dropped before it plays (see _drop_optional_alerts and
+        _start_alert). On the event loop; never raises."""
         try:
             self._alerts = [w for w in self._alerts if w[1].kind != alert.kind]
             self._alerts.append((self._clock(), alert, False))
@@ -629,14 +644,38 @@ class Orchestrator:
     def welcome_back(self) -> None:
         """The user is back after being away: say the welcome-back line (as edited on the
         dashboard, with neutral if its emotion isn't usable now) as an alert of kind
-        "welcome", with no chime. Like any alert it waits for idle, never interrupts, isn't
-        remembered, and a key press stops it; unlike a timer's it's never put back after a
-        reset. On the event loop; never raises."""
+        WELCOME_KIND, with no chime. Like any alert it waits for idle, never interrupts,
+        isn't remembered, and a key press stops it. It's optional: a key press, a wake,
+        Stop or Forget drops it while it waits, it's dropped after WELCOME_MAX_WAIT, it's
+        never put back after a reset and never takes a follow-up window. On the event
+        loop; never raises."""
         try:
             line = self._line("welcome_back")
-            self.queue_alert(Alert("welcome", line.text, chime=False, emotion=line.emotion))
+            self.queue_alert(
+                Alert(WELCOME_KIND, line.text, chime=False, emotion=line.emotion, optional=True)
+            )
         except Exception:
             log.exception("Couldn't queue the welcome-back line")
+
+    def cancel_welcome(self) -> None:
+        """Withdraw a waiting welcome back (the user left again before it played). One
+        already playing is left to finish. On the event loop; never raises."""
+        try:
+            before = len(self._alerts)
+            self._alerts = [w for w in self._alerts if w[1].kind != WELCOME_KIND]
+            if len(self._alerts) < before:
+                log.info("Welcome back withdrawn")
+        except Exception:
+            log.exception("Couldn't withdraw the welcome back")
+
+    def _drop_optional_alerts(self, why: str) -> None:
+        """The user started something (a key press, a wake, Stop or Forget): an optional
+        alert waiting now is no longer worth saying."""
+        dropped = [w for w in self._alerts if w[1].optional]
+        if dropped:
+            self._alerts = [w for w in self._alerts if not w[1].optional]
+            for _, alert, _ in dropped:
+                log.info("Alert dropped (%s): %s", why, alert.text)
 
     def _start_alert(self) -> None:
         """Start the oldest waiting alert, only when idle with no turn running. Anything
@@ -646,6 +685,13 @@ class Orchestrator:
         if not self._alerts or self.state is not State.IDLE:
             return
         if self._turn and not self._turn.done():
+            return
+        now = self._clock()
+        for queued_at, alert, _ in [w for w in self._alerts if w[1].optional]:
+            if now - queued_at > WELCOME_MAX_WAIT:
+                self._alerts = [w for w in self._alerts if w[1] is not alert]
+                log.info("Alert dropped (waited too long): %s", alert.text)
+        if not self._alerts:
             return
         waiting = self._alerts.pop(0)
         self._t0 = time.perf_counter()
@@ -711,8 +757,8 @@ class Orchestrator:
         finished: put it back at the front, with its first queue time, to play at the
         next idle. Only once per alert, and not if a newer one of its kind waits."""
         queued_at, alert, put_back = waiting
-        if alert.kind == "welcome":
-            log.info("Alert dropped (cut off by a reset; a welcome is never put back)")
+        if alert.optional:
+            log.info("Alert dropped (cut off by a reset; optional): %s", alert.text)
             return
         if put_back:
             log.info("Alert dropped (cut off by a reset again): %s", alert.text)

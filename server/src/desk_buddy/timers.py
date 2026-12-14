@@ -63,12 +63,16 @@ ALERT_EMOTION = "happy"
 @dataclass(frozen=True)
 class Alert:
     """A line the voice loop plays once CARL is idle (Orchestrator.queue_alert): by
-    default the chime first, and shown as happy."""
+    default the chime first, and shown as happy. An `optional` alert is only worth
+    saying soon (the welcome back): the loop drops it when the user starts talking or
+    after a short wait, never puts it back after a reset, and never lets it take the
+    place of a follow-up window."""
 
     kind: str  # "timer", "pomodoro" or "welcome"
     text: str
     chime: bool = True
     emotion: str = ALERT_EMOTION
+    optional: bool = False
 
 
 @dataclass(frozen=True)

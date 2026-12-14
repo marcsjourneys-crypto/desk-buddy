@@ -9,7 +9,7 @@ from test_loop import ONE_SECOND, FakeChat, FakeClock, FakeMic, FakeSpeaker, Fak
 
 import desk_buddy.loop as loop_module
 from desk_buddy.brain.personality import GREETING
-from desk_buddy.loop import ALERT_MAX_WAIT, HandsFree, State
+from desk_buddy.loop import ALERT_MAX_WAIT, WELCOME_KIND, WELCOME_MAX_WAIT, HandsFree, State
 from desk_buddy.timers import ALERT_EMOTION, Alert
 from desk_buddy.tools.confirm import Confirmations, PendingAction
 from desk_buddy.vad import Event
@@ -707,7 +707,7 @@ def test_welcome_back_is_never_put_back_after_a_reset():
     assert orch._alerts == [] and states[-1] is State.IDLE
 
 
-def test_a_timer_alert_is_still_put_back_beside_a_dropped_welcome():
+def test_a_reset_puts_a_timer_back_ahead_of_a_waiting_welcome():
     speaker = FakeSpeaker(block=True)
     orch, parts, _ = rig(speaker=speaker)
 
@@ -721,3 +721,213 @@ def test_a_timer_alert_is_still_put_back_beside_a_dropped_welcome():
 
     asyncio.run(scenario())
     assert speaker.played == ["CHIME", "CHIME", PASTA.text, WELCOME]
+
+
+def test_the_welcome_is_an_optional_alert():
+    assert WELCOME_KIND == "welcome" and WELCOME_MAX_WAIT == 15.0
+    assert PASTA.optional is False and BREAK.optional is False
+    orch, _, _ = rig()
+    orch._post = lambda event: None  # keep it waiting
+    orch.welcome_back()
+    [(_, alert, _)] = orch._alerts
+    assert (alert.kind, alert.chime, alert.optional) == (WELCOME_KIND, False, True)
+
+
+def test_a_key_press_drops_a_waiting_welcome():
+    speaker = FakeSpeaker(block=True)
+    orch, parts, _ = rig(speaker=speaker)
+
+    async def scenario():
+        await orch.handle("down")
+        orch.queue_alert(PASTA)
+        orch.welcome_back()
+        await orch.handle("up")
+        assert await asyncio.to_thread(speaker.started.wait, 2)  # the reply plays
+        await orch.handle("down")  # cuts it off: the welcome goes, the timer stays
+        assert [a.kind for _, a, *_ in orch._alerts] == ["timer"]
+        await orch.handle("up")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert WELCOME not in speaker.played
+    assert speaker.played[-2:] == ["CHIME", PASTA.text]
+
+
+def test_a_wake_drops_a_waiting_welcome():
+    orch, parts, _, _, _ = hands_free_rig()
+    events: asyncio.Queue[str] = asyncio.Queue()
+    handled = _recording(orch)
+
+    async def scenario():
+        task = asyncio.create_task(orch.run(events))
+        await until(lambda: orch._events is not None)
+        events.put_nowait("wake 0.9")
+        orch.welcome_back()
+        orch.queue_alert(PASTA)
+        await until(lambda: handled[:1] == ["wake 0.9"] and len(handled) >= 2)
+        await settle(orch)
+        task.cancel()
+
+    asyncio.run(scenario())
+    assert orch.state is State.LISTENING
+    assert [a.kind for _, a, *_ in orch._alerts] == ["timer"]
+
+
+def test_stop_drops_a_waiting_welcome():
+    orch, parts, _ = rig()
+
+    async def scenario():
+        await orch.handle("down")
+        orch.welcome_back()
+        orch.queue_alert(PASTA)
+        await orch.handle("stop")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["CHIME", PASTA.text]
+
+
+def test_forget_drops_a_waiting_welcome():
+    from desk_buddy.brain.personality import FORGET_LINE
+
+    orch, parts, _ = rig()
+
+    async def scenario():
+        await orch.handle("down")
+        orch.welcome_back()
+        await orch.handle("forget")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [FORGET_LINE.text]
+
+
+def test_a_welcome_that_waited_too_long_is_dropped_not_played(caplog):
+    orch, parts, _ = rig()
+    clock = parts["clock"]
+
+    async def scenario():
+        with caplog.at_level(logging.INFO, logger="desk_buddy.loop"):
+            await orch.handle("down")
+            await orch.handle("up")
+            orch.welcome_back()  # waits for the reply
+            clock.now += WELCOME_MAX_WAIT + 0.1
+            await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == REPLY
+    assert orch._alerts == []
+    assert "Alert dropped (waited too long)" in caplog.text
+
+
+def test_a_welcome_just_inside_its_wait_still_plays():
+    orch, parts, _ = rig()
+    clock = parts["clock"]
+
+    async def scenario():
+        await orch.handle("down")
+        await orch.handle("up")
+        orch.welcome_back()
+        clock.now += WELCOME_MAX_WAIT - 0.1
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [*REPLY, WELCOME]
+
+
+def test_a_waiting_welcome_never_takes_the_follow_up_window():
+    holder = {}
+    clock = FakeClock()
+
+    def hook():
+        holder["orch"].welcome_back()
+        clock.now += ALERT_MAX_WAIT
+
+    orch, parts, states, mic, script = hands_free_rig(chat=HookChat(hook), clock=clock)
+    holder["orch"] = orch
+
+    async def scenario():
+        await orch.handle("wake 0.9")
+        await end_recording(mic, script, Event.END)
+        await until(lambda: states[-1] is State.LISTENING and len(states) > 3)
+        await settle(orch)
+        assert parts["speaker"].played == REPLY  # the window opened
+        await end_recording(mic, script, Event.NO_SPEECH)
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == REPLY  # by then the welcome was too old
+
+
+def test_an_old_timer_alert_behind_a_welcome_still_takes_the_follow_up_window(caplog):
+    holder = {}
+    clock = FakeClock()
+
+    def hook():
+        holder["orch"].welcome_back()
+        holder["orch"].queue_alert(PASTA)
+        clock.now += ALERT_MAX_WAIT
+
+    orch, parts, states, mic, script = hands_free_rig(chat=HookChat(hook), clock=clock)
+    holder["orch"] = orch
+
+    async def scenario():
+        with caplog.at_level(logging.INFO, logger="desk_buddy.loop"):
+            await orch.handle("wake 0.9")
+            await end_recording(mic, script, Event.END)
+            await until(lambda: PASTA.text in parts["speaker"].played)
+            await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [*REPLY, "CHIME", PASTA.text]
+    assert State.LISTENING not in states[1:]
+    assert "No follow-up: an alert has waited 60 s" in caplog.text
+
+
+def test_a_newer_timer_alert_behind_an_old_welcome_lets_the_window_open():
+    holder = {}
+    clock = FakeClock()
+
+    def hook():
+        holder["orch"].welcome_back()
+        clock.now += ALERT_MAX_WAIT
+        holder["orch"].queue_alert(PASTA)  # waited 0 s
+
+    orch, parts, states, mic, script = hands_free_rig(chat=HookChat(hook), clock=clock)
+    holder["orch"] = orch
+
+    async def scenario():
+        await orch.handle("wake 0.9")
+        await end_recording(mic, script, Event.END)
+        await until(lambda: states[-1] is State.LISTENING and len(states) > 3)
+        await settle(orch)
+        assert parts["speaker"].played == REPLY
+        await end_recording(mic, script, Event.NO_SPEECH)
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [*REPLY, "CHIME", PASTA.text]
+
+
+def test_cancel_welcome_removes_it_and_leaves_timer_alerts_alone():
+    orch, parts, _ = rig()
+
+    async def scenario():
+        await orch.handle("down")
+        orch.queue_alert(PASTA)
+        orch.welcome_back()
+        orch.queue_alert(BREAK)
+        orch.cancel_welcome()
+        assert [a.kind for _, a, *_ in orch._alerts] == ["timer", "pomodoro"]
+        orch.cancel_welcome()  # nothing waiting: nothing happens
+        await orch.handle("stop")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["CHIME", PASTA.text, "CHIME", BREAK.text]
+
+
+def test_cancel_welcome_never_raises():
+    orch, _, _ = rig()
+    orch._alerts = None  # broken
+    orch.cancel_welcome()  # logged, not raised
