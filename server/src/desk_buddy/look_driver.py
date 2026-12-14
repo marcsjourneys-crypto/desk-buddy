@@ -15,6 +15,17 @@ It ends, and the real look is sent again, when the state leaves idle, the robot 
 replaced, stop_preview() is called, the 60 s run out or a dashboard page closes. While it
 runs, state, emotion and library changes update the real look silently.
 
+Presence (the camera, through on_presence()): while the user is away (`here` False) and
+CARL is idle, the asleep look is shown; anything else (a wake, the key) shows its own look
+as usual. `here` None is unknown and never counts as away. While following is on
+(set_follow) and a gaze is known, the gaze offset is added to both eyes' gaze_x/gaze_y
+(clamped to the eyes' range) of a shape look while idle, listening or speaking; thinking
+and the animations keep their own. The offset moves in GAZE_STEP px steps, only once the
+gaze has moved a whole step (so jitter sends nothing), and a look whose only change is
+the gaze blends over GAZE_MS. Gaze-only changes go out at most every GAZE_INTERVAL (a
+later one waits, and only the newest is sent); a change of state, emotion, library,
+robot, follow switch or `here` is sent at once.
+
 Threads: every method is thread-safe (one lock), quick, and never raises. The store's
 on_change callback runs on the writer's thread under the store's notify lock, so it takes
 no lock and sends nothing: it only hands the work to call_later(0, ...), which must be
@@ -25,6 +36,7 @@ store's writers.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import logging
 import math
@@ -35,9 +47,12 @@ from typing import Any, Protocol
 
 from desk_buddy.events import NULL_BUS
 from desk_buddy.expressions import (
+    RANGES,
+    SHAPE,
     ExpressionStore,
     Library,
     Look,
+    Params,
     check_look,
     default_library,
     resolve,
@@ -50,6 +65,12 @@ PREVIEW_SECONDS = 60.0  # a preview ends this long after the last one
 NO_ROBOT = "Connect the robot to show a look on it."
 BUSY = "CARL is busy; try again when CARL is idle."
 FAILED = "Couldn't show the look."
+GAZE_INTERVAL = 0.2  # seconds between gaze-only looks: at most 5 a second
+GAZE_STEP = 4  # px: the offset moves in whole steps
+GAZE_MS = 150  # the blend of a look whose only change is the gaze
+GAZE_STATES = frozenset({"idle", "listening", "speaking"})
+
+Offset = tuple[int, int]
 
 CallLater = Callable[[float, Callable[[], None]], Any]  # thread-safe; the result is unused
 
@@ -143,6 +164,19 @@ class LookDriver:
         self._flush_due = False  # a timer will send _waiting
         self._last_preview = 0.0
         self._deadline = 0.0
+        # Presence: here (None unknown), the gaze offset in use (None: no gaze), whether
+        # to follow it, and the gaze queue (its own session number, the newest gaze
+        # waiting for its interval, and when an offset was last taken).
+        self._here: bool | None = None
+        self._offset: Offset | None = None
+        self._follow = True
+        self._gaze_session = 0
+        self._gaze_waiting: tuple[float, float] | None = None
+        self._gaze_due = False  # a timer will take _gaze_waiting
+        self._last_gaze = -math.inf
+        # (base, offset, look) of the last real look shown: the look's ms is GAZE_MS when
+        # only the offset changed since.
+        self._last_real: tuple[Look, Offset | None, Look] | None = None
         # The callback first, then the read: a save in between is still followed.
         store.on_change.append(self._on_store_change)
         self._lib = store.current()
@@ -191,6 +225,47 @@ class LookDriver:
             asleep, look = self._asleep(), self._real()
             self._welcomed = (asleep, look, self._delivered)
             return asleep, look
+
+    @_never_raises()
+    def on_presence(self, view: Any) -> None:
+        """A presence.PresenceView: `here` (None unknown) and the gaze offset (or None)."""
+        here = view.here if view.here is None else bool(view.here)
+        gaze = _checked_gaze(view.gaze)
+        with self._lock:
+            if here != self._here:  # at once, with the newest gaze
+                self._here = here
+                self._gaze_session += 1  # a waiting gaze is dropped
+                self._gaze_due = False
+                self._take_gaze(gaze)
+                return
+            if self._gaze_due:  # one is waiting for its interval: the newest wins
+                self._gaze_waiting = gaze
+                return
+            if self._target(gaze) == self._offset:
+                return
+            since = self._clock() - self._last_gaze
+            if since >= GAZE_INTERVAL:
+                self._take_gaze(gaze)
+            else:
+                self._gaze_waiting, self._gaze_due = gaze, True
+                self._schedule(GAZE_INTERVAL - since, self._gaze_flush, self._gaze_session)
+
+    @_never_raises()
+    def set_follow(self, on: bool) -> None:
+        """Whether the eyes follow the gaze (the EYES_FOLLOW setting); applies at once."""
+        with self._lock:
+            self._follow = bool(on)
+            self._refresh()
+
+    @_never_raises()
+    def _gaze_flush(self, session: int) -> None:
+        with self._lock:
+            if session != self._gaze_session or not self._gaze_due:
+                return
+            self._gaze_due = False
+            gaze, self._gaze_waiting = self._gaze_waiting, None
+            if self._target(gaze) != self._offset:
+                self._take_gaze(gaze)
 
     def _on_store_change(self, old: Library, new: Library) -> None:
         """On the writer's thread, under the store's notify lock: no lock, no sending."""
@@ -309,18 +384,54 @@ class LookDriver:
     def _asleep(self) -> Look:
         return self._lib.look(self._lib.states["asleep"])
 
+    def _target(self, gaze: tuple[float, float] | None) -> Offset | None:
+        """The offset for `gaze`: rounded to GAZE_STEP, but only once it has moved a whole
+        step from the offset in use (no offset counts as 0, 0)."""
+        if gaze is None:
+            return None
+        now = self._offset or (0, 0)
+        if all(abs(g - o) < GAZE_STEP for g, o in zip(gaze, now, strict=True)):
+            return self._offset
+        gx, gy = (GAZE_STEP * round(g / GAZE_STEP) for g in gaze)
+        return gx, gy
+
+    def _take_gaze(self, gaze: tuple[float, float] | None) -> None:
+        self._offset = self._target(gaze)
+        self._last_gaze = self._clock()
+        self._refresh()
+
     def _real(self) -> Look:
+        return self._compose()[2]
+
+    def _compose(self) -> tuple[Look, Offset | None, Look]:
+        """(the base look, the offset applied to it or None, the look to show)."""
         # Always online: the driver only sends to a linked robot, and a robot with no link
         # shows its own asleep look (the saved sleep_look). The page shows CARL's look
         # whether a robot is connected or not, since CARL also runs on the PC alone.
-        return resolve(self._lib, self._state, self._emotion, True)
+        if self._state == "idle" and self._here is False:
+            return self._asleep(), None, self._asleep()
+        base = resolve(self._lib, self._state, self._emotion, True)
+        offset = self._offset if self._follow and self._offset != (0, 0) else None
+        if base.kind != SHAPE or self._state not in GAZE_STATES:
+            offset = None
+        last = self._last_real
+        if last is not None and last[0] == base and last[1] == offset:
+            return last  # nothing changed: the very look shown
+        look = base if offset is None else _gazed(base, offset)
+        if last is not None and last[0] == base:  # only the gaze changed
+            look = dataclasses.replace(look, ms=GAZE_MS)
+        return base, offset, look
 
     def _refresh(self, *, strict: bool = False) -> bool | None:
         """Send and publish what changed: the asleep look, then the look shown. Only a
         delivered look counts as sent, so an undelivered one is tried again next time.
         Returns whether the shown look was delivered (None: nothing to send). With
         `strict`, a failing send of the shown look raises instead of being logged."""
-        shown = self._preview if self._preview is not None else self._real()
+        if self._preview is not None:
+            shown = self._preview
+        else:
+            self._last_real = self._compose()
+            shown = self._last_real[2]
         delivered: bool | None = None
         if self._robot:
             asleep = self._asleep()
@@ -365,3 +476,29 @@ class LookDriver:
         if delivered:
             self._delivered += 1
         return delivered
+
+
+def _checked_gaze(gaze: Any) -> tuple[float, float] | None:
+    """(gx, gy) as finite floats, else None (no gaze)."""
+    if gaze is None:
+        return None
+    gx, gy = (float(g) for g in gaze)
+    return (gx, gy) if math.isfinite(gx) and math.isfinite(gy) else None
+
+
+def _gazed(look: Look, offset: Offset) -> Look:
+    """`look` with `offset` added to both eyes' gaze, clamped to the eyes' range. A look
+    with no right eye needs only the left: the firmware's right eye copies its gaze."""
+    lo_x, hi_x = RANGES["gaze_x"]
+    lo_y, hi_y = RANGES["gaze_y"]
+    gx, gy = offset
+
+    def move(p: Params) -> Params:
+        return dataclasses.replace(
+            p,
+            gaze_x=min(hi_x, max(lo_x, p.gaze_x + gx)),
+            gaze_y=min(hi_y, max(lo_y, p.gaze_y + gy)),
+        )
+
+    right = move(look.right) if look.right is not None else None
+    return dataclasses.replace(look, left=move(look.left), right=right)

@@ -5,6 +5,7 @@ call_later; the welcome order through the real server is in test_server.py."""
 
 import logging
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -13,6 +14,8 @@ from desk_buddy.expressions import ExpressionStore, default_library
 from desk_buddy.look_driver import (
     BUSY,
     FAILED,
+    GAZE_INTERVAL,
+    GAZE_MS,
     NO_ROBOT,
     PREVIEW_INTERVAL,
     PREVIEW_SECONDS,
@@ -20,6 +23,7 @@ from desk_buddy.look_driver import (
     loop_call_later,
 )
 from desk_buddy.loop import State
+from desk_buddy.presence import UNKNOWN, PresenceView
 
 LIB = default_library()
 NEUTRAL = LIB.look("neutral")
@@ -666,3 +670,242 @@ def test_loop_call_later_after_the_loop_closed_is_harmless(caplog):
     loop.close()
     caplog.set_level(logging.DEBUG)
     loop_call_later(loop)(0, lambda: None)  # no raise
+
+
+# --- presence: asleep while away, and the gaze ---
+
+
+def view(here=True, gaze=None, arrived_after=None):
+    return PresenceView(here=here, gaze=gaze, arrived_after=arrived_after)
+
+
+def gazed(look, gx, gy, ms=None):
+    """`look` with (gx, gy) added to both eyes' gaze (and `ms`, if given)."""
+
+    def move(p):
+        return replace(p, gaze_x=p.gaze_x + gx, gaze_y=p.gaze_y + gy)
+
+    right = move(look.right) if look.right is not None else None
+    out = replace(look, left=move(look.left), right=right)
+    return replace(out, ms=ms) if ms is not None else out
+
+
+def test_away_while_idle_shows_the_asleep_look(rig):
+    driver, switch, bus, _, _ = connected(rig)
+    driver.on_presence(view(here=False))
+    assert looks_sent(switch) == [ASLEEP]
+    assert bus.take() == [("look", False, {"look": ASLEEP.to_json(), "preview": False})]
+    assert driver.current_look == {"look": ASLEEP.to_json(), "preview": False}
+
+
+def test_away_while_listening_shows_the_listening_look(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(here=False))
+    driver.on_state(State.LISTENING)  # a wake or a key press while away
+    driver.on_state(State.SPEAKING)
+    driver.on_state(State.IDLE)  # still away: asleep again
+    assert looks_sent(switch) == [ASLEEP, LISTENING, NEUTRAL, ASLEEP]
+
+
+def test_here_again_brings_back_the_idle_look(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(here=False))
+    driver.on_presence(view(here=True, arrived_after=600))
+    assert looks_sent(switch) == [ASLEEP, NEUTRAL]
+
+
+def test_unknown_presence_never_sleeps(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(here=None))
+    driver.on_presence(UNKNOWN)
+    assert switch.take() == []
+    driver.on_presence(view(here=False))
+    driver.on_presence(UNKNOWN)  # the camera went: awake again
+    assert looks_sent(switch) == [ASLEEP, NEUTRAL]
+
+
+def test_a_gaze_moves_both_eyes_the_same_way(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(gaze=(-20.0, 8.0)))
+    sent = looks_sent(switch)
+    assert sent == [gazed(NEUTRAL, -20, 8, ms=GAZE_MS)]
+    assert sent[0].right is None  # the right eye copies the left's gaze
+
+
+def test_a_gaze_moves_an_explicit_right_eye_too(rig, store):
+    driver, switch, _, timers, _ = connected(rig)
+    own = ex.Look(
+        "shape",
+        left=ex.Params(gaze_x=10, gaze_y=-4),
+        right=ex.Params(gaze_x=-6, gaze_y=2, tilt=0.3),
+    )
+    save(store, timers, neutral=own)
+    assert looks_sent(switch) == [own]
+    driver.on_presence(view(gaze=(12.0, -8.0)))
+    look = looks_sent(switch)[0]
+    assert (look.left.gaze_x, look.left.gaze_y) == (22, -12)
+    assert (look.right.gaze_x, look.right.gaze_y) == (6, -6)
+    assert look.right.tilt == 0.3
+
+
+def test_the_gaze_is_clamped_to_the_eyes_range(rig, store):
+    driver, switch, _, timers, _ = connected(rig)
+    own = ex.Look("shape", left=ex.Params(gaze_x=50, gaze_y=-50))
+    save(store, timers, neutral=own)
+    switch.take()
+    driver.on_presence(view(gaze=(40.0, -40.0)))
+    look = looks_sent(switch)[0]
+    assert (look.left.gaze_x, look.left.gaze_y) == (60, -60)
+    assert ex.check_look(look.to_json())[0] == look
+
+
+def test_the_offset_is_rounded_to_steps_and_the_looks_own_gaze_kept(rig, store):
+    driver, switch, _, timers, _ = connected(rig)
+    own = ex.Look("shape", left=ex.Params(gaze_x=3, gaze_y=-1))
+    save(store, timers, neutral=own)
+    switch.take()
+    driver.on_presence(view(gaze=(9.0, -10.5)))  # 8, -12
+    look = looks_sent(switch)[0]
+    assert (look.left.gaze_x, look.left.gaze_y) == (11, -13)
+    timers.advance(1)
+    driver.on_presence(view(gaze=None))  # no face lately: the look's own gaze
+    assert looks_sent(switch) == [replace(own, ms=GAZE_MS)]
+
+
+def test_animations_are_left_alone(rig, store):
+    driver, switch, _, timers, _ = connected(rig)
+    raw = store.current().to_json()
+    raw["states"]["idle"] = "pondering"
+    store.update(raw)
+    timers.advance()
+    assert looks_sent(switch) == [PONDERING]
+    driver.on_presence(view(gaze=(20.0, 20.0)))
+    assert switch.take() == []
+
+
+def test_thinking_keeps_its_own_look(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.on_presence(view(gaze=(20.0, 20.0)))
+    timers.advance(1)
+    switch.take()
+    driver.on_state(State.THINKING)
+    timers.advance(1)
+    driver.on_presence(view(gaze=(-20.0, 0.0)))
+    assert looks_sent(switch) == [PONDERING]
+
+
+@pytest.mark.parametrize(
+    ("state", "base"), [(State.LISTENING, LISTENING), (State.SPEAKING, NEUTRAL)]
+)
+def test_listening_and_speaking_follow_too(rig, state, base):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.on_state(state)
+    switch.take()
+    timers.advance(1)
+    driver.on_presence(view(gaze=(16.0, 0.0)))
+    assert looks_sent(switch) == [gazed(base, 16, 0, ms=GAZE_MS)]
+
+
+def test_changes_under_a_step_send_nothing(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.on_presence(view(gaze=(1.9, 0.0)))
+    timers.advance(1)
+    driver.on_presence(view(gaze=(2.1, -2.0)))  # no jitter at a rounding edge
+    timers.advance(1)
+    driver.on_presence(view(gaze=(-1.9, 3.9)))
+    timers.advance(1)
+    assert switch.take() == []
+    driver.on_presence(view(gaze=(4.2, 0.0)))
+    assert looks_sent(switch) == [gazed(NEUTRAL, 4, 0, ms=GAZE_MS)]
+
+
+def test_at_most_five_gaze_looks_a_second_and_the_newest_last(rig):
+    driver, switch, bus, timers, _ = connected(rig)
+    for i in range(1, 21):  # a new gaze every 50 ms for a second
+        driver.on_presence(view(gaze=(float(2 * i), 0.0)))
+        timers.advance(0.05)
+    timers.advance(1)
+    sent = looks_sent(switch)
+    assert 2 <= len(sent) <= 6
+    assert sent[-1] == gazed(NEUTRAL, 40, 0, ms=GAZE_MS)
+    assert len([e for e in bus.take() if e[0] == "look"]) == len(sent)
+
+
+def test_a_held_gaze_is_sent_when_its_interval_is_up(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.on_presence(view(gaze=(8.0, 0.0)))
+    assert looks_sent(switch) == [gazed(NEUTRAL, 8, 0, ms=GAZE_MS)]
+    timers.advance(0.05)
+    driver.on_presence(view(gaze=(16.0, 0.0)))
+    driver.on_presence(view(gaze=(24.0, 0.0)))  # the newest wins
+    timers.advance(GAZE_INTERVAL - 0.05 - 0.001)
+    assert switch.take() == []
+    timers.advance(0.002)
+    assert looks_sent(switch) == [gazed(NEUTRAL, 24, 0, ms=GAZE_MS)]
+
+
+def test_a_state_change_is_sent_at_once_with_its_own_ms(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(gaze=(8.0, 0.0)))
+    driver.on_state(State.LISTENING)  # within 200 ms of the gaze: still at once
+    driver.on_emotion("happy")
+    driver.on_state(State.SPEAKING)
+    assert looks_sent(switch) == [
+        gazed(NEUTRAL, 8, 0, ms=GAZE_MS),
+        gazed(LISTENING, 8, 0),
+        gazed(HAPPY, 8, 0),
+    ]
+
+
+def test_a_here_change_is_sent_at_once(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(gaze=(8.0, 0.0)))
+    driver.on_presence(view(here=False))
+    driver.on_presence(view(here=True, gaze=(-8.0, 0.0), arrived_after=600))
+    assert looks_sent(switch) == [
+        gazed(NEUTRAL, 8, 0, ms=GAZE_MS),
+        ASLEEP,
+        gazed(NEUTRAL, -8, 0),
+    ]
+
+
+def test_set_follow_off_returns_the_gaze_to_the_looks_own(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.on_presence(view(gaze=(20.0, -12.0)))
+    switch.take()
+    driver.set_follow(False)
+    assert looks_sent(switch) == [replace(NEUTRAL, ms=GAZE_MS)]
+    timers.advance(1)
+    driver.on_presence(view(gaze=(-20.0, 0.0)))
+    assert switch.take() == []
+    driver.set_follow(True)
+    assert looks_sent(switch) == [gazed(NEUTRAL, -20, 0, ms=GAZE_MS)]
+
+
+def test_a_preview_wins_over_the_gaze(rig):
+    driver, switch, _, timers, _ = connected(rig)
+    driver.preview(TRY_A)
+    timers.advance(1)
+    driver.on_presence(view(gaze=(20.0, 0.0)))
+    timers.advance(1)
+    assert looks_sent(switch) == [TRY_A]
+    driver.stop_preview()
+    assert looks_sent(switch) == [gazed(NEUTRAL, 20, 0, ms=GAZE_MS)]
+
+
+def test_presence_with_no_robot_sends_nothing_and_never_raises(rig):
+    driver, switch, bus, timers, _ = rig
+    driver.on_presence(view(gaze=(20.0, 0.0)))
+    timers.advance(0.05)
+    driver.on_presence(view(gaze=(-20.0, 0.0)))
+    timers.advance(1)
+    driver.on_presence(view(here=False))
+    assert switch.take() == []
+    assert bus.take()[-1] == ("look", False, {"look": ASLEEP.to_json(), "preview": False})
+
+
+def test_a_bad_gaze_is_ignored(rig):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(gaze=(float("nan"), 0.0)))
+    driver.on_presence(None)  # never raises
+    assert switch.take() == []
