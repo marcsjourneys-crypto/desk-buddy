@@ -3,6 +3,7 @@ welcome looks, a save that changes the asleep look, and the preview (refusals, t
 limit and coalescing, the 60 s cap and every way it ends). A fake switch, clock and
 call_later; the welcome order through the real server is in test_server.py."""
 
+import itertools
 import logging
 import threading
 from dataclasses import replace
@@ -820,7 +821,15 @@ def test_changes_under_a_step_send_nothing(rig):
 
 
 def test_at_most_five_gaze_looks_a_second_and_the_newest_last(rig):
-    driver, switch, bus, timers, _ = connected(rig)
+    driver, switch, bus, timers, clock = connected(rig)
+    times = []
+    send_look = switch.send_look
+
+    def timed(look):
+        times.append(clock.now)
+        return send_look(look)
+
+    switch.send_look = timed
     for i in range(1, 21):  # a new gaze every 50 ms for a second
         driver.on_presence(view(gaze=(float(2 * i), 0.0)))
         timers.advance(0.05)
@@ -829,6 +838,8 @@ def test_at_most_five_gaze_looks_a_second_and_the_newest_last(rig):
     assert 2 <= len(sent) <= 6
     assert sent[-1] == gazed(NEUTRAL, 40, 0, ms=GAZE_MS)
     assert len([e for e in bus.take() if e[0] == "look"]) == len(sent)
+    assert len(times) == len(sent)
+    assert all(b - a >= GAZE_INTERVAL - 1e-9 for a, b in itertools.pairwise(times))
 
 
 def test_a_held_gaze_is_sent_when_its_interval_is_up(rig):
@@ -889,8 +900,21 @@ def test_a_preview_wins_over_the_gaze(rig):
     driver.on_presence(view(gaze=(20.0, 0.0)))
     timers.advance(1)
     assert looks_sent(switch) == [TRY_A]
-    driver.stop_preview()
+    driver.stop_preview()  # the robot showed the preview: the look's own blend
+    assert looks_sent(switch) == [gazed(NEUTRAL, 20, 0)]
+
+
+@pytest.mark.parametrize("welcome", [True, False])
+def test_a_new_robot_gets_the_gazed_look_with_its_own_blend(rig, welcome):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(gaze=(20.0, 0.0)))
     assert looks_sent(switch) == [gazed(NEUTRAL, 20, 0, ms=GAZE_MS)]
+    driver.on_robot(False, False)
+    if welcome:
+        assert driver.welcome_looks() == (ASLEEP, gazed(NEUTRAL, 20, 0))
+    driver.on_robot(True, True)
+    expected = [] if welcome else [("sleep_look", ASLEEP), ("look", gazed(NEUTRAL, 20, 0))]
+    assert switch.take() == expected
 
 
 def test_presence_with_no_robot_sends_nothing_and_never_raises(rig):
@@ -909,3 +933,10 @@ def test_a_bad_gaze_is_ignored(rig):
     driver.on_presence(view(gaze=(float("nan"), 0.0)))
     driver.on_presence(None)  # never raises
     assert switch.take() == []
+
+
+@pytest.mark.parametrize("gaze", ["xy", (1.0,), (1.0, 2.0, 3.0), ("a", 0.0), (None, 0.0)])
+def test_a_malformed_gaze_still_takes_the_here_change(rig, gaze):
+    driver, switch, _, _, _ = connected(rig)
+    driver.on_presence(view(here=False, gaze=gaze))
+    assert looks_sent(switch) == [ASLEEP]

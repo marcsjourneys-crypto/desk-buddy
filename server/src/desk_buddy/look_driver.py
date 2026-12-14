@@ -71,6 +71,7 @@ GAZE_MS = 150  # the blend of a look whose only change is the gaze
 GAZE_STATES = frozenset({"idle", "listening", "speaking"})
 
 Offset = tuple[int, int]
+Composed = tuple[Look, Offset | None, Look]  # (base, offset applied or None, look shown)
 
 CallLater = Callable[[float, Callable[[], None]], Any]  # thread-safe; the result is unused
 
@@ -149,9 +150,10 @@ class LookDriver:
         self._state = "idle"
         self._emotion: str | None = None
         self._robot = False  # a robot that takes looks is attached
-        # (asleep, look, _delivered then) in a robot's welcome. Trusted at on_robot only
-        # if nothing was delivered since: else the old robot got a newer look meanwhile.
-        self._welcomed: tuple[Look, Look, int] | None = None
+        # (asleep, look, _delivered then, the look's composition) in a robot's welcome.
+        # Trusted at on_robot only if nothing was delivered since: else the old robot got
+        # a newer look meanwhile.
+        self._welcomed: tuple[Look, Look, int, Composed] | None = None
         self._delivered = 0  # looks and sleep_looks delivered, ever
         self._sent: Look | None = None  # the last look the robot was sent
         self._sleep_sent: Look | None = None  # ...and the last asleep look
@@ -176,7 +178,7 @@ class LookDriver:
         self._last_gaze = -math.inf
         # (base, offset, look) of the last real look shown: the look's ms is GAZE_MS when
         # only the offset changed since.
-        self._last_real: tuple[Look, Offset | None, Look] | None = None
+        self._last_real: Composed | None = None
         # The callback first, then the read: a save in between is still followed.
         store.on_change.append(self._on_store_change)
         self._lib = store.current()
@@ -209,9 +211,10 @@ class LookDriver:
             welcomed, self._welcomed = self._welcomed, None
             self._robot = bool(connected and looks)
             if self._robot and welcomed is not None and welcomed[2] == self._delivered:
-                self._sleep_sent, self._sent, _ = welcomed
-            else:  # unknown: send both again
+                self._sleep_sent, self._sent, _, self._last_real = welcomed
+            else:  # unknown: send both again, with the look's own blend
                 self._sleep_sent = self._sent = None
+                self._last_real = None
             if self._preview is not None:
                 self._end_preview()
             else:
@@ -222,8 +225,10 @@ class LookDriver:
         """(the asleep look, the look to show now) for a robot's welcome: create_app's
         `looks` hook. The next on_robot(True, ...) counts them as sent."""
         with self._lock:
-            asleep, look = self._asleep(), self._real()
-            self._welcomed = (asleep, look, self._delivered)
+            # A new robot shows nothing of ours yet: the look's own blend, not GAZE_MS.
+            composed = self._compose(fresh=True)
+            asleep, look = self._asleep(), composed[2]
+            self._welcomed = (asleep, look, self._delivered, composed)
             return asleep, look
 
     @_never_raises()
@@ -379,6 +384,7 @@ class LookDriver:
         self._session += 1
         self._preview = self._waiting = None
         self._flush_due = False
+        self._last_real = None  # the preview was shown: the real look's own blend
         self._refresh()
 
     def _asleep(self) -> Look:
@@ -403,8 +409,10 @@ class LookDriver:
     def _real(self) -> Look:
         return self._compose()[2]
 
-    def _compose(self) -> tuple[Look, Offset | None, Look]:
-        """(the base look, the offset applied to it or None, the look to show)."""
+    def _compose(self, *, fresh: bool = False) -> Composed:
+        """(the base look, the offset applied to it or None, the look to show). The look
+        blends over GAZE_MS when only the offset changed since the last real look shown,
+        unless `fresh` (nothing of ours is shown yet)."""
         # Always online: the driver only sends to a linked robot, and a robot with no link
         # shows its own asleep look (the saved sleep_look). The page shows CARL's look
         # whether a robot is connected or not, since CARL also runs on the PC alone.
@@ -414,7 +422,7 @@ class LookDriver:
         offset = self._offset if self._follow and self._offset != (0, 0) else None
         if base.kind != SHAPE or self._state not in GAZE_STATES:
             offset = None
-        last = self._last_real
+        last = None if fresh else self._last_real
         if last is not None and last[0] == base and last[1] == offset:
             return last  # nothing changed: the very look shown
         look = base if offset is None else _gazed(base, offset)
@@ -479,10 +487,12 @@ class LookDriver:
 
 
 def _checked_gaze(gaze: Any) -> tuple[float, float] | None:
-    """(gx, gy) as finite floats, else None (no gaze)."""
-    if gaze is None:
+    """(gx, gy) as finite floats, else None (no gaze): a malformed gaze never raises, so
+    a `here` change in the same view still counts."""
+    try:
+        gx, gy = (float(g) for g in gaze)
+    except (TypeError, ValueError):
         return None
-    gx, gy = (float(g) for g in gaze)
     return (gx, gy) if math.isfinite(gx) and math.isfinite(gy) else None
 
 
