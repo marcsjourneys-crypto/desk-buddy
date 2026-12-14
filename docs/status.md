@@ -2,11 +2,12 @@
 
 Where the project stands, so work can resume after a break. Update this when a milestone moves.
 
-## 2026-12-13 — Camera (in progress: tasks 1–6 of 13 done)
+## 2026-12-13 — Camera (in progress: tasks 1–9 of 13 done)
 
 - **Plan:** `docs/plans/2026-12-13-camera.md` (design `…-camera-design.md`, probe `docs/spikes/2026-12-13-camera-probe/`). A separate ESP32-S3-CAM board (GC2145 sensor, COM11) on CARL's face: "what do you see?" (`look`) and presence (welcome back, asleep while away, the eyes follow).
-- **Done and reviewed:** 1 settings and `CAMERA_TOKEN`, 2 the `/camera` protocol, 3 the camera hub and link, 4 the face detector (YuNet on onnxruntime, now a direct dependency), 5 presence, 6 the eyes (gaze, asleep while away). 3889 server tests pass. Nothing is wired in `__main__` yet beyond the `/camera` route, so nothing changes for CARL until Task 10.
-- **Next:** Task 7 (the welcome-back line), then 8 (`look`), 9 (Live tab), 10 (wiring), 11–12 (camera firmware: the camera board on COM11), 13 (docs and the check).
+- **Done and reviewed:** 1 settings and `CAMERA_TOKEN`, 2 the `/camera` protocol, 3 the camera hub and link, 4 the face detector (YuNet on onnxruntime, now a direct dependency), 5 presence, 6 the eyes (gaze, asleep while away), 7 the welcome-back line (optional alert: skipped while CARL is busy, dropped on a key, wake, Stop or Forget or after 15 s), 8 the `look` tool (picture to Claude only, `(you took a snapshot)` in memory), 9 the Live tab thumbnail and camera chip (`GET /api/camera/snapshot/{id}`, token-gated). 4003 server tests pass.
+- **Changed 2026-12-14 after a real-face test:** the presence stream is colour (160×120 RGB565, 38.4 KB a frame), not gray: YuNet scored the user's face 0.45–0.77 in colour against 0.10–0.55 in gray (`docs/decisions.md`). The byte order (big-endian) must be confirmed on the board in Task 11.
+- **Next:** Task 10 (wiring in `__main__`: pass `camera=` to `build_status` and `create_dashboard`, the snapshot event field is `snapshot_id`), 11–12 (camera firmware: the camera board on COM11), 13 (docs, incl. the `snapshot_id` rename, and the check).
 - **Left for later (optional):** in `look_driver._checked_gaze`, also catch `ArithmeticError` and require a 2-item tuple.
 - **Not pushed.** Push only when the user asks.
 
