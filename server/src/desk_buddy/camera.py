@@ -31,6 +31,7 @@ MAX_GRAY_PER_SECOND = 10  # presence frames handed on; more are dropped
 GRAY_QUIET_SECONDS = 1.0  # a flood is logged again after this long without drops
 KEEP_SNAPSHOTS = 5  # the last snapshots, in memory only (the Live tab shows them)
 SNAPSHOT_TIMEOUT = 3.0
+MAX_PENDING = 4  # snapshots waiting at once; more are refused as busy
 
 
 class CameraError(Exception):
@@ -173,7 +174,8 @@ class CameraHub:
 
     def _publish(self) -> None:
         try:
-            self._bus.publish("camera", connected=self.connected, sensor=self.sensor)
+            # Not kept: the dashboard reads the camera's state from its status view.
+            self._bus.publish("camera", keep=False, connected=self.connected, sensor=self.sensor)
         except Exception:
             log.debug("Camera event not published", exc_info=True)
 
@@ -194,8 +196,10 @@ class CameraHub:
 
     # --- What the camera sends ---
 
-    def on_binary(self, frame: Frame) -> None:
-        """A parsed binary frame from the attached camera."""
+    def on_binary(self, link: Any, frame: Frame) -> None:
+        """A parsed binary frame from `link`; ignored unless it is the attached camera."""
+        if link is not self._link:
+            return
         if frame.kind == "gray":
             self._on_gray(frame.payload)
         elif frame.kind == "jpeg":
@@ -206,7 +210,10 @@ class CameraHub:
             self._keep(frame.id, frame.payload)
             future.set_result(frame.payload)
 
-    def on_snapshot_failed(self, id_: int) -> None:
+    def on_snapshot_failed(self, link: Any, id_: int) -> None:
+        """snapshot_failed {id} from `link`; ignored unless it is the attached camera."""
+        if link is not self._link:
+            return
         future = self._pending.pop(id_, None)
         if future is not None and not future.done():
             future.set_exception(CameraTimeout("the camera's capture failed"))
@@ -234,8 +241,10 @@ class CameraHub:
         """Ask the camera for one JPEG. Raises CameraUnavailable with no camera (or if it
         goes meanwhile), CameraTimeout past `timeout` or when its capture failed."""
         link = self._link
-        if link is None:
+        if link is None or link.closed:
             raise CameraUnavailable("no camera is connected")
+        if len(self._pending) >= MAX_PENDING:
+            raise CameraUnavailable("busy")
         id_ = self._new_id()
         future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
         self._pending[id_] = future
@@ -254,8 +263,16 @@ class CameraHub:
     def snapshot_threadsafe(
         self, loop: asyncio.AbstractEventLoop, timeout: float = SNAPSHOT_TIMEOUT
     ) -> Snapshot:
-        """snapshot() from another thread (the tool thread), never from the loop itself.
-        Raises as snapshot() does; a loop that doesn't answer is a CameraTimeout."""
+        """snapshot() from another thread (the tool thread). Raises as snapshot() does;
+        a loop that doesn't answer within timeout + 1 seconds (busy, or stopped but not
+        closed) is a CameraTimeout, and a closed one CameraUnavailable. Called on `loop`
+        itself it would block that loop for good: RuntimeError."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise RuntimeError("snapshot_threadsafe called on the hub's own event loop")
         coro = self.snapshot(timeout)
         try:
             future = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -275,7 +292,7 @@ class CameraHub:
         return self._kept.get(id_)
 
     def _new_id(self) -> int:
-        """1..65535, wrapping, skipping ids still waiting."""
+        """1..65535, wrapping, skipping ids still waiting (at most MAX_PENDING)."""
         while True:
             id_ = self._next_id
             self._next_id = id_ % MAX_ID + 1

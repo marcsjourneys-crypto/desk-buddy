@@ -446,13 +446,13 @@ async def _camera_receive_loop(
             if picture is None:
                 bad_messages.warning("Ignored a bad frame from the camera (%d bytes)", len(data))
             else:
-                hub.on_binary(picture)
+                hub.on_binary(link, picture)
             continue
         message = camera_protocol.parse_text(frame.get("text") or "")
         if message is None:
             bad_messages.warning("Ignored a bad message from the camera")
         else:
-            hub.on_snapshot_failed(message[1])
+            hub.on_snapshot_failed(link, message[1])
 
 
 async def _receive_loop(

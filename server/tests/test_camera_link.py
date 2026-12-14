@@ -12,15 +12,18 @@ import pytest
 from desk_buddy.camera import (
     KEEP_SNAPSHOTS,
     MAX_GRAY_PER_SECOND,
+    MAX_PENDING,
     CameraHub,
+    CameraLink,
     CameraTimeout,
     CameraUnavailable,
     Snapshot,
 )
+from desk_buddy.camera import MAX_OUTBOX as CAMERA_OUTBOX
 from desk_buddy.events import EventBus
 from desk_buddy.fake_camera import FakeCamera
 from desk_buddy.fake_robot import FakeRobot
-from desk_buddy.link.camera_protocol import GRAY_BYTES, MAX_ID, Frame
+from desk_buddy.link.camera_protocol import GRAY_BYTES, MAX_ID, CameraHello, Frame
 from desk_buddy.link.switch import DeviceSwitch
 from desk_buddy.server import (
     CLOSE_BAD_TOKEN,
@@ -69,6 +72,7 @@ class FakeLink:
     def __init__(self, sensor="fake"):
         self.sensor = sensor
         self.sent = []
+        self.closed = False
 
     def send(self, text):
         self.sent.append(json.loads(text))
@@ -131,8 +135,7 @@ def test_a_good_hello_gets_welcome_then_stream_and_set_stream_reaches_it():
             assert await camera.recv() == {"type": "config", "flip": True, "rotate": False}
             await camera.close()
             await until(lambda: not hub.connected)
-        cameras = [(e["connected"], e["sensor"]) for e in bus.recent() if e["type"] == "camera"]
-        assert cameras == [(True, "fake"), (False, "")]
+        assert [e for e in bus.recent() if e["type"] == "camera"] == []  # keep=False
 
     asyncio.run(run())
 
@@ -381,20 +384,21 @@ def test_gray_frames_are_limited_to_ten_a_second(caplog):
     clock = Clock()
     got = []
     hub = CameraHub(clock=clock, on_frame=lambda pixels, now: got.append(now))
-    hub.attach(FakeLink())
-    hub.on_binary(gray())
+    link = FakeLink()
+    hub.attach(link)
+    hub.on_binary(link, gray())
     assert got == []  # not streaming
     hub.set_stream(True)
     for _ in range(MAX_GRAY_PER_SECOND + 1):
-        hub.on_binary(gray())
+        hub.on_binary(link, gray())
     assert len(got) == MAX_GRAY_PER_SECOND
     assert "Camera frame flood: dropping" in caplog.text
     clock.now += 1.0
-    hub.on_binary(gray())
+    hub.on_binary(link, gray())
     assert len(got) == MAX_GRAY_PER_SECOND + 1
     hub.set_stream(False)
     clock.now += 1.0
-    hub.on_binary(gray())
+    hub.on_binary(link, gray())
     assert len(got) == MAX_GRAY_PER_SECOND + 1
 
 
@@ -403,8 +407,10 @@ def test_a_failing_frame_hook_never_raises():
         raise RuntimeError("boom")
 
     hub = CameraHub(on_frame=boom)
+    link = FakeLink()
+    hub.attach(link)
     hub.set_stream(True)
-    hub.on_binary(gray())  # logged, not raised
+    hub.on_binary(link, gray())  # logged, not raised
 
 
 def test_no_camera_is_unavailable():
@@ -421,7 +427,7 @@ async def answer(hub, link, data=JPEG):
     await asyncio.sleep(0)
     request = link.sent[-1]
     assert request["type"] == "snapshot"
-    hub.on_binary(jpeg(request["id"], data))
+    hub.on_binary(link, jpeg(request["id"], data))
     return await task
 
 
@@ -430,7 +436,7 @@ def test_a_jpeg_nobody_asked_for_is_dropped_and_the_last_five_are_kept():
         hub = CameraHub()
         link = FakeLink()
         hub.attach(link)
-        hub.on_binary(jpeg(7))
+        hub.on_binary(link, jpeg(7))
         assert hub.get(7) is None
         shots = [await answer(hub, link, JPEG + bytes([n])) for n in range(KEEP_SNAPSHOTS + 2)]
         assert [s.id for s in shots] == list(range(1, KEEP_SNAPSHOTS + 3))
@@ -492,3 +498,128 @@ def test_on_frame_runs_on_the_loop_thread():
             await camera.close()
 
     asyncio.run(run())
+
+
+# --- Hardening ---
+
+
+class FakeWs:
+    def __init__(self):
+        self.closed_with = None
+
+    async def send_text(self, text):
+        pass
+
+    async def close(self, code=1000):
+        self.closed_with = code
+
+
+def test_frames_from_a_link_that_isnt_attached_are_ignored():
+    async def run():
+        got = []
+        hub = CameraHub(on_frame=lambda pixels, now: got.append(pixels))
+        old, new = FakeLink("old"), FakeLink("new")
+        hub.attach(new)
+        hub.set_stream(True)
+        hub.on_binary(old, gray())
+        assert got == []
+        task = asyncio.create_task(hub.snapshot(timeout=1))
+        await asyncio.sleep(0)
+        id_ = new.sent[-1]["id"]
+        hub.on_snapshot_failed(old, id_)  # ignored
+        hub.on_binary(old, jpeg(id_))  # ignored
+        assert not task.done()
+        hub.on_binary(new, jpeg(id_))
+        assert (await task).id == id_
+
+    asyncio.run(run())
+
+
+def test_a_closed_link_is_unavailable():
+    async def run():
+        hub = CameraHub()
+        link = FakeLink()
+        link.closed = True
+        hub.attach(link)
+        with pytest.raises(CameraUnavailable):
+            await hub.snapshot()
+
+    asyncio.run(run())
+
+
+def test_at_most_four_snapshots_wait_at_once():
+    async def run():
+        hub = CameraHub()
+        hub.attach(FakeLink())
+        tasks = [asyncio.create_task(hub.snapshot(timeout=1)) for _ in range(MAX_PENDING)]
+        await asyncio.sleep(0)
+        with pytest.raises(CameraUnavailable, match="busy"):
+            await hub.snapshot(timeout=1)
+        hub.detach(hub._link)
+        for task in tasks:
+            with pytest.raises(CameraUnavailable):
+                await task
+
+    asyncio.run(run())
+
+
+def test_outbox_overflow_closes_the_link_and_fails_the_waiting_snapshot():
+    async def run():
+        hub = CameraHub()
+        ws = FakeWs()
+        link = CameraLink(ws, asyncio.get_running_loop(), CameraHello("t"))
+        hub.attach(link)  # welcome and stream: two queued, no sender running
+        task = asyncio.create_task(hub.snapshot(timeout=5))
+        for _ in range(CAMERA_OUTBOX):
+            link.send('{"type": "stream", "on": false}')
+        await until(lambda: ws.closed_with is not None)
+        assert ws.closed_with == 1011 and link.closed
+        assert hub.detach(link)  # as the route does once the link closes
+        with pytest.raises(CameraUnavailable):
+            await task
+
+    asyncio.run(run())
+
+
+def test_snapshot_threadsafe_on_the_hubs_own_loop_is_refused():
+    async def run():
+        hub = CameraHub()
+        with pytest.raises(RuntimeError):
+            hub.snapshot_threadsafe(asyncio.get_running_loop())
+
+    asyncio.run(run())
+
+
+def test_snapshot_threadsafe_when_the_loop_doesnt_answer_leaves_nothing_waiting():
+    class SlowLink(FakeLink):
+        def send(self, text):
+            super().send(text)
+            if '"snapshot"' in text:
+                time.sleep(1.3)  # blocks the loop past timeout + 1
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        hub = CameraHub()
+        asyncio.run_coroutine_threadsafe(_attach(hub, SlowLink()), loop).result(2)
+        with pytest.raises(CameraTimeout):
+            hub.snapshot_threadsafe(loop, timeout=0.05)
+        # Once the loop runs again, the cancelled request cleans up after itself.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(3)
+        assert hub._pending == {}
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(2)
+        loop.close()
+
+
+async def _attach(hub, link):
+    hub.attach(link)
+
+
+def test_the_camera_event_is_not_kept():
+    bus = EventBus()
+    hub = CameraHub(bus)
+    hub.attach(FakeLink())
+    assert [e for e in bus.recent() if e["type"] == "camera"] == []
