@@ -56,7 +56,6 @@ EXTRA_SECONDS = 2.0
 # A timer alert waits until CARL is idle; one that has waited this long takes the place
 # of the next follow-up window (a chatty hands-free exchange never goes through idle).
 ALERT_MAX_WAIT = 60.0
-ALERT_EMOTION = "happy"
 # How a yes heard with no key held is labelled on the action (log and dashboard).
 _YES_VIA = {"wake": "yes after wake", "follow_up": "yes in follow-up"}
 # The wake phrase (or the end of it) at the start of a wake-started transcript.
@@ -627,6 +626,18 @@ class Orchestrator:
         except Exception:
             log.exception("Couldn't queue the alert %r", alert.text)
 
+    def welcome_back(self) -> None:
+        """The user is back after being away: say the welcome-back line (as edited on the
+        dashboard, with neutral if its emotion isn't usable now) as an alert of kind
+        "welcome", with no chime. Like any alert it waits for idle, never interrupts, isn't
+        remembered, and a key press stops it; unlike a timer's it's never put back after a
+        reset. On the event loop; never raises."""
+        try:
+            line = self._line("welcome_back")
+            self.queue_alert(Alert("welcome", line.text, chime=False, emotion=line.emotion))
+        except Exception:
+            log.exception("Couldn't queue the welcome-back line")
+
     def _start_alert(self) -> None:
         """Start the oldest waiting alert, only when idle with no turn running. Anything
         else (a key press, a wake, a reply, a canned line) goes first: the next IDLE posts
@@ -647,19 +658,20 @@ class Orchestrator:
         same speaker token, so one key press stops both."""
         alert = waiting[1]
         token = self.speaker.current_token()
-        line = Line(ALERT_EMOTION, alert.text)
+        line = Line(alert.emotion, alert.text)
+        chime = self._chime if alert.chime else b""
         synth = asyncio.ensure_future(asyncio.to_thread(self.synthesizer.synthesize, line.text))
         finished = False
         try:
             # The emotion first, so the look driver works out "speaking" once, from it.
             self._emit_emotion(line.emotion)
             self._set_state(State.SPEAKING)
-            if self._chime:
-                await asyncio.to_thread(self.speaker.play, self._chime, token)
+            if chime:
+                await asyncio.to_thread(self.speaker.play, chime, token)
             try:
                 pcm: bytes | None = await synth
             except Exception as exc:
-                if self._chime:
+                if chime:
                     log.warning(
                         "Couldn't say the %s alert %r (the chime only): %s",
                         alert.kind,
@@ -699,6 +711,9 @@ class Orchestrator:
         finished: put it back at the front, with its first queue time, to play at the
         next idle. Only once per alert, and not if a newer one of its kind waits."""
         queued_at, alert, put_back = waiting
+        if alert.kind == "welcome":
+            log.info("Alert dropped (cut off by a reset; a welcome is never put back)")
+            return
         if put_back:
             log.info("Alert dropped (cut off by a reset again): %s", alert.text)
             return

@@ -572,6 +572,7 @@
     error: "Error (no reply possible)",
     refusal: "Refusal",
     forget: "Fresh start (after “forget that”)",
+    welcome_back: "Welcome back (after you've been away)",
   };
   const ABOUT_LABELS = {
     name: "Name",

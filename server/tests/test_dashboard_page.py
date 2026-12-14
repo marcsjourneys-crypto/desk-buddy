@@ -841,3 +841,13 @@ def test_a_settled_tween_returns_its_target_and_still_frames_are_skipped():
     assert "if (this._duration <= 0) return this._to;" in at
     frame = EYES.split("    frame(now) {", 1)[1]
     assert "if (still && this._quiet && !this._dirty) return;" in frame
+
+
+def test_every_canned_line_has_a_label():
+    from desk_buddy.brain.personality import LINE_NAMES
+
+    start = JS.index("const LINE_LABELS = {")
+    labels = JS[start : JS.index("};", start)]
+    for name in LINE_NAMES:
+        assert re.search(rf"\n\s+{name}: \"", labels), name
+    assert 'welcome_back: "Welcome back (after you\'ve been away)"' in labels

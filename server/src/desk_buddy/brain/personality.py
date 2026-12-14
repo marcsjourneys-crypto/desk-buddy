@@ -39,6 +39,7 @@ GREETING = Line("happy", "Don't panic. CARL is online.")  # at startup and robot
 FAREWELL = Line("happy", "So long, and thanks for all the fish.")  # on shutdown
 PONDERING = Line("thinking", "Contemplating life, the universe, and everything.")  # slow reply
 TASK_DONE = Line("happy", "Another mystery of the universe solved.")  # sometimes, after a tool
+WELCOME_BACK = Line("happy", "Welcome back.")  # the user is back after being away
 
 DEFAULT_LINES: Mapping[str, Line] = MappingProxyType(
     {
@@ -49,6 +50,7 @@ DEFAULT_LINES: Mapping[str, Line] = MappingProxyType(
         "error": ERROR_LINE,
         "refusal": REFUSAL_LINE,
         "forget": FORGET_LINE,
+        "welcome_back": WELCOME_BACK,
     }
 )
 LINE_NAMES = tuple(DEFAULT_LINES)

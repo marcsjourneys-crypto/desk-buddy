@@ -57,10 +57,18 @@ WORK, SHORT, LONG = "work", "short", "long"
 CallLater = Callable[[float, Callable[[], None]], Any]
 
 
+ALERT_EMOTION = "happy"
+
+
 @dataclass(frozen=True)
 class Alert:
-    kind: str  # "timer" or "pomodoro"
+    """A line the voice loop plays once CARL is idle (Orchestrator.queue_alert): by
+    default the chime first, and shown as happy."""
+
+    kind: str  # "timer", "pomodoro" or "welcome"
     text: str
+    chime: bool = True
+    emotion: str = ALERT_EMOTION
 
 
 @dataclass(frozen=True)

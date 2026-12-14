@@ -49,6 +49,7 @@ def test_defaults_without_a_file(store):
             "error",
             "refusal",
             "forget",
+            "welcome_back",
         }
     )
 
@@ -497,3 +498,15 @@ def test_create_chat_builds_the_prompt_with_the_hints_of_each_request():
     assert "[smug] wry." in chat._plain_system()
     hints[0] = [("neutral", "")]
     assert "[smug]" not in chat._system()
+
+
+def test_the_welcome_back_line_is_edited_and_saved_like_the_others(store, tmp_path):
+    assert store.current().line("welcome_back") == ("happy", "Welcome back.")
+    p, errors = store.update(
+        {"lines": {"welcome_back": {"text": "Oh, there you are.", "emotion": "surprised"}}}
+    )
+    assert errors == {}
+    assert p.line("welcome_back") == ("surprised", "Oh, there you are.")
+    again = PersonalityStore(tmp_path / "app" / "personality.json")
+    assert again.current().line("welcome_back") == ("surprised", "Oh, there you are.")
+    assert store.reset("welcome_back").line("welcome_back") == DEFAULT_LINES["welcome_back"]

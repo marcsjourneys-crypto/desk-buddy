@@ -14,6 +14,7 @@ from desk_buddy.brain.personality import (
     TASK_DONE,
     THINK_HARDER_TEXT,
     TIMERS_TEXT,
+    WELCOME_BACK,
     system_prompt,
 )
 
@@ -83,6 +84,7 @@ def test_signature_lines():
     assert FAREWELL == ("happy", "So long, and thanks for all the fish.")
     assert PONDERING == ("thinking", "Contemplating life, the universe, and everything.")
     assert TASK_DONE == ("happy", "Another mystery of the universe solved.")
+    assert WELCOME_BACK == ("happy", "Welcome back.")
 
 
 def test_error_line_is_on_the_other_side_of_the_galaxy():

@@ -9,8 +9,8 @@ from test_loop import ONE_SECOND, FakeChat, FakeClock, FakeMic, FakeSpeaker, Fak
 
 import desk_buddy.loop as loop_module
 from desk_buddy.brain.personality import GREETING
-from desk_buddy.loop import ALERT_EMOTION, ALERT_MAX_WAIT, HandsFree, State
-from desk_buddy.timers import Alert
+from desk_buddy.loop import ALERT_MAX_WAIT, HandsFree, State
+from desk_buddy.timers import ALERT_EMOTION, Alert
 from desk_buddy.tools.confirm import Confirmations, PendingAction
 from desk_buddy.vad import Event
 
@@ -596,3 +596,128 @@ def test_queue_alert_never_raises(monkeypatch):
     monkeypatch.setattr(orch, "_post", broken)
     orch.queue_alert(PASTA)  # logged, not raised
     assert loop_module.ALERT_MAX_WAIT == ALERT_MAX_WAIT
+
+
+# --- The welcome-back line: an alert with no chime and its own emotion ---
+
+WELCOME = "Welcome back."
+
+
+def test_alerts_chime_and_are_happy_by_default():
+    assert PASTA.chime is True and PASTA.emotion == ALERT_EMOTION == "happy"
+    assert Alert("welcome", "Hi.", chime=False, emotion="curious").emotion == "curious"
+
+
+def test_welcome_back_plays_with_no_chime_and_the_lines_emotion():
+    orch, parts, states = rig()
+
+    async def scenario():
+        orch.welcome_back()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [WELCOME]
+    assert parts["emotions"] == ["happy"]
+    assert parts["bus"].of("line") == [{"text": WELCOME, "emotion": "happy", "alert": "welcome"}]
+    assert states == [State.SPEAKING, State.IDLE]
+    assert parts["conversation"].messages() == []
+
+
+def test_welcome_back_uses_the_edited_line():
+    from desk_buddy.brain.personality import DEFAULT_LINES, Line, Personality
+
+    lines = dict(DEFAULT_LINES, welcome_back=Line("curious", "Oh, hello again."))
+    orch, parts, _ = rig(personality=lambda: Personality(lines=lines))
+
+    async def scenario():
+        orch.welcome_back()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["Oh, hello again."]
+    assert parts["emotions"] == ["curious"]
+
+
+def test_welcome_back_with_an_emotion_no_longer_usable_is_neutral(tmp_path):
+    from desk_buddy.brain.emotion import EMOTIONS
+    from desk_buddy.personality_store import PersonalityStore
+
+    path = tmp_path / "personality.json"
+    path.write_text(
+        '{"lines": {"welcome_back": {"text": "Hey there.", "emotion": "giddy"}}}',
+        encoding="utf-8",
+    )
+    store = PersonalityStore(path, names=lambda: EMOTIONS)
+    orch, parts, _ = rig(personality=store.current)
+
+    async def scenario():
+        orch.welcome_back()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == ["Hey there."]
+    assert parts["emotions"] == ["neutral"]
+
+
+def test_welcome_back_waits_while_the_key_is_held():
+    orch, parts, _ = rig()
+
+    async def scenario():
+        await orch.handle("down")
+        orch.welcome_back()
+        await settle(orch)
+        assert parts["speaker"].played == []
+        await orch.handle("up")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == [*REPLY, WELCOME]
+    assert WELCOME not in str(parts["conversation"].messages())
+
+
+def test_a_key_press_stops_welcome_back():
+    speaker = FakeSpeaker(block=True)
+    orch, parts, _ = rig(speaker=speaker)
+
+    async def scenario():
+        orch.welcome_back()
+        assert await asyncio.to_thread(speaker.started.wait, 2)
+        await orch.handle("down")
+        assert speaker.stops == 1
+        await orch.handle("up")
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert speaker.played == [WELCOME, *REPLY]
+
+
+def test_welcome_back_is_never_put_back_after_a_reset():
+    synth = GatedSynth(WELCOME)
+    orch, parts, states = rig(synthesizer=synth)
+
+    async def scenario():
+        orch.welcome_back()
+        assert await asyncio.to_thread(synth.started.wait, 2)
+        await orch.handle("reset")  # a robot connected
+        synth.release.set()
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert parts["speaker"].played == []
+    assert orch._alerts == [] and states[-1] is State.IDLE
+
+
+def test_a_timer_alert_is_still_put_back_beside_a_dropped_welcome():
+    speaker = FakeSpeaker(block=True)
+    orch, parts, _ = rig(speaker=speaker)
+
+    async def scenario():
+        orch.queue_alert(PASTA)
+        assert await asyncio.to_thread(speaker.started.wait, 2)
+        orch.welcome_back()  # waits behind it
+        await orch.handle("reset")
+        assert [a.kind for _, a, *_ in orch._alerts] == ["timer", "welcome"]
+        await settle(orch)
+
+    asyncio.run(scenario())
+    assert speaker.played == ["CHIME", "CHIME", PASTA.text, WELCOME]
