@@ -16,9 +16,10 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, WebSocket
 
+from desk_buddy.camera import CameraHub, CameraLink
 from desk_buddy.events import NULL_BUS
 from desk_buddy.expressions import Look, Pose
-from desk_buddy.link import protocol
+from desk_buddy.link import camera_protocol, protocol
 from desk_buddy.link.protocol import ProtocolError
 from desk_buddy.link.robot import RobotLink
 from desk_buddy.link.switch import DeviceSwitch
@@ -164,6 +165,8 @@ def create_app(
     looks: Callable[[], tuple[Look, Look]] | None = None,
     poses: Callable[[], tuple[Pose, Pose | None]] | None = None,
     on_robot: Callable[[bool, bool, bool, bool], None] | None = None,
+    camera_token: str = "",
+    camera: CameraHub | None = None,
 ) -> FastAPI:
     """on_connect runs on the event loop each time a robot is attached (CARL greets it).
     Connects and disconnects are published on `bus` for the dashboard.
@@ -183,35 +186,43 @@ def create_app(
     whether the robot announced looks, poses and chest) right after it is attached, with no
     await since its welcome, so what it sends is queued right after `state`; (False, False,
     False, False) only when the link that goes was still the attached one, so a replaced
-    link's teardown never clears its successor."""
+    link's teardown never clears its successor.
+
+    `/camera` takes the camera board (camera_token, same hardening and close codes as
+    `/robot`, sharing its throttle and half-open cap) and hands it to `camera`, the hub.
+    An empty camera_token or no hub refuses every camera with 4001; an empty `token`
+    likewise refuses every robot."""
     app = FastAPI(title="Desk Buddy", docs_url=None, redoc_url=None, openapi_url=None)
     expected = token.encode()
+    camera_expected = camera_token.encode() if camera is not None else b""
     throttle = _AuthThrottle(clock)
     pending: dict[str, int] = {}  # connections waiting for their hello, per client IP
 
-    def failed(ip: str) -> None:
+    def failed(ip: str, who: str = "Robot") -> None:
         if throttle.failed(ip):
-            log.warning("Robot refused: %s blocked after repeated bad tokens", ip)
+            log.warning("%s refused: %s blocked after repeated bad tokens", who, ip)
 
-    @app.websocket("/robot")
-    async def robot(ws: WebSocket) -> None:
+    async def admit(ws: WebSocket, who: str, parse: Callable[[str], Any]) -> tuple[str, Any]:
+        """The steps both routes share before the token check: a blocked IP (4001), the
+        half-open cap (4002), and the hello within hello_timeout (4002, counted as a
+        failure). Returns (ip, hello), or (ip, None) once the socket has been closed."""
         ip = ws.client.host if ws.client else "unknown"
         if throttle.blocked(ip):
             await ws.accept()
             await _close(ws, CLOSE_BAD_TOKEN)
-            return
+            return ip, None
         if sum(pending.values()) >= MAX_PENDING_HELLOS or pending.get(ip, 0) >= (
             MAX_PENDING_PER_IP
         ):
             await ws.accept()
             await _close(ws, CLOSE_NO_HELLO)
-            log.warning("Robot refused: too many pending connections from %s", ip)
-            return
+            log.warning("%s refused: too many pending connections from %s", who, ip)
+            return ip, None
         # Counted from before accept(), so a client that sees the handshake is counted.
         pending[ip] = pending.get(ip, 0) + 1
         try:
             await ws.accept()
-            hello = await _read_hello(ws, hello_timeout)
+            hello = await _read_hello(ws, hello_timeout, parse)
         finally:
             pending[ip] -= 1
             if not pending[ip]:
@@ -220,16 +231,28 @@ def create_app(
             # A missing or malformed hello counts as a failure too, so a host that keeps
             # sockets open without authenticating gets blocked.
             await _close(ws, CLOSE_NO_HELLO)
-            log.warning("Robot refused: no hello within %.0f s", hello_timeout)
-            failed(ip)
-            return
-        # Bytes, so a non-ASCII token can't make compare_digest raise TypeError.
-        if not expected or not hmac.compare_digest(hello.data["token"].encode(), expected):
+            log.warning("%s refused: no hello within %.0f s", who, hello_timeout)
+            failed(ip, who)
+        return ip, hello
+
+    async def token_ok(ws: WebSocket, ip: str, who: str, given: str, wanted: bytes) -> bool:
+        """An empty expected token refuses everyone (4001). Bytes, so a non-ASCII token
+        can't make compare_digest raise TypeError. Never logs either token."""
+        if not wanted or not hmac.compare_digest(given.encode(), wanted):
             await _close(ws, CLOSE_BAD_TOKEN)
-            log.warning("Robot refused: bad token")
-            failed(ip)
-            return
+            log.warning("%s refused: bad token", who)
+            failed(ip, who)
+            return False
         throttle.succeeded(ip)
+        return True
+
+    @app.websocket("/robot")
+    async def robot(ws: WebSocket) -> None:
+        ip, hello = await admit(ws, "Robot", _parse_robot_hello)
+        if hello is None:
+            return
+        if not await token_ok(ws, ip, "Robot", hello.data["token"], expected):
+            return
         link = RobotLink(
             ws,
             asyncio.get_running_loop(),
@@ -278,6 +301,38 @@ def create_app(
                     log.info("Robot disconnected")
                     bus.publish("robot", connected=False, fw_version=link.fw_version)
                     events.put_nowait("reset")
+
+    @app.websocket("/camera")
+    async def camera_route(ws: WebSocket) -> None:
+        ip, hello = await admit(ws, "Camera", camera_protocol.parse_hello)
+        if hello is None:
+            return
+        if not await token_ok(ws, ip, "Camera", hello.token, camera_expected):
+            return
+        assert camera is not None  # camera_expected is empty without a hub
+        link = CameraLink(ws, asyncio.get_running_loop(), hello)
+        old = camera.attach(link)  # queues welcome and stream first
+        sender = asyncio.create_task(link.run_sender())
+        try:
+            if old is not None:
+                log.info("New camera connection replaces the old one")
+                await old.close(CLOSE_REPLACED)
+            log.info(
+                "Camera connected (firmware %r, sensor %r)",
+                link.fw_version or "unknown",
+                link.sensor or "unknown",
+            )
+            await _camera_receive_loop(
+                ws, link, camera, _BurstLog(clock, BAD_MESSAGE_QUIET_SECONDS)
+            )
+        finally:
+            try:
+                await link.close()
+                await sender
+            finally:
+                sender.cancel()
+                if camera.detach(link):
+                    log.info("Camera disconnected")
 
     return app
 
@@ -350,7 +405,19 @@ async def _close(ws: WebSocket, code: int) -> None:
         await ws.close(code=code)
 
 
-async def _read_hello(ws: WebSocket, timeout: float) -> protocol.Message | None:
+def _parse_robot_hello(text: str) -> protocol.Message | None:
+    try:
+        msg = protocol.parse(text)
+    except ProtocolError:
+        return None
+    return msg if msg.type == "hello" else None
+
+
+async def _read_hello(
+    ws: WebSocket, timeout: float, parse: Callable[[str], Any] = _parse_robot_hello
+) -> Any:
+    """The first frame, parsed by `parse` (None for a bad one), or None: no text frame
+    within `timeout`."""
     try:
         async with asyncio.timeout(timeout):
             frame = await ws.receive()
@@ -359,11 +426,33 @@ async def _read_hello(ws: WebSocket, timeout: float) -> protocol.Message | None:
     text = frame.get("text")
     if text is None:
         return None
-    try:
-        msg = protocol.parse(text)
-    except ProtocolError:
-        return None
-    return msg if msg.type == "hello" else None
+    return parse(text)
+
+
+async def _camera_receive_loop(
+    ws: WebSocket, link: CameraLink, hub: CameraHub, bad_messages: _BurstLog
+) -> None:
+    """Binary frames are pictures, text frames only snapshot_failed; anything else is
+    logged once per burst and ignored."""
+    while not link.closed:
+        try:
+            frame = await ws.receive()
+        except Exception:  # socket closed under us (e.g. replaced)
+            return
+        if frame["type"] == "websocket.disconnect" or link.closed:
+            return  # a replaced link must not hand on stale frames
+        if (data := frame.get("bytes")) is not None:
+            picture = camera_protocol.parse_frame(data)
+            if picture is None:
+                bad_messages.warning("Ignored a bad frame from the camera (%d bytes)", len(data))
+            else:
+                hub.on_binary(picture)
+            continue
+        message = camera_protocol.parse_text(frame.get("text") or "")
+        if message is None:
+            bad_messages.warning("Ignored a bad message from the camera")
+        else:
+            hub.on_snapshot_failed(message[1])
 
 
 async def _receive_loop(

@@ -20,6 +20,7 @@ from desk_buddy.audio import AudioDeviceError, Microphone, Speaker, check_audio_
 from desk_buddy.brain.memory import Conversation
 from desk_buddy.brain.personality import DEFAULT_HINTS, Personality
 from desk_buddy.brain.smart import SmartRouter
+from desk_buddy.camera import CameraHub
 from desk_buddy.chest_driver import ChestDriver
 from desk_buddy.config import (
     ConfigError,
@@ -239,9 +240,10 @@ async def _run(settings: Settings) -> None:
 
         # The key's handler, shared with the dashboard's Talk button.
         on_key = key_handler(switch, events)
-        if settings.robot_token:
-            # The wake word's end-of-speech detector: loaded now, off the event loop.
-            await asyncio.to_thread(_load_vad)
+        if settings.robot_token or settings.camera_token:
+            if settings.robot_token:
+                # The wake word's end-of-speech detector: loaded now, off the event loop.
+                await asyncio.to_thread(_load_vad)
             app = create_app(
                 token=settings.robot_token,
                 switch=switch,
@@ -257,6 +259,9 @@ async def _run(settings: Settings) -> None:
                 looks=look_driver.welcome_looks,
                 poses=pose_driver.welcome_poses,
                 on_robot=on_robot,
+                # The camera board's route (its other wiring comes with presence).
+                camera_token=settings.camera_token,
+                camera=CameraHub(bus),
             )
             try:
                 server = await start_server(app, settings.server_host, settings.server_port)
@@ -265,7 +270,9 @@ async def _run(settings: Settings) -> None:
             stack.push_async_callback(server.stop)
             port = settings.server_port
             ip = lan_ip() if settings.server_host in WILDCARD_HOSTS else None
-            if ip is not None:
+            if not settings.robot_token:
+                log.info("Robot link: off (no ROBOT_TOKEN)")
+            elif ip is not None:
                 log.info(
                     "Robot link: on (ws://%s:%d/robot — set the robot with: server %s:%d)",
                     ip,
@@ -275,8 +282,13 @@ async def _run(settings: Settings) -> None:
                 )
             else:
                 log.info("Robot link: on (ws://%s:%d/robot)", settings.server_host, port)
+            if settings.camera_token:
+                log.info("Camera link: on (ws://%s:%d/camera)", ip or settings.server_host, port)
+            else:
+                log.info("Camera link: off (no CAMERA_TOKEN)")
         else:
             log.info("Robot link: off (no ROBOT_TOKEN)")
+            log.info("Camera link: off (no CAMERA_TOKEN)")
 
         voice = "sapi" if settings.tts_engine == "sapi" else f"piper {settings.tts_voice}"
         # One skill setup at a time: the Apps tab's approvals and the builder's Install.

@@ -8,6 +8,7 @@ import pytest
 
 import desk_buddy.__main__ as entry
 from desk_buddy.audio import AudioDeviceError
+from desk_buddy.camera import CameraHub
 from desk_buddy.config import Settings
 from desk_buddy.link.switch import DeviceSwitch, SwitchedMic, SwitchedPlayer
 from desk_buddy.server import ServerStartError
@@ -309,6 +310,26 @@ def test_robot_link_off_without_token(fakes, calls, caplog):
     assert entry.main() == 0
     assert not [c for c in calls if isinstance(c, tuple) and c[0] == "start_server"]
     assert "Robot link: off (no ROBOT_TOKEN)" in caplog.text
+    assert "Camera link: off (no CAMERA_TOKEN)" in caplog.text
+
+
+def test_the_server_starts_with_only_a_camera_token(monkeypatch, fakes, calls, caplog):
+    caplog.set_level(logging.DEBUG)
+    camera_token = "c" * 20
+    monkeypatch.setattr(
+        entry, "load_settings", lambda: Settings(anthropic_api_key="k", camera_token=camera_token)
+    )
+
+    assert entry.main() == 0
+
+    assert ("start_server", "app", "127.0.0.1", 8765) in calls
+    (app_kwargs,) = [c[1] for c in calls if isinstance(c, tuple) and c[0] == "create_app"]
+    assert app_kwargs["token"] == ""  # /robot refuses every robot
+    assert app_kwargs["camera_token"] == camera_token
+    assert isinstance(app_kwargs["camera"], CameraHub)
+    assert "Robot link: off (no ROBOT_TOKEN)" in caplog.text
+    assert "Camera link: on (ws://127.0.0.1:8765/camera)" in caplog.text
+    assert camera_token not in caplog.text
 
 
 def test_robot_link_on_with_token(monkeypatch, fakes, calls, caplog):
@@ -340,6 +361,8 @@ def test_robot_link_on_with_token(monkeypatch, fakes, calls, caplog):
     app_kwargs["on_connect"]()
     assert list(events._queue)[-1] == "greet"
     assert "Robot link: on (ws://127.0.0.1:8765/robot)" in caplog.text
+    assert "Camera link: off (no CAMERA_TOKEN)" in caplog.text
+    assert app_kwargs["camera_token"] == ""
     assert TOKEN not in caplog.text
 
 
