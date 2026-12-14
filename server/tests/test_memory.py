@@ -1,9 +1,11 @@
 import pytest
 
 from desk_buddy.brain.memory import (
+    CUT_OFF_NOTE_START,
     INTERRUPTED_NOTE,
     MAX_NOTE_QUERY,
     SEARCH_NOTE_START,
+    SNAPSHOT_NOTE,
     Conversation,
     is_forget_command,
 )
@@ -174,3 +176,66 @@ def test_forget_clears_pending_interruption_note():
     c.add("q1", "A.", interrupted=True)
     c.forget()
     assert c.user_message("q2") == "q2"
+
+
+# --- Pictures (the camera's look): never stored ---
+
+LOOK_USE = {"type": "tool_use", "id": "l1", "name": "look", "input": {}}
+B64 = "/9j/4AAQSkZJRgABAQ"
+
+
+def _picture_result():
+    return {
+        "type": "tool_result",
+        "tool_use_id": "l1",
+        "content": [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": B64},
+            },
+            {"type": "text", "text": "Here is the picture."},
+        ],
+    }
+
+
+def test_a_result_holding_a_picture_is_stored_as_the_snapshot_note():
+    conv = Conversation()
+    conv.add(
+        "what am I holding?", "[curious] A mug.", tool_rounds=[([LOOK_USE], [_picture_result()])]
+    )
+    stored = conv.messages()
+    assert stored[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "l1", "content": SNAPSHOT_NOTE}
+    ]
+    assert SNAPSHOT_NOTE == "(you took a snapshot)"
+    assert "base64" not in repr(stored) and B64 not in repr(stored)
+
+
+def test_list_content_without_a_picture_keeps_its_text():
+    result = {
+        "type": "tool_result",
+        "tool_use_id": "l1",
+        "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}],
+    }
+    conv = Conversation()
+    conv.add("hi", "[happy] Hi.", tool_rounds=[([LOOK_USE], [result])])
+    assert conv.messages()[2]["content"][0]["content"] == "one two"
+
+
+def test_a_look_cut_off_before_the_reply_is_noted_without_the_picture():
+    conv = Conversation()
+    conv.add("what is this?", None, tool_rounds=[([LOOK_USE], [_picture_result()])])
+    message = conv.user_message("hello?")
+    assert message.startswith(f"{CUT_OFF_NOTE_START} look {{}} -> {SNAPSHOT_NOTE}.)")
+    assert "base64" not in message and B64 not in message
+
+
+def test_a_look_interrupted_mid_run_is_noted_as_interrupted():
+    from desk_buddy.llm import INTERRUPTED_RESULT
+
+    interrupted = {"type": "tool_result", "tool_use_id": "l1", "content": INTERRUPTED_RESULT}
+    conv = Conversation()
+    conv.add("what is this?", None, tool_rounds=[([LOOK_USE], [interrupted])])
+    assert conv.user_message("hello?") == (
+        f"{CUT_OFF_NOTE_START} look {{}} -> {INTERRUPTED_RESULT}.) hello?"
+    )

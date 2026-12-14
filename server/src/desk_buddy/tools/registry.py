@@ -28,11 +28,23 @@ class NotDone(str):
 
 
 @dataclass(frozen=True)
+class ToolImage:
+    """A picture a tool hands back (the camera's look): sent to Claude as an image block
+    in the tool result, never stored in the memory or the log."""
+
+    media_type: str  # "image/jpeg"
+    data: bytes
+
+    def __repr__(self) -> str:  # never the bytes
+        return f"ToolImage({self.media_type!r}, {len(self.data)} bytes)"
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     description: str
     input_schema: dict[str, Any]  # strict: additionalProperties false, every property required
-    func: Callable[..., str]
+    func: Callable[..., Any]  # returns a str, a ToolImage, or (str, ToolImage)
     # False only past the API's strict-schema budget (build_tools); the tool must then
     # check its inputs itself, as the skill tools do.
     strict: bool = True
@@ -54,6 +66,20 @@ class ToolOutcome:
     text: str
     is_error: bool = False
     done: bool = True  # False: it only waits for a yes (NotDone), so it isn't a success
+    image: ToolImage | None = None  # a picture that goes with the text (the camera's look)
+
+
+def _split(returned: Any) -> tuple[str | None, ToolImage | None]:
+    """A tool's return as (text, picture): a str, a ToolImage alone (no text), or
+    (str, ToolImage). Anything else is (None, None)."""
+    if isinstance(returned, ToolImage):
+        return "", returned
+    if isinstance(returned, tuple):
+        if len(returned) == 2 and isinstance(returned[1], ToolImage):
+            text, image = returned
+            return (text if isinstance(text, str) else str(text)), image
+        return None, None
+    return (returned if isinstance(returned, str) else str(returned)), None
 
 
 class ToolRegistry:
@@ -82,16 +108,20 @@ class ToolRegistry:
             log.warning("Tool %s: bad arguments %s (%s)", name, sorted(args), exc)
             return ToolOutcome("The tool was called with the wrong arguments.", is_error=True)
         try:
-            text = tool.func(**args)
+            returned = tool.func(**args)
         except ToolError as exc:
             log.info("Tool %s failed: %s", name, exc)
             return ToolOutcome(str(exc), is_error=True)
         except Exception:
             log.exception("Tool %s crashed", name)
             return ToolOutcome("The tool failed unexpectedly.", is_error=True)
+        text, image = _split(returned)
+        if text is None:
+            log.error("Tool %s returned something that isn't a result", name)
+            return ToolOutcome("The tool failed unexpectedly.", is_error=True)
         shown = tool.log_result(text) if tool.log_result is not None else text
-        log.info("Tool %s -> %s", name, _preview(shown))
-        return ToolOutcome(str(text), done=not isinstance(text, NotDone))
+        log.info("Tool %s -> %s%s", name, _preview(shown), " [picture]" if image else "")
+        return ToolOutcome(str(text), done=not isinstance(text, NotDone), image=image)
 
     def names(self) -> list[str]:
         return list(self._tools)

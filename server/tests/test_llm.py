@@ -1380,3 +1380,122 @@ def test_a_handover_next_to_a_tool_that_waits_for_a_yes_proposes_nothing():
 
 def test_the_dashboard_preview_has_no_think_harder_rule():
     assert THINK_HARDER_TEXT not in prompt_for(Settings(anthropic_api_key="k"), None, Personality())
+
+
+# --- Pictures in tool results (the camera's look) ---
+
+JPEG = b"\xff\xd8\xff\xe0jpeg-bytes"
+NO_INPUTS = {"type": "object", "properties": {}, "additionalProperties": False}
+
+
+def look_use(id="l1"):
+    return SimpleNamespace(type="tool_use", id=id, name="look", input={})
+
+
+def look_registry(calls, returned=None):
+    from desk_buddy.tools.registry import ToolImage
+
+    def look():
+        calls.append("look")
+        return (
+            returned
+            if returned is not None
+            else ("Here is the picture.", ToolImage("image/jpeg", JPEG))
+        )
+
+    def take_note(text):
+        calls.append(text)
+        return "Saved"
+
+    return ToolRegistry(
+        [Tool("look", "d", NO_INPUTS, look), Tool("take_note", "d", SCHEMA, take_note)]
+    )
+
+
+def test_a_picture_goes_to_the_api_as_an_image_block_with_its_text():
+    import base64
+
+    calls = []
+    first = FakeStream([], stop_reason="tool_use", content=[look_use()])
+    chat, client = make_chat(first, FakeStream(["A mug."]), tools=look_registry(calls))
+    collect(chat, "what am I holding?")
+    assert calls == ["look"]
+    assert client.calls[1]["messages"][-1]["content"] == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "l1",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": base64.b64encode(JPEG).decode("ascii"),
+                    },
+                },
+                {"type": "text", "text": "Here is the picture."},
+            ],
+        }
+    ]
+    assert chat.tools_succeeded == 1
+
+
+def test_a_picture_with_no_text_sends_no_empty_text_block():
+    from desk_buddy.tools.registry import ToolImage
+
+    calls = []
+    registry = look_registry(calls, returned=ToolImage("image/jpeg", JPEG))
+    first = FakeStream([], stop_reason="tool_use", content=[look_use()])
+    chat, client = make_chat(first, FakeStream(["A mug."]), tools=registry)
+    collect(chat, "what am I holding?")
+    (result,) = client.calls[1]["messages"][-1]["content"]
+    assert [b["type"] for b in result["content"]] == ["image"]
+
+
+def test_memory_gets_the_snapshot_note_and_other_results_stay_shared():
+    from desk_buddy.brain.memory import SNAPSHOT_NOTE, Conversation
+
+    calls = []
+    first = FakeStream([], stop_reason="tool_use", content=[look_use(), tool_use("t2", "a mug")])
+    chat, client = make_chat(first, FakeStream(["A mug."]), tools=look_registry(calls))
+    collect(chat, "what am I holding? note it")
+    ((uses, stored),) = chat.last_tool_rounds
+    sent = client.calls[1]["messages"][-1]["content"]
+    assert stored[0] == {"type": "tool_result", "tool_use_id": "l1", "content": SNAPSHOT_NOTE}
+    assert stored[0] is not sent[0] and isinstance(sent[0]["content"], list)
+    assert stored[1] is sent[1]  # a plain result is the same dict, as before
+
+    conv = Conversation()
+    conv.add("what am I holding? note it", "[happy] A mug.", tool_rounds=chat.last_tool_rounds)
+    history = repr(conv.messages())
+    b64 = __import__("base64").b64encode(JPEG).decode("ascii")
+    assert "base64" not in history and b64 not in history and "jpeg-bytes" not in history
+    assert SNAPSHOT_NOTE in history
+    assert "base64" not in repr(chat.last_tool_rounds)
+
+
+def test_a_failed_look_sends_plain_text():
+    calls = []
+    registry = look_registry(calls, returned="The camera didn't answer.")
+    first = FakeStream([], stop_reason="tool_use", content=[look_use()])
+    chat, client = make_chat(first, FakeStream(["Sorry."]), tools=registry)
+    collect(chat, "what am I holding?")
+    (result,) = client.calls[1]["messages"][-1]["content"]
+    assert result["content"] == "The camera didn't answer."
+    ((_, stored),) = chat.last_tool_rounds
+    assert stored[0] is result
+
+
+def test_prompt_for_has_the_look_rules_only_when_look_is_offered():
+    from desk_buddy.brain.personality import LOOK_TEXT, NO_LOOK_TEXT
+
+    look = ToolRegistry([Tool("look", "d", NO_INPUTS, lambda: "x")])
+    configured = Settings(anthropic_api_key="k", camera_token="c" * 16, robot_token="")
+    plain = Settings(anthropic_api_key="k")
+    offered = prompt_for(configured, look, Personality())
+    assert LOOK_TEXT in offered and NO_LOOK_TEXT not in offered
+    off = prompt_for(configured, ToolRegistry(), Personality())
+    assert LOOK_TEXT not in off and NO_LOOK_TEXT in off
+    never = prompt_for(plain, None, Personality())
+    assert LOOK_TEXT not in never and NO_LOOK_TEXT not in never
+    assert "camera" not in never.lower()

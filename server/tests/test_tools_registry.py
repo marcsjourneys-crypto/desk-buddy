@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from desk_buddy.tools.registry import Tool, ToolError, ToolOutcome, ToolRegistry
+from desk_buddy.tools.registry import Tool, ToolError, ToolImage, ToolOutcome, ToolRegistry
 
 SCHEMA = {
     "type": "object",
@@ -105,3 +105,36 @@ def test_bad_arguments_log_keys_not_values(caplog):
     assert registry(echo).run("echo", {"wrong": "private words"}).is_error
     assert "wrong" in caplog.text
     assert "private words" not in caplog.text
+
+
+# --- Pictures (the camera's look) ---
+
+NO_INPUTS = {"type": "object", "properties": {}, "additionalProperties": False}
+PICTURE = ToolImage("image/jpeg", b"\xff\xd8jpeg")
+
+
+def _picture_tool(returned):
+    return ToolRegistry([Tool("look", "desc", NO_INPUTS, lambda: returned)])
+
+
+def test_a_tool_may_return_text_with_a_picture(caplog):
+    caplog.set_level(logging.INFO, logger="desk_buddy.tools.registry")
+    outcome = _picture_tool(("Here it is.", PICTURE)).run("look", {})
+    assert outcome == ToolOutcome("Here it is.", image=PICTURE)
+    assert "Tool look -> Here it is. [picture]" in caplog.text
+    assert "jpeg" not in caplog.text
+
+
+def test_a_tool_may_return_a_picture_alone():
+    assert _picture_tool(PICTURE).run("look", {}) == ToolOutcome("", image=PICTURE)
+
+
+def test_a_plain_result_has_no_picture():
+    assert registry(echo).run("echo", {"word": "hi"}).image is None
+
+
+@pytest.mark.parametrize("returned", [("a", "b"), (PICTURE, "text"), ("a", PICTURE, "c")])
+def test_a_tuple_that_isnt_text_and_a_picture_is_a_failure(returned, caplog):
+    outcome = _picture_tool(returned).run("look", {})
+    assert outcome.is_error and outcome.image is None
+    assert outcome.text == "The tool failed unexpectedly."

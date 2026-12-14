@@ -53,6 +53,9 @@ _TRAILING_FILLERS = frozenset({"carl", "karl", "buddy", "please"})
 
 
 MAX_STORED_RESULT = 300  # characters of each remembered tool result
+# What memory keeps of a tool result that held a picture (the camera's look): the picture
+# itself is never stored, so it is never sent again.
+SNAPSHOT_NOTE = "(you took a snapshot)"
 
 # One round of tool calls: the tool_use blocks Claude sent, and their tool_result blocks.
 ToolRound = tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]]
@@ -199,7 +202,7 @@ def _action(use: Mapping[str, Any], result: Mapping[str, Any]) -> str:
     args = json.dumps(use.get("input") or {}, ensure_ascii=False, sort_keys=True, default=str)
     if len(args) > MAX_NOTE_RESULT:
         args = args[:MAX_NOTE_RESULT] + "..."
-    outcome = shorten(str(result.get("content", "")), MAX_NOTE_RESULT)
+    outcome = shorten(_content_text(result.get("content", "")), MAX_NOTE_RESULT)
     if result.get("is_error"):
         outcome = f"failed: {outcome}"
     return f"{use.get('name', '?')} {args} -> {outcome}"
@@ -225,9 +228,27 @@ def _search_note(queries: Iterable[str]) -> str | None:
 
 def _compact(result: Mapping[str, Any]) -> dict[str, Any]:
     block = dict(result)
-    if isinstance(block.get("content"), str):
-        block["content"] = shorten(block["content"], MAX_STORED_RESULT)
+    content = block.get("content")
+    if isinstance(content, (list, tuple)):
+        block["content"] = _content_text(content)
+        content = block["content"]
+    if isinstance(content, str):
+        block["content"] = shorten(content, MAX_STORED_RESULT)
     return block
+
+
+def _content_text(content: Any) -> str:
+    """A tool result's content as text: a list of blocks becomes SNAPSHOT_NOTE if it holds
+    a picture (never stored), else its text blocks joined (anything else dropped). The
+    chat already stores the note in place of a picture; this is the second guard."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, (list, tuple)):
+        return str(content)
+    blocks = [b for b in content if isinstance(b, Mapping)]
+    if any(b.get("type") == "image" for b in blocks):
+        return SNAPSHOT_NOTE
+    return " ".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")
 
 
 def _noted(text: str, after_interruption: bool) -> str:

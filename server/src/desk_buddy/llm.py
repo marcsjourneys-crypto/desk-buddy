@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 
 import anthropic
 
-from desk_buddy.brain.memory import merge_consecutive
+from desk_buddy.brain.memory import SNAPSHOT_NOTE, merge_consecutive
 from desk_buddy.brain.personality import Personality, system_prompt
 from desk_buddy.brain.smart import ASKED, HANDED_OVER, UNAVAILABLE
 from desk_buddy.config import Settings
@@ -526,9 +527,13 @@ class ClaudeChat:
                     results,
                 )
             )
+            # What goes back to the API. The same dicts as memory's, except a result
+            # with a picture: memory gets its own copy with SNAPSHOT_NOTE instead.
+            sent: list[dict[str, Any]] = []
             waiting = False
             for i, block in enumerate(uses):
-                results[i], done = await self._run_tool(block)
+                api_result, results[i], done = await self._run_tool(block)
+                sent.append(api_result)
                 waiting = waiting or not done
             if waiting:
                 # An action waits for the user's spoken yes: the turn ends here, and the
@@ -542,7 +547,7 @@ class ClaudeChat:
                 [
                     *messages,
                     {"role": "assistant", "content": message.content},
-                    {"role": "user", "content": results},
+                    {"role": "user", "content": sent},
                 ]
             )
 
@@ -627,8 +632,10 @@ class ClaudeChat:
             except Exception:
                 log.debug("Search report failed", exc_info=True)
 
-    async def _run_tool(self, block: Any) -> tuple[dict[str, Any], bool]:
-        """The tool_result block, and False if the action only waits for a yes."""
+    async def _run_tool(self, block: Any) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        """The tool_result block for the API, the one for memory (the same dict unless
+        the result has a picture: then memory's says SNAPSHOT_NOTE, so the picture is never
+        stored or sent again), and False if the action only waits for a yes."""
         # If the turn is cancelled here the thread still finishes (a note may be saved),
         # but the cancel propagates at once and the reply ends.
         outcome = await asyncio.to_thread(self._tools.run, block.name, block.input)
@@ -642,7 +649,24 @@ class ClaudeChat:
             result["is_error"] = True
         elif done:  # waiting for a yes isn't a success yet
             self.tools_succeeded += 1
-        return result, outcome.is_error or done
+        stored = result
+        image = getattr(outcome, "image", None)
+        if image is not None and not outcome.is_error:
+            stored = {**result, "content": SNAPSHOT_NOTE}
+            content: list[dict[str, Any]] = [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.media_type,
+                        "data": base64.b64encode(image.data).decode("ascii"),
+                    },
+                }
+            ]
+            if outcome.text:  # an empty text block is refused by the API
+                content.append({"type": "text", "text": outcome.text})
+            result = {**result, "content": content}
+        return result, stored, outcome.is_error or done
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -782,6 +806,8 @@ def prompt_for(
         youtube_search=tools is not None and "youtube_search" in tools,
         media=tools is not None and "media_control" in tools,
         timers=tools is not None and "timer" in tools,
+        look=tools is not None and "look" in tools,
+        camera_configured=bool(settings.camera_token),
         skills=tools is not None and any(n.startswith(SKILL_TOOL_PREFIX) for n in tools.names()),
         computer_control=settings.computer_control,
         character=personality.character,
