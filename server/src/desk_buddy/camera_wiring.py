@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from desk_buddy.camera import CameraHub
 from desk_buddy.config import Settings
@@ -28,6 +29,15 @@ log = logging.getLogger(__name__)
 
 MINUTE = 60.0  # the settings are in minutes; presence counts seconds
 TICK_SECONDS = 1.0  # presence.tick: away happens even when frames stop
+LOAD_DEADLINE = 60.0  # seconds the face model's download and load may take in all
+
+
+class LookTarget(Protocol):
+    """What the wiring needs of the look driver."""
+
+    def set_follow(self, on: bool) -> None: ...
+
+    def on_presence(self, view: PresenceView) -> None: ...
 
 
 def load_detector(models_dir: str | Path | None = None) -> Detector | None:
@@ -52,14 +62,16 @@ class CameraWiring:
       once.
 
     `settings` reads the newest settings (LiveSettings.latest); `welcome_back` and
-    `cancel_welcome` are the orchestrator's, looked up when called (it is made later)."""
+    `cancel_welcome` are the orchestrator's, looked up when called (it is made later).
+    The detector arrives later, from load_in_background (or attach_detector): startup
+    never waits for the model, and until it comes presence is off."""
 
     def __init__(
         self,
         settings: Callable[[], Settings],
         *,
         loop: asyncio.AbstractEventLoop,
-        look_driver: Any,
+        look_driver: LookTarget,
         welcome_back: Callable[[], None],
         cancel_welcome: Callable[[], None],
         bus: Any = NULL_BUS,
@@ -82,33 +94,86 @@ class CameraWiring:
         self.runner: PresenceRunner | None = None
         self._tick_handle: asyncio.TimerHandle | None = None
         self._stopped = False
-        self._here: bool | None = None  # the last view's `here`
+        self._load_task: asyncio.Task[None] | None = None
+        # The last view's `here`: only there to spot the change to away.
+        self._here: bool | None = None
 
     @property
     def presence_on(self) -> bool:
         """Whether a face detector loaded (presence can work at all)."""
         return self.runner is not None
 
-    def set_detector(self, detector: Detector | None) -> None:
-        """The detector load_detector gave (None: presence off). Before start()."""
-        if self.runner is not None:
-            self.runner.close()
-        self.runner = PresenceRunner(detector, self.presence, self._loop) if detector else None
-
     def start(self) -> None:
-        """On the loop: the settings as they are now go to the hub and the look driver, and
-        the tick starts (only with a detector)."""
+        """On the loop: the settings as they are now go to the hub and the look driver (the
+        stream only once a detector is attached)."""
         s = self._settings()
         self._look_driver.set_follow(s.eyes_follow)
         self.hub.set_config(s.camera_flip, s.camera_rotate)
         self.hub.set_stream(self._wants_stream(s))
+
+    def attach_detector(self, detector: Detector | None) -> None:
+        """On the loop: the face detector has loaded (None: it didn't, and presence stays
+        off). Makes the runner, asks a camera for the stream if the switch is on, and
+        starts the tick."""
+        if self._stopped or detector is None:
+            return
         if self.runner is not None:
-            log.info("Presence: %s", "on" if s.camera else "off (the camera switch is off)")
+            self.runner.close()
+        self.runner = PresenceRunner(detector, self.presence, self._loop)
+        s = self._settings()
+        self.hub.set_stream(self._wants_stream(s))
+        log.info("Presence: %s", "on" if s.camera else "off (the camera switch is off)")
+        if self._tick_handle is None:
             self._schedule_tick()
 
+    def load_in_background(
+        self, load: Callable[[], Detector | None] = load_detector, deadline: float = LOAD_DEADLINE
+    ) -> None:
+        """On the loop: load the detector on a thread of its own and attach it when it
+        comes. Past `deadline` the result is ignored (one warning) and presence stays off;
+        the thread is a daemon, so a hung download never holds up shutdown."""
+        self._load_task = self._loop.create_task(self._load(load, deadline))
+
+    async def _load(self, load: Callable[[], Detector | None], deadline: float) -> None:
+        done: asyncio.Future[Detector | None] = self._loop.create_future()
+
+        def settle(result: Detector | None, error: BaseException | None) -> None:
+            if done.done():
+                return
+            if error is not None:
+                done.set_exception(error)
+            else:
+                done.set_result(result)
+
+        def work() -> None:
+            result, error = None, None
+            try:
+                result = load()
+            except BaseException as exc:  # handed to the loop, never lost
+                error = exc
+            try:
+                self._loop.call_soon_threadsafe(settle, result, error)
+            except RuntimeError:  # the loop is closed: shutting down
+                pass
+
+        threading.Thread(target=work, name="face-model", daemon=True).start()
+        try:
+            detector = await asyncio.wait_for(done, deadline)
+        except TimeoutError:
+            log.warning("Presence: off (the face model took more than %.0f s to load)", deadline)
+            return
+        except Exception as exc:
+            log.warning("Presence: off (the face detector didn't load: %s)", str(exc)[:300])
+            return
+        self.attach_detector(detector)
+
     def stop(self) -> None:
-        """At shutdown: the tick ends and the detector takes no more frames."""
+        """At shutdown: the model's load is abandoned, the tick ends and the detector
+        takes no more frames."""
         self._stopped = True
+        if self._load_task is not None:
+            self._load_task.cancel()
+            self._load_task = None
         if self._tick_handle is not None:
             self._tick_handle.cancel()
             self._tick_handle = None

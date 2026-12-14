@@ -120,7 +120,7 @@ class Rig:
             clock=self.clock,
         )
         self.detector = FakeDetector() if detector == "fake" else detector
-        self.wiring.set_detector(self.detector)
+        self.wiring.attach_detector(self.detector)
         self.wiring.start()
         self.fed = 0
         feed = self.wiring.presence.feed
@@ -148,7 +148,7 @@ class Rig:
         self.clock.now += step
         want = self.fed + 1
         await self.camera.send_rgb565(pixels)
-        await until(lambda: self.fed >= want)
+        await until(lambda: self.fed >= want and not self.wiring.runner._busy.locked())
 
     async def frames(self, pixels, n):
         for _ in range(n):
@@ -400,7 +400,7 @@ def hooks_rig(settings=SETTINGS):
         welcome_back=lambda: None,
         cancel_welcome=lambda: None,
     )
-    wiring.set_detector(FakeDetector())
+    wiring.attach_detector(FakeDetector())
     link = FakeLink()
     wiring.hub.attach(link)
     return wiring, holder, driver, link
@@ -413,6 +413,7 @@ def test_start_applies_the_initial_settings():
         link.sent.clear()
         wiring.start()
         wiring.stop()
+        assert wiring._tick_handle is None
         assert driver.calls == [("follow", False)]
         assert link.sent == [
             {"type": "config", "flip": False, "rotate": True},
@@ -486,7 +487,7 @@ def test_the_tick_runs_every_second_and_stops(monkeypatch):
         wiring, _, _, _ = hooks_rig()
         ticks = []
         wiring.presence.tick = lambda now=None: ticks.append(now)
-        wiring.start()
+        wiring.start()  # the tick already runs: attach_detector started it
         await until(lambda: len(ticks) >= 3)
         wiring.stop()
         count = len(ticks)
@@ -506,5 +507,84 @@ def test_frames_reach_the_detector_only_while_the_camera_is_on(on):
         wiring.runner._wait_idle()
         assert detector.calls == (1 if on else 0)
         wiring.stop()
+
+    run(go)
+
+
+# --- the detector loads in the background ---
+
+
+def test_a_camera_already_connected_gets_the_stream_when_the_detector_arrives(tmp_path):
+    async def go():
+        async with running(Rig(tmp_path, detector=None)) as rig:
+            assert (await messages(rig.camera, 2))[1] == {"type": "stream", "on": False}
+            rig.wiring.load_in_background(FakeDetector)
+            assert await rig.camera.recv() == {"type": "stream", "on": True}
+            assert rig.wiring.presence_on
+            await rig.frames(FACE, 3)  # and presence works
+            assert rig.presence.view.here is True
+
+    run(go)
+
+
+def test_a_detector_that_never_arrives_leaves_everything_working(tmp_path, caplog):
+    import threading
+
+    release = threading.Event()
+
+    def hangs():
+        release.wait(5)
+        return FakeDetector()
+
+    async def go():
+        async with running(Rig(tmp_path, detector=None)) as rig:
+            await messages(rig.camera, 2)
+            with caplog.at_level(logging.WARNING):
+                rig.wiring.load_in_background(hangs, deadline=0.05)
+                await until(lambda: "took more than" in caplog.text)
+            release.set()
+            await asyncio.sleep(0.1)  # the late result is ignored
+            assert not rig.wiring.presence_on
+            rig.settings.change(rig.wiring, camera_flip=True)  # the hooks still work
+            assert await rig.camera.recv() == {"type": "config", "flip": True, "rotate": False}
+
+    run(go)
+    assert caplog.text.count("Presence: off") == 1
+
+
+def test_a_failed_load_leaves_presence_off():
+    async def go():
+        wiring, _, _, _ = hooks_rig()
+        wiring.runner.close()
+        wiring.runner = None
+
+        def broken():
+            raise OSError("disk")
+
+        wiring.load_in_background(broken)
+        await until(lambda: wiring._load_task.done())
+        assert not wiring.presence_on
+        wiring.stop()
+
+    run(go)
+
+
+def test_stop_cancels_a_load_in_flight():
+    import threading
+
+    release = threading.Event()
+
+    async def go():
+        wiring, _, _, _ = hooks_rig()
+        wiring.runner.close()
+        wiring.runner = None
+        wiring.load_in_background(lambda: release.wait(5) and FakeDetector())
+        task = wiring._load_task
+        await asyncio.sleep(0)
+        wiring.stop()
+        release.set()
+        await asyncio.sleep(0.1)
+        assert task.cancelled()
+        assert not wiring.presence_on
 
     run(go)

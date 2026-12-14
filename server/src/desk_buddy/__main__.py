@@ -166,8 +166,8 @@ async def _run(settings: Settings) -> None:
         )
         live = LiveSettings(settings)
         # The camera board: the hub, presence (asleep while away, the gaze, the welcome
-        # back) and its face detector, loaded now off the event loop when a camera may
-        # connect. A failed load only leaves presence off.
+        # back) and its face detector, loaded in the background when a camera may
+        # connect. A failed or slow load only leaves presence off.
         camera = CameraWiring(
             lambda: live.latest,  # the camera switch and its settings count at once
             loop=main_loop,
@@ -177,9 +177,10 @@ async def _run(settings: Settings) -> None:
             cancel_welcome=lambda: orchestrator.cancel_welcome(),
             bus=bus,
         )
-        if settings.camera_token:
-            camera.set_detector(await asyncio.to_thread(load_detector))
         camera.start()
+        if settings.camera_token:
+            # In the background: startup never waits for the download (at most 60 s).
+            camera.load_in_background(load_detector)
         stack.callback(camera.stop)
         brain = Brain(
             settings,

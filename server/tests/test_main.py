@@ -1911,6 +1911,20 @@ def test_the_detector_loads_only_with_a_camera_token(fakes, calls, wirings):
     assert not wiring.presence_on
 
 
+def run_after_the_load(monkeypatch, wirings):
+    """The orchestrator's run waits (up to 5 s) for the background load to end first."""
+    base = entry.Orchestrator
+
+    class Waits(base):
+        async def run(self, events):
+            async with asyncio.timeout(5):
+                while wirings[0]._load_task is not None and not wirings[0]._load_task.done():
+                    await asyncio.sleep(0.005)
+            await super().run(events)
+
+    monkeypatch.setattr(entry, "Orchestrator", Waits)
+
+
 def test_with_a_camera_token_the_detector_loads_and_presence_is_on(
     monkeypatch, fakes, calls, wirings
 ):
@@ -1921,6 +1935,7 @@ def test_with_a_camera_token_the_detector_loads_and_presence_is_on(
             return []
 
     monkeypatch.setattr(entry, "load_detector", lambda: Detector())
+    run_after_the_load(monkeypatch, wirings)
     assert entry.main() == 0
     (wiring,) = wirings
     assert wiring.presence_on
@@ -1930,6 +1945,7 @@ def test_with_a_camera_token_the_detector_loads_and_presence_is_on(
 
 def test_a_failed_detector_leaves_everything_else_working(monkeypatch, fakes, calls, wirings):
     camera_settings(monkeypatch, camera=True)
+    run_after_the_load(monkeypatch, wirings)
     assert entry.main() == 0  # the fake load_detector gives None, as a failed one does
     assert ("load_detector",) in calls
     (wiring,) = wirings
@@ -1937,6 +1953,23 @@ def test_a_failed_detector_leaves_everything_else_working(monkeypatch, fakes, ca
     assert wiring.hub._stream is False
     assert ("start_server", "app", "127.0.0.1", 8765) in calls
     assert "orchestrator shutdown" in steps(calls)
+
+
+def test_startup_and_the_greeting_never_wait_for_the_detector(monkeypatch, fakes, calls, wirings):
+    camera_settings(monkeypatch, camera=True)
+    release = threading.Event()
+    monkeypatch.setattr(entry, "load_detector", lambda: release.wait(10) and None)
+    started = time.monotonic()
+    try:
+        assert entry.main() == 0
+    finally:
+        release.set()
+    assert time.monotonic() - started < 5
+    ((_, queued, _),) = [c for c in calls if isinstance(c, tuple) and c[0] == "events at run"]
+    assert queued == ["greet"]
+    assert ("start_server", "app", "127.0.0.1", 8765) in calls
+    (wiring,) = wirings
+    assert not wiring.presence_on
 
 
 def test_one_hub_goes_to_the_server_the_dashboard_and_the_status(

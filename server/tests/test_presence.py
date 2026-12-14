@@ -537,3 +537,42 @@ def test_a_long_detector_error_is_trimmed_in_the_log(caplog):
         assert "x" * 200 in caplog.text and "x" * 201 not in caplog.text
     finally:
         runner.close()
+
+
+def test_runner_is_free_before_its_result_reaches_the_loop():
+    """The next frame may arrive as soon as the result is fed: the worker must not
+    still look busy then, or that frame is dropped."""
+    det = BlockingDetector()
+    det.release.set()
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=lambda v: None)
+    busy_when_posted = []
+
+    class RecordingLoop(FakeLoop):
+        def call_soon_threadsafe(self, fn, *args):
+            busy_when_posted.append(runner._busy.locked())
+            super().call_soon_threadsafe(fn, *args)
+
+    loop = RecordingLoop()
+    runner = PresenceRunner(det, p, loop)
+    try:
+        runner.submit(PIXELS, 1.0)
+        assert loop.called.wait(5)
+        runner._wait_idle()
+        assert busy_when_posted == [False]
+    finally:
+        runner.close()
+
+
+def test_runner_is_free_again_after_a_detector_exception():
+    class Broken:
+        def detect(self, bgr):
+            raise ValueError("bad")
+
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=lambda v: None)
+    runner = PresenceRunner(Broken(), p, FakeLoop())
+    try:
+        runner.submit(PIXELS, 1.0)
+        runner._wait_idle()
+        assert not runner._busy.locked()
+    finally:
+        runner.close()

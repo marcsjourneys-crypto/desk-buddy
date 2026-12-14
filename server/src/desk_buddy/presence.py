@@ -240,27 +240,32 @@ class PresenceRunner:
             self._busy.release()
 
     def _work(self, gen: int, pixels: bytes, now: float) -> None:
+        # The worker is free again before the result is posted: the loop may feed it and
+        # hand over the next frame at once, which must not find the worker still busy.
         try:
-            try:
-                faces = self._detector.detect(rgb565_to_bgr(pixels))
-            except Exception as e:
-                kind = type(e).__name__
-                if kind not in self._failed:
-                    self._failed.add(kind)
-                    log.warning(
-                        "Presence: the face detector failed (%s: %s); frame skipped",
-                        kind,
-                        str(e)[:200],
-                    )
-                return
-            if self._closed:
-                return
-            try:
-                self._loop.call_soon_threadsafe(self._feed_if, gen, faces, now)
-            except RuntimeError:  # the loop is closed
-                pass
-        finally:
+            faces = self._detector.detect(rgb565_to_bgr(pixels))
+        except Exception as e:
             self._busy.release()
+            kind = type(e).__name__
+            if kind not in self._failed:
+                self._failed.add(kind)
+                log.warning(
+                    "Presence: the face detector failed (%s: %s); frame skipped",
+                    kind,
+                    str(e)[:200],
+                )
+            return
+        except BaseException:
+            self._busy.release()
+            raise
+        self._busy.release()
+        if self._closed:
+            return
+        try:
+            # _feed_if still drops it if a reset or close() came after the submit.
+            self._loop.call_soon_threadsafe(self._feed_if, gen, faces, now)
+        except RuntimeError:  # the loop is closed
+            pass
 
     def _feed_if(self, gen: int, faces: list[Face], now: float) -> None:
         """On the loop: feeds the result unless a reset or close() came after its submit."""
