@@ -131,6 +131,11 @@ def fit_input(bgr: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
     A fixed input size gets the largest factor that fits (np.repeat, blocky), padded with
     zeros at the bottom and right; a dynamic one gets the frame as is, padded to multiples
     of 32."""
+    if np.ndim(bgr) != 3 or bgr.shape != (FRAME_H, FRAME_W, 3):
+        raise ValueError(
+            f"expected a {FRAME_W}x{FRAME_H} BGR frame of shape "
+            f"{(FRAME_H, FRAME_W, 3)}, got {np.shape(bgr)}"
+        )
     height, width = shape[2], shape[3]
     if isinstance(height, int) != isinstance(width, int):
         raise ValueError(f"model input {shape} has one fixed and one dynamic dimension")

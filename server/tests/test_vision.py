@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from desk_buddy import vision
+from desk_buddy.link import camera_protocol as cp
 from desk_buddy.vision import (
     Face,
     ModelError,
@@ -214,6 +215,19 @@ def test_fit_input_pads_a_dynamic_shape_to_multiples_of_32():
     assert tensor.shape == (1, 3, 128, 160)
     assert np.array_equal(tensor[0, 2, :120], bgr[:, :, 2].astype(np.float32))
     assert not tensor[0, :, 120:].any()
+
+
+@pytest.mark.parametrize(
+    "frame_shape", [(120, 160), (120, 160, 1), (120, 160, 4), (160, 120, 3), (121, 160, 3)]
+)
+def test_fit_input_refuses_a_frame_that_isnt_bgr(frame_shape):
+    with pytest.raises(ValueError, match="BGR frame"):
+        fit_input(np.zeros(frame_shape, np.uint8), [1, 3, 640, 640])
+
+
+def test_the_frame_size_matches_the_camera_protocol():
+    assert (vision.FRAME_W, vision.FRAME_H) == (cp.RGB565_WIDTH, cp.RGB565_HEIGHT)
+    assert vision.FRAME_W * vision.FRAME_H * 2 == cp.RGB565_BYTES
 
 
 @pytest.mark.parametrize("shape", [[1, 3, 640, "width"], [1, 3, None, 640]])
