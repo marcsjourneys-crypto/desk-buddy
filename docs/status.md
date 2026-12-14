@@ -2,6 +2,14 @@
 
 Where the project stands, so work can resume after a break. Update this when a milestone moves.
 
+## 2026-12-13 — Camera (in progress: tasks 1–6 of 13 done)
+
+- **Plan:** `docs/plans/2026-12-13-camera.md` (design `…-camera-design.md`, probe `docs/spikes/2026-12-13-camera-probe/`). A separate ESP32-S3-CAM board (GC2145 sensor, COM11) on CARL's face: "what do you see?" (`look`) and presence (welcome back, asleep while away, the eyes follow).
+- **Done and reviewed:** 1 settings and `CAMERA_TOKEN`, 2 the `/camera` protocol, 3 the camera hub and link, 4 the face detector (YuNet on onnxruntime, now a direct dependency), 5 presence, 6 the eyes (gaze, asleep while away). 3889 server tests pass. Nothing is wired in `__main__` yet beyond the `/camera` route, so nothing changes for CARL until Task 10.
+- **Next:** Task 7 (the welcome-back line), then 8 (`look`), 9 (Live tab), 10 (wiring), 11–12 (camera firmware: the camera board on COM11), 13 (docs and the check).
+- **Left for later (optional):** in `look_driver._checked_gaze`, also catch `ArithmeticError` and require a 2-item tuple.
+- **Not pushed.** Push only when the user asks.
+
 ## Waiting for your check
 
 1. **M9 expressions** (`docs/plans/2026-11-28-m9-expressions.md`, the dashboard's Eyes tab):
