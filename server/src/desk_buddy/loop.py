@@ -647,9 +647,14 @@ class Orchestrator:
         WELCOME_KIND, with no chime. Like any alert it waits for idle, never interrupts,
         isn't remembered, and a key press stops it. It's optional: a key press, a wake,
         Stop or Forget drops it while it waits, it's dropped after WELCOME_MAX_WAIT, it's
-        never put back after a reset and never takes a follow-up window. On the event
-        loop; never raises."""
+        never put back after a reset and never takes a follow-up window. Nothing is
+        queued unless CARL is idle with no turn running: if he's listening (the key or a
+        wake), thinking, speaking or playing an alert, the user is already busy with him
+        and a greeting would be stale. On the event loop; never raises."""
         try:
+            if self.state is not State.IDLE or (self._turn and not self._turn.done()):
+                log.info("Welcome back skipped: CARL is %s", self.state)
+                return
             line = self._line("welcome_back")
             self.queue_alert(
                 Alert(WELCOME_KIND, line.text, chime=False, emotion=line.emotion, optional=True)
