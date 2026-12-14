@@ -437,3 +437,14 @@ Design: `docs/plans/2026-11-29-timers-design.md`; plan: `docs/plans/2026-11-29-t
 - **The chest is sent from `on_robot`, right after `state`.** It runs with no await since the welcome, so the order is fixed without a new welcome hook; sending the current state again on attach is harmless.
 - **The OLED has its own SPI bus object at 8 MHz** on the eyes' bus, and draws from `loop()` only (never the WebSocket callback), at most about 30 times a second and only when the view changes, so the eyes stay clean. It dims after 2 minutes with nothing but the seconds changing, against burn-in, and is off with nothing running.
 - **Nothing is saved.** A restart clears the timers. Timers use the loop's monotonic clock, which keeps counting while the PC sleeps, so a timer that ran out then alerts as soon as it wakes. · Alternative: saving them to disk (not worth it yet).
+
+## 2026-12-13 — Camera (design)
+
+Design: `docs/plans/2026-12-13-camera-design.md`; probe: `docs/spikes/2026-12-13-camera-probe/`.
+
+- **The camera is a separate ESP32-S3-CAM board on CARL's face,** not wired to CARL's board. It has its own Wi-Fi link, so the robot's firmware, RAM and timing stay untouched. · Alternatives: a UART wire to CARL's board (loads the robot), the XIAO ESP32S3 Sense (still an option later).
+- **The board's sensor is a GC2145, not an OV2640:** no hardware JPEG, so frames are RGB565 and converted on the chip. A better sensor is on order; only the JPEG path depends on it.
+- **First uses: "what do you see?" and presence** (greet after an absence, the asleep look when away, the eyes follow the user's face). Face tracking with the head waits, because the servos are off the robot for now. · Alternatives: face tracking first; gating "Hey CARL" on presence (would miss calls from out of view).
+- **Its own outgoing WebSocket `/camera`, with its own `CAMERA_TOKEN`.** The same pattern and hardening as `/robot`; no port is open on the camera. · Alternatives: the camera as a web server the PC pulls from (an open camera on the LAN).
+- **Faces are found on the server with YuNet on onnxruntime** (already installed), on raw 160×120 gray frames, so no new Python dependency and no JPEG decoder. · Alternatives: ESP-DL on the board (not in the pinned Arduino core, weaker in dim light), OpenCV (a large new dependency).
+- **Snapshots leave the PC only through `look`, only when the user's question needs one,** shown on the Live tab and kept in memory only; never stored in the conversation history. `look` only reads, so it is outside `ActionGuard` and needs no yes. The camera is off by default (`CAMERA`). · Alternatives: CARL looking on his own initiative; not showing the picture.
