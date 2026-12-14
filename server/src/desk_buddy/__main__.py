@@ -20,7 +20,7 @@ from desk_buddy.audio import AudioDeviceError, Microphone, Speaker, check_audio_
 from desk_buddy.brain.memory import Conversation
 from desk_buddy.brain.personality import DEFAULT_HINTS, Personality
 from desk_buddy.brain.smart import SmartRouter
-from desk_buddy.camera import CameraHub
+from desk_buddy.camera_wiring import CameraWiring, load_detector
 from desk_buddy.chest_driver import ChestDriver
 from desk_buddy.config import (
     ConfigError,
@@ -47,6 +47,7 @@ from desk_buddy.skills_store import MAX_APPROVED, SkillsStore, taken_names
 from desk_buddy.stt import WhisperTranscriber
 from desk_buddy.tools import build_tools
 from desk_buddy.tools.actions import ActionGuard
+from desk_buddy.tools.camera import CameraTools
 from desk_buddy.tools.confirm import Confirmations
 from desk_buddy.tools.ducking import DUCK_TIMEOUT_S, MusicDucker, SessionDucker
 from desk_buddy.tools.launch import LaunchTools
@@ -151,6 +152,35 @@ async def _run(settings: Settings) -> None:
         )
         # The tools run on a worker thread and hand each call to the loop.
         timer_tools = TimerTools(timers, post=call_on_loop(main_loop), bus=bus)
+        # A connected robot takes over the mic, speaker and button; else the PC's are used.
+        switch = DeviceSwitch(mic, speaker)
+        # The timers on the chest display of a robot that has one.
+        chest_driver = ChestDriver(timers, switch, call_later=main_loop.call_later)
+        # What the eyes show, worked out here and sent to a robot that takes looks.
+        look_driver = LookDriver(
+            expression_store, switch, bus, call_later=loop_call_later(main_loop)
+        )
+        # ...and the head's pose, sent to a robot that takes poses.
+        pose_driver = PoseDriver(
+            expression_store, switch, bus, call_later=loop_call_later(main_loop)
+        )
+        live = LiveSettings(settings)
+        # The camera board: the hub, presence (asleep while away, the gaze, the welcome
+        # back) and its face detector, loaded now off the event loop when a camera may
+        # connect. A failed load only leaves presence off.
+        camera = CameraWiring(
+            lambda: live.latest,  # the camera switch and its settings count at once
+            loop=main_loop,
+            look_driver=look_driver,
+            # The orchestrator is made further down; nothing calls these before it exists.
+            welcome_back=lambda: orchestrator.welcome_back(),
+            cancel_welcome=lambda: orchestrator.cancel_welcome(),
+            bus=bus,
+        )
+        if settings.camera_token:
+            camera.set_detector(await asyncio.to_thread(load_detector))
+        camera.start()
+        stack.callback(camera.stop)
         brain = Brain(
             settings,
             bus=bus,
@@ -164,21 +194,11 @@ async def _run(settings: Settings) -> None:
             # Read at each question (Brain.before_question): one snapshot per question.
             hints=lambda: expressions.hints(expression_store.current()),
             timers=timer_tools,
+            # The look tool, offered while the camera switch is on and a camera is connected.
+            camera=CameraTools(camera.hub, main_loop, bus, lambda: live.latest.camera),
         )
         stack.callback(brain.close)  # runs after the farewell, which restores the music
         conversation = Conversation(settings.history_turns)
-        # A connected robot takes over the mic, speaker and button; else the PC's are used.
-        switch = DeviceSwitch(mic, speaker)
-        # The timers on the chest display of a robot that has one.
-        chest_driver = ChestDriver(timers, switch, call_later=main_loop.call_later)
-        # What the eyes show, worked out here and sent to a robot that takes looks.
-        look_driver = LookDriver(
-            expression_store, switch, bus, call_later=loop_call_later(main_loop)
-        )
-        # ...and the head's pose, sent to a robot that takes poses.
-        pose_driver = PoseDriver(
-            expression_store, switch, bus, call_later=loop_call_later(main_loop)
-        )
 
         def on_robot(connected: bool, looks: bool, poses: bool, chest: bool) -> None:
             # Robots coming and going, for the drivers (each never raises). The chest goes
@@ -186,8 +206,6 @@ async def _run(settings: Settings) -> None:
             look_driver.on_robot(connected, looks)
             pose_driver.on_robot(connected, poses)
             chest_driver.on_robot(connected, chest)
-
-        live = LiveSettings(settings)
 
         def on_question() -> None:
             live.apply()  # dashboard changes land between turns, never during one
@@ -237,6 +255,7 @@ async def _run(settings: Settings) -> None:
         live.on_now(brain.on_settings_now)  # computer control off: at once
         live.on_now(lambda old, new: send_wake_config(switch, old, new))  # to the robot now
         live.on_now(lambda old, new: stop_when_wake_word_off(main_loop, orchestrator, old, new))
+        live.on_now(camera.on_settings_now)  # the camera switch and its settings: at once
 
         # The key's handler, shared with the dashboard's Talk button.
         on_key = key_handler(switch, events)
@@ -259,9 +278,9 @@ async def _run(settings: Settings) -> None:
                 looks=look_driver.welcome_looks,
                 poses=pose_driver.welcome_poses,
                 on_robot=on_robot,
-                # The camera board's route (its other wiring comes with presence).
+                # The camera board's route.
                 camera_token=settings.camera_token,
-                camera=CameraHub(bus),
+                camera=camera.hub,
             )
             try:
                 server = await start_server(app, settings.server_host, settings.server_port)
@@ -321,6 +340,7 @@ async def _run(settings: Settings) -> None:
                 dashboard_port=settings.dashboard_port,
                 computer_control=brain.guard.enabled,  # what's in force right now
                 expressions_error=expression_store.error,  # a corrupt file: a banner
+                camera=camera.hub,
             ),
             # The library as saved now (not the question's snapshot), so an edit on the
             # Eyes tab shows in the preview at once.
@@ -339,6 +359,7 @@ async def _run(settings: Settings) -> None:
             expressions=expression_store,
             look_driver=look_driver,
             pose_driver=pose_driver,
+            camera=camera.hub,  # the Live tab's snapshots
         )
         dashboard = await start_dashboard(dashboard_app, settings.dashboard_port)
         if dashboard is not None:  # never fatal: CARL runs without it
@@ -379,6 +400,7 @@ _CHAT_SETTINGS = (
     "web_search",
     "web_search_max",
     "skills_dir",
+    "camera",
 )
 _STT_KEYS = ("STT_MODEL", "STT_DEVICE", "STT_COMPUTE_TYPE")
 
@@ -414,12 +436,17 @@ class Brain:
         skill_runner: SkillRunner | None = None,
         hints: Callable[[], Sequence[tuple[str, str]]] = lambda: DEFAULT_HINTS,
         timers: TimerTools | None = None,
+        camera: CameraTools | None = None,
     ) -> None:
         """apps_ducker: lowers other apps while CARL is busy (MUSIC_DUCK only; it needs no
         computer control). Closed with the brain. hints: the emotion tags for the prompt,
         [(name, hint)] (expressions.hints of the library), read at each question. timers:
-        the timer and pomodoro tools, offered whatever computer control says."""
+        the timer and pomodoro tools, offered whatever computer control says. camera: the
+        look tool, offered while the camera switch is on and a camera is connected (a
+        camera coming or going rebuilds the tools at the next question)."""
         self._timers = timers
+        self._camera = camera
+        self._camera_offered: bool | None = None  # whether the tools were built with look
         self._read_hints = hints
         self.hints: tuple[tuple[str, str], ...] = DEFAULT_HINTS
         self._refresh_hints()
@@ -485,9 +512,14 @@ class Brain:
             self._app_store is not None and self._app_store.snapshot()[0] != self._apps_version
         )
         skills_changed = self.skills is not None and self.skills.version != self._skills_version
-        if self._rebuild_due or lists_changed or skills_changed:
+        camera_changed = self._camera_offer() != self._camera_offered
+        if self._rebuild_due or lists_changed or skills_changed or camera_changed:
             self._rebuild_due = False
             self._rebuild()
+
+    def _camera_offer(self) -> bool:
+        """Whether build_tools would offer look now."""
+        return bool(self._camera is not None and self._settings.camera and self._camera.connected)
 
     def _refresh_hints(self) -> None:
         """A snapshot of the hints, kept for the whole question; the last ones if they
@@ -667,7 +699,9 @@ class Brain:
             media=self._media_keys(settings),
             skills=skills,
             timers=self._timers,  # not computer control: always offered
+            camera=self._camera,  # look: the camera switch on and a camera connected
         )
+        self._camera_offered = self._camera_offer()
         chat = create_chat(
             settings,
             tools,

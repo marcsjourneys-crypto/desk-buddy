@@ -623,3 +623,27 @@ def test_the_camera_event_is_not_kept():
     hub = CameraHub(bus)
     hub.attach(FakeLink())
     assert [e for e in bus.recent() if e["type"] == "camera"] == []
+
+
+def test_on_detach_runs_when_the_camera_goes_but_not_for_a_replaced_link():
+    gone = []
+    hub = CameraHub(on_detach=lambda: gone.append(hub.connected))
+    first, second = FakeLink(), FakeLink()
+    hub.attach(first)
+    hub.attach(second)  # replaced: not a detach
+    assert hub.detach(first) is False
+    assert gone == []
+    assert hub.detach(second) is True
+    assert gone == [False]  # after the hub forgot it
+
+
+def test_a_failing_on_detach_never_raises(caplog):
+    def boom():
+        raise RuntimeError("boom")
+
+    hub = CameraHub(on_detach=boom)
+    link = FakeLink()
+    hub.attach(link)
+    assert hub.detach(link) is True
+    assert not hub.connected
+    assert "detach hook failed" in caplog.text

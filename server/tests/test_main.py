@@ -76,6 +76,12 @@ def fakes(monkeypatch, calls, tmp_path):
         def queue_alert(self, alert):
             calls.append(("queue_alert", alert))
 
+        def welcome_back(self):
+            calls.append(("welcome_back",))
+
+        def cancel_welcome(self):
+            calls.append(("cancel_welcome",))
+
     class FakeWatcher:
         def __init__(self, vk, on_event):
             pass
@@ -149,6 +155,12 @@ def fakes(monkeypatch, calls, tmp_path):
             calls.append(("apps ducker", "closed"))
 
     monkeypatch.setattr(entry, "SessionDucker", FakeSessionDucker)
+
+    def fake_load_detector():  # never the real model or its download
+        calls.append(("load_detector",))
+        return None
+
+    monkeypatch.setattr(entry, "load_detector", fake_load_detector)
 
 
 def steps(calls):
@@ -1866,3 +1878,159 @@ def test_a_wake_makes_a_page_hold_stale(monkeypatch, fakes, calls):
     app_kwargs["on_wake"](0.9)
     made["control"]("up")  # stale: the wake came after the page's press
     assert drain(events) == ["down", "wake 0.9"]
+
+
+# --- the camera (Task 10) ---
+
+
+@pytest.fixture
+def wirings(monkeypatch):
+    made = []
+
+    class SpyWiring(entry.CameraWiring):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(entry, "CameraWiring", SpyWiring)
+    return made
+
+
+def camera_settings(monkeypatch, **extra):
+    monkeypatch.setattr(
+        entry,
+        "load_settings",
+        lambda: Settings(anthropic_api_key="k", camera_token="c" * 20, **extra),
+    )
+
+
+def test_the_detector_loads_only_with_a_camera_token(fakes, calls, wirings):
+    assert entry.main() == 0
+    assert ("load_detector",) not in calls
+    (wiring,) = wirings
+    assert not wiring.presence_on
+
+
+def test_with_a_camera_token_the_detector_loads_and_presence_is_on(
+    monkeypatch, fakes, calls, wirings
+):
+    camera_settings(monkeypatch, camera=True)
+
+    class Detector:
+        def detect(self, bgr):
+            return []
+
+    monkeypatch.setattr(entry, "load_detector", lambda: Detector())
+    assert entry.main() == 0
+    (wiring,) = wirings
+    assert wiring.presence_on
+    assert wiring.hub._stream is True  # the camera switch was on at startup
+    assert wiring._stopped  # the tick and the runner stopped at shutdown
+
+
+def test_a_failed_detector_leaves_everything_else_working(monkeypatch, fakes, calls, wirings):
+    camera_settings(monkeypatch, camera=True)
+    assert entry.main() == 0  # the fake load_detector gives None, as a failed one does
+    assert ("load_detector",) in calls
+    (wiring,) = wirings
+    assert not wiring.presence_on
+    assert wiring.hub._stream is False
+    assert ("start_server", "app", "127.0.0.1", 8765) in calls
+    assert "orchestrator shutdown" in steps(calls)
+
+
+def test_one_hub_goes_to_the_server_the_dashboard_and_the_status(
+    monkeypatch, fakes, calls, looks, wirings
+):
+    camera_settings(monkeypatch)
+    _, _, dash = looks
+    seen = {}
+
+    async def start_and_ask(app, port):
+        routes = {
+            r.path: r.endpoint for r in app.routes if "GET" in (getattr(r, "methods", None) or ())
+        }
+        seen["status"] = await routes["/api/status"]()
+        return None
+
+    monkeypatch.setattr(entry, "start_dashboard", start_and_ask)
+    assert entry.main() == 0
+    (wiring,) = wirings
+    (app_kwargs,) = [c[1] for c in calls if isinstance(c, tuple) and c[0] == "create_app"]
+    assert app_kwargs["camera"] is wiring.hub
+    (kwargs,) = dash
+    assert kwargs["camera"] is wiring.hub
+    assert seen["status"]["camera"] == {"enabled": True, "connected": False, "sensor": ""}
+
+
+def test_the_camera_settings_hook_and_the_look_driver_are_wired(
+    monkeypatch, fakes, calls, looks, wirings
+):
+    lives = []
+
+    class SpyLive(entry.LiveSettings):
+        def __init__(self, settings):
+            super().__init__(settings)
+            lives.append(self)
+
+    monkeypatch.setattr(entry, "LiveSettings", SpyLive)
+    assert entry.main() == 0
+    (wiring,) = wirings
+    (live,) = lives
+    (driver,), _, _ = looks
+    assert wiring.on_settings_now in live._now_hooks
+    assert wiring._look_driver is driver
+    assert wiring._settings() is live.latest
+
+
+def test_the_welcome_back_goes_to_the_orchestrator(fakes, calls, wirings):
+    assert entry.main() == 0
+    (wiring,) = wirings
+    wiring._welcome_back()
+    wiring._cancel_welcome()
+    assert [c for c in calls if c in (("welcome_back",), ("cancel_welcome",))] == [
+        ("welcome_back",),
+        ("cancel_welcome",),
+    ]
+
+
+class FakeCameraTools:
+    def __init__(self):
+        self.connected = False
+
+    def tools(self):
+        from desk_buddy.tools.registry import Tool
+
+        return [
+            Tool(
+                name="look",
+                description="d",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                func=lambda: "x",
+            )
+        ]
+
+
+def test_look_is_offered_only_when_the_camera_is_on_and_connected(monkeypatch):
+    monkeypatch.setattr(entry, "create_chat", lambda *a, **k: object())
+    camera = FakeCameraTools()
+    off = Settings(anthropic_api_key="k", camera=False)
+    on = Settings(anthropic_api_key="k", camera=True)
+    brain = entry.Brain(off, bus=entry.EventBus(), camera=camera)
+    assert "look" not in brain.tools
+    brain.on_settings(off, on)  # on, but no camera
+    assert "look" not in brain.tools
+    camera.connected = True
+    assert "look" not in brain.tools  # not mid-question
+    brain.before_question()
+    assert "look" in brain.tools
+    tools = brain.tools
+    brain.before_question()
+    assert brain.tools is tools  # nothing changed: no rebuild
+    camera.connected = False
+    brain.before_question()
+    assert "look" not in brain.tools
+    camera.connected = True
+    brain.before_question()
+    brain.on_settings(on, off)  # switched off: gone at the next question
+    assert "look" not in brain.tools

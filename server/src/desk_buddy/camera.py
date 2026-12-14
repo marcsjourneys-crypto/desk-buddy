@@ -118,7 +118,8 @@ class CameraLink:
 class CameraHub:
     """The one connected camera (the newest wins). On the event loop only, except
     snapshot_threadsafe. on_frame(pixels, now) gets each presence frame (160x120 RGB565,
-    two bytes a pixel, big-endian) while the stream is on; it runs on the loop and must be quick."""
+    two bytes a pixel, big-endian) while the stream is on; it runs on the loop and must be quick.
+    on_detach() runs on the loop when the camera goes (not when a newer one replaces it)."""
 
     def __init__(
         self,
@@ -126,10 +127,12 @@ class CameraHub:
         *,
         clock: Callable[[], float] = time.monotonic,
         on_frame: Callable[[bytes, float], None] | None = None,
+        on_detach: Callable[[], None] | None = None,
     ) -> None:
         self._bus = bus
         self._clock = clock
         self._on_frame = on_frame
+        self._on_detach = on_detach
         self._link: Any = None
         self._stream = False
         self._flip = False
@@ -170,6 +173,11 @@ class CameraHub:
         self._link = None
         self._fail_pending()
         self._publish()
+        if self._on_detach is not None:
+            try:
+                self._on_detach()
+            except Exception:
+                log.exception("Camera detach hook failed")
         return True
 
     def _publish(self) -> None:
