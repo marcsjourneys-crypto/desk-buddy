@@ -2,12 +2,12 @@
 
 Where the project stands, so work can resume after a break. Update this when a milestone moves.
 
-## 2026-12-13 — Camera (in progress: tasks 1–11 of 13 built; 11 in review)
+## 2026-12-13 — Camera (in progress: tasks 1–11 of 13 done)
 
 - **Plan:** `docs/plans/2026-12-13-camera.md` (design `…-camera-design.md`, probe `docs/spikes/2026-12-13-camera-probe/`). A separate ESP32-S3-CAM board (GC2145 sensor, COM11) on CARL's face: "what do you see?" (`look`) and presence (welcome back, asleep while away, the eyes follow).
 - **Done and reviewed:** 1 settings and `CAMERA_TOKEN`, 2 the `/camera` protocol, 3 the camera hub and link, 4 the face detector (YuNet on onnxruntime, now a direct dependency), 5 presence, 6 the eyes (gaze, asleep while away), 7 the welcome-back line (optional alert: skipped while CARL is busy, dropped on a key, wake, Stop or Forget or after 15 s), 8 the `look` tool (picture to Claude only, `(you took a snapshot)` in memory), 9 the Live tab thumbnail and camera chip (`GET /api/camera/snapshot/{id}`, token-gated), 10 the wiring (`camera_wiring.py`; the face model loads in the background with a 60 s deadline, and the camera streams only once it has). 4039 server tests pass.
 - **Changed 2026-12-14 after a real-face test:** the presence stream is colour (160×120 RGB565, 38.4 KB a frame), not gray: YuNet scored the user's face 0.45–0.77 in colour against 0.10–0.55 in gray (`docs/decisions.md`). The byte order (big-endian) must be confirmed on the board in Task 11.
-- **Task 11** (`camera/`: header, RGB565 shrink 31.6 ms a VGA frame, message parsing; 18/18 Unity tests on the board) committed as 935cdbc, review pending.
+- **Task 11** (`camera/`: header, RGB565 shrink 31.6 ms a VGA frame, message parsing; 18/18 Unity tests on the board) committed as 935cdbc and reviewed (ready to merge). Fold into Task 12: `buildHello` refuses a token over 256, fw over 40 or a bad sensor name (or `token` in the serial menu caps it); tests for `\\`/`\n` escaping and the exact buffer boundary in both builders; in `cam.cpp` check the frame's format, 640×480 and length before the shrink; the 38,408-byte presence buffer allocated once on the heap.
 - **Next:** 12 (camera firmware: capture, link, serial menu; needs the user: they type `wifi`/`token` over serial and add `CAMERA_TOKEN` to `server/.env` themselves; confirm the RGB565 byte order with something red), 13 (docs, incl. the `snapshot_id` rename, and the check).
 - **Left for later (optional):** in `look_driver._checked_gaze`, also catch `ArithmeticError` and require a 2-item tuple.
 - **Not pushed.** Push only when the user asks.
