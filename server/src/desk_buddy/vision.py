@@ -4,9 +4,11 @@ and checked against a fixed SHA-256 every time it's found or fetched."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,7 +71,7 @@ def find_model(models_dir: str | Path | None = None, opener: Opener = urlopen) -
         return path
     log.info("Downloading the face model (about 230 KB)…")
     folder.mkdir(parents=True, exist_ok=True)
-    temp = folder / f".download-{MODEL_NAME}"
+    temp: Path | None = None
     try:
         with opener(MODEL_URL, timeout=DOWNLOAD_TIMEOUT_S) as response:
             data = response.read(MAX_MODEL_BYTES + 1)
@@ -77,17 +79,29 @@ def find_model(models_dir: str | Path | None = None, opener: Opener = urlopen) -
             raise ModelError("Couldn't get the face model: the download is too large")
         if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
             raise ModelError("Couldn't get the face model: the download doesn't match its hash")
-        temp.write_bytes(data)
+        # A name of its own, so two calls at once never write the same temp file.
+        with tempfile.NamedTemporaryFile(
+            dir=folder, prefix=".download-", suffix=".onnx", delete=False
+        ) as out:
+            temp = Path(out.name)
+            out.write(data)
         os.replace(temp, path)
     except ModelError:
-        path.unlink(missing_ok=True)
+        _remove(path)
         raise
     except Exception as exc:
-        path.unlink(missing_ok=True)
+        _remove(path)
         raise ModelError(f"Couldn't get the face model: {exc}") from exc
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            _remove(temp)
     return path
+
+
+def _remove(path: Path) -> None:
+    """Best effort: a locked file must never replace the error being raised."""
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def fit_input(gray: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
@@ -96,6 +110,8 @@ def fit_input(gray: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
     that fits, padded with zeros at the bottom and right; a dynamic one gets the frame as
     is, padded to multiples of 32."""
     height, width = shape[2], shape[3]
+    if isinstance(height, int) != isinstance(width, int):
+        raise ValueError(f"model input {shape} has one fixed and one dynamic dimension")
     if isinstance(height, int) and isinstance(width, int):
         scale = min(width // FRAME_W, height // FRAME_H)
         if scale < 1:
@@ -192,6 +208,8 @@ class FaceDetector:
         """Faces in a (120, 160) uint8 frame, largest first."""
         if gray.shape != (FRAME_H, FRAME_W):
             raise ValueError(f"expected a {FRAME_W}x{FRAME_H} frame, got {gray.shape}")
+        if gray.dtype != np.uint8:
+            raise ValueError(f"expected a uint8 frame, got {gray.dtype}")
         tensor, scale = fit_input(gray, self._shape)
         results = self._session.run(self._names, {self._input: tensor})
         outputs = dict(zip(self._names, results, strict=True))

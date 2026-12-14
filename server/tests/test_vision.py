@@ -70,6 +70,56 @@ def test_a_failed_download_is_a_model_error(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_locked_bad_file_still_raises_the_model_error(tmp_path, monkeypatch):
+    (tmp_path / vision.MODEL_NAME).write_bytes(b"corrupt")
+    real_unlink = vision.Path.unlink
+
+    def locked(self, missing_ok=False):
+        if self.name == vision.MODEL_NAME:
+            raise PermissionError("in use")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(vision.Path, "unlink", locked)
+    with pytest.raises(ModelError, match="hash"):
+        find_model(tmp_path, opener=Opener(b"something else"))
+    with pytest.raises(ModelError, match="no network"):
+        find_model(tmp_path, opener=Broken())
+    assert sorted(p.name for p in tmp_path.iterdir()) == [vision.MODEL_NAME]
+
+
+class Broken:
+    def __call__(self, url, timeout):
+        raise OSError("no network")
+
+
+def test_each_download_uses_its_own_temp_file(tmp_path, monkeypatch):
+    temps = []
+    real_replace = vision.os.replace
+
+    def spy(src, dst):
+        temps.append(src)
+        assert sorted(p.name for p in tmp_path.iterdir()).count(vision.MODEL_NAME) <= 1
+        real_replace(src, dst)
+
+    monkeypatch.setattr(vision.os, "replace", spy)
+    find_model(tmp_path, opener=Opener())
+    (tmp_path / vision.MODEL_NAME).write_bytes(b"corrupt")
+    find_model(tmp_path, opener=Opener())
+    assert len(temps) == 2 and temps[0] != temps[1]
+    assert all(t.parent == tmp_path for t in map(vision.Path, temps))
+    assert sorted(p.name for p in tmp_path.iterdir()) == [vision.MODEL_NAME]
+
+
+def test_the_temp_file_is_removed_when_the_move_fails(tmp_path, monkeypatch):
+    def refuse(src, dst):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(vision.os, "replace", refuse)
+    with pytest.raises(ModelError):
+        find_model(tmp_path, opener=Opener())
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_the_default_folder_is_under_app_data(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     path = find_model(opener=Opener())
@@ -105,6 +155,12 @@ def test_fit_input_pads_a_dynamic_shape_to_multiples_of_32():
     assert tensor.shape == (1, 3, 128, 160)
     assert np.array_equal(tensor[0, 2, :120], gray.astype(np.float32))
     assert not tensor[0, :, 120:].any()
+
+
+@pytest.mark.parametrize("shape", [[1, 3, 640, "width"], [1, 3, None, 640]])
+def test_fit_input_refuses_a_half_fixed_shape(shape):
+    with pytest.raises(ValueError):
+        fit_input(frame(), shape)
 
 
 def outputs(pad_w, pad_h, hot=None):
@@ -192,3 +248,10 @@ def test_detect_refuses_a_wrong_frame_shape():
     detector = vision.FaceDetector.__new__(vision.FaceDetector)
     with pytest.raises(ValueError):
         detector.detect(np.zeros((120, 161), np.uint8))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.int16, np.uint16])
+def test_detect_refuses_a_frame_that_isnt_uint8(dtype):
+    detector = vision.FaceDetector.__new__(vision.FaceDetector)
+    with pytest.raises(ValueError):
+        detector.detect(np.zeros((120, 160), dtype))
