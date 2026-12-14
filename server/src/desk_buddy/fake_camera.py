@@ -16,12 +16,12 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from desk_buddy.link.camera_protocol import (
-    GRAY_BYTES,
-    GRAY_HEIGHT,
-    GRAY_WIDTH,
     HEADER,
-    KIND_GRAY,
     KIND_JPEG,
+    KIND_RGB565,
+    RGB565_BYTES,
+    RGB565_HEIGHT,
+    RGB565_WIDTH,
 )
 
 log = logging.getLogger("desk_buddy.fake_camera")
@@ -68,9 +68,11 @@ class FakeCamera:
     async def send_bytes(self, data: bytes) -> None:
         await self.ws.send(data)
 
-    async def send_gray(self, pixels: bytes = bytes(GRAY_BYTES)) -> None:
-        """A presence frame (160x120, one byte a pixel). Any length is sent as given."""
-        await self.send_bytes(HEADER.pack(KIND_GRAY, 0, 0, GRAY_WIDTH, GRAY_HEIGHT) + pixels)
+    async def send_rgb565(self, pixels: bytes = bytes(RGB565_BYTES)) -> None:
+        """A presence frame (160x120 RGB565, two bytes a pixel, big-endian). Any length is
+        sent as given."""
+        header = HEADER.pack(KIND_RGB565, 0, 0, RGB565_WIDTH, RGB565_HEIGHT)
+        await self.send_bytes(header + pixels)
 
     async def send_jpeg(self, id_: int, data: bytes, size: tuple[int, int] = SNAPSHOT_SIZE) -> None:
         await self.send_bytes(HEADER.pack(KIND_JPEG, 0, id_, *size) + data)

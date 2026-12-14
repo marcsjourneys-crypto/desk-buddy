@@ -6,7 +6,15 @@ import numpy as np
 import pytest
 
 from desk_buddy import vision
-from desk_buddy.vision import Face, ModelError, decode, find_model, fit_input, nms
+from desk_buddy.vision import (
+    Face,
+    ModelError,
+    decode,
+    find_model,
+    fit_input,
+    nms,
+    rgb565_to_bgr,
+)
 
 GOOD = b"pretend this is an onnx model"
 
@@ -127,17 +135,68 @@ def test_the_default_folder_is_under_app_data(monkeypatch, tmp_path):
 
 
 def frame():
-    return np.arange(120 * 160, dtype=np.uint32).reshape(120, 160).astype(np.uint8)
+    """A (120, 160, 3) BGR frame whose three channels all differ."""
+    n = np.arange(120 * 160 * 3, dtype=np.uint32).reshape(120, 160, 3)
+    return (n * 7 % 251).astype(np.uint8)
+
+
+def be(*pixels):
+    """RGB565 pixels as big-endian bytes."""
+    return b"".join(p.to_bytes(2, "big") for p in pixels)
+
+
+@pytest.mark.parametrize(
+    ("pixel", "bgr"),
+    [
+        (0xF800, (0, 0, 255)),  # red
+        (0x07E0, (0, 255, 0)),  # green
+        (0x001F, (255, 0, 0)),  # blue
+        (0xFFFF, (255, 255, 255)),
+        (0x0000, (0, 0, 0)),
+        (0x8410, (132, 130, 132)),  # 16, 32, 16 out of 31, 63, 31
+        (0x0821, (8, 4, 8)),  # the lowest bit of each channel
+    ],
+)
+def test_rgb565_to_bgr_known_pixels(pixel, bgr):
+    out = rgb565_to_bgr(be(pixel), width=1, height=1)
+    assert out.dtype == np.uint8 and out.shape == (1, 1, 3)
+    assert tuple(int(v) for v in out[0, 0]) == bgr
+
+
+def test_rgb565_to_bgr_reads_the_high_byte_first():
+    # Red is F8 00 on the wire; read little-endian it would be 00 F8, a dim green-blue.
+    assert tuple(rgb565_to_bgr(b"\xf8\x00", 1, 1)[0, 0]) == (0, 0, 255)
+    assert tuple(rgb565_to_bgr(b"\x00\xf8", 1, 1)[0, 0]) != (0, 0, 255)
+
+
+def test_rgb565_to_bgr_keeps_rows_and_columns_in_order():
+    data = be(0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000, 0xF800)  # 3 wide, 2 high
+    out = rgb565_to_bgr(data, width=3, height=2)
+    assert out.shape == (2, 3, 3)
+    assert tuple(out[0, 1]) == (0, 255, 0)
+    assert tuple(out[1, 0]) == (255, 255, 255)
+    assert tuple(out[1, 2]) == (0, 0, 255)
+
+
+def test_rgb565_to_bgr_defaults_to_the_camera_frame():
+    out = rgb565_to_bgr(bytes(38400))
+    assert out.shape == (120, 160, 3) and out.dtype == np.uint8 and not out.any()
+
+
+@pytest.mark.parametrize("size", [0, 19200, 38399, 38401])
+def test_rgb565_to_bgr_refuses_the_wrong_length(size):
+    with pytest.raises(ValueError):
+        rgb565_to_bgr(bytes(size))
 
 
 def test_fit_input_scales_up_into_a_fixed_shape():
-    gray = frame()
-    tensor, scale = fit_input(gray, [1, 3, 640, 640])
+    bgr = frame()
+    tensor, scale = fit_input(bgr, [1, 3, 640, 640])
     assert scale == 4
     assert tensor.shape == (1, 3, 640, 640) and tensor.dtype == np.float32
-    big = np.repeat(np.repeat(gray, 4, axis=0), 4, axis=1).astype(np.float32)
-    for channel in range(3):
-        assert np.array_equal(tensor[0, channel, :480, :], big)
+    big = np.repeat(np.repeat(bgr, 4, axis=0), 4, axis=1).astype(np.float32)
+    for channel in range(3):  # B, G, R planes, in that order
+        assert np.array_equal(tensor[0, channel, :480, :], big[:, :, channel])
     assert not tensor[0, :, 480:, :].any()
 
 
@@ -149,11 +208,11 @@ def test_fit_input_pads_on_the_right_when_the_width_is_spare():
 
 
 def test_fit_input_pads_a_dynamic_shape_to_multiples_of_32():
-    gray = frame()
-    tensor, scale = fit_input(gray, [1, 3, "height", None])
+    bgr = frame()
+    tensor, scale = fit_input(bgr, [1, 3, "height", None])
     assert scale == 1
     assert tensor.shape == (1, 3, 128, 160)
-    assert np.array_equal(tensor[0, 2, :120], gray.astype(np.float32))
+    assert np.array_equal(tensor[0, 2, :120], bgr[:, :, 2].astype(np.float32))
     assert not tensor[0, :, 120:].any()
 
 
@@ -239,19 +298,20 @@ def test_detect_runs_the_session_and_sorts_by_area(monkeypatch):
     detector._input = "input"
     detector._shape = [1, 3, 640, 640]
     detector._names = list(out)
-    faces = detector.detect(np.zeros((120, 160), np.uint8))
+    faces = detector.detect(np.zeros((120, 160, 3), np.uint8))
     assert detector._session.fed["input"].shape == (1, 3, 640, 640)
     assert [f.w for f in faces] == pytest.approx([24, 16])
 
 
-def test_detect_refuses_a_wrong_frame_shape():
+@pytest.mark.parametrize("shape", [(120, 160), (120, 161, 3), (160, 120, 3), (120, 160, 4)])
+def test_detect_refuses_a_wrong_frame_shape(shape):
     detector = vision.FaceDetector.__new__(vision.FaceDetector)
-    with pytest.raises(ValueError):
-        detector.detect(np.zeros((120, 161), np.uint8))
+    with pytest.raises(ValueError, match="BGR"):
+        detector.detect(np.zeros(shape, np.uint8))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.int16, np.uint16])
 def test_detect_refuses_a_frame_that_isnt_uint8(dtype):
     detector = vision.FaceDetector.__new__(vision.FaceDetector)
     with pytest.raises(ValueError):
-        detector.detect(np.zeros((120, 160), dtype))
+        detector.detect(np.zeros((120, 160, 3), dtype))

@@ -3,7 +3,7 @@
 `CameraHub` is used from the event loop only, except `snapshot_threadsafe` (the tool
 thread). It keeps the stream wish and the picture settings, so a camera that connects (or
 reconnects) gets them at once; asks for snapshots by id; keeps the last few; and hands the
-gray presence frames to `on_frame`, at most MAX_GRAY_PER_SECOND of them.
+colour (RGB565) presence frames to `on_frame`, at most MAX_FRAMES_PER_SECOND of them.
 """
 
 from __future__ import annotations
@@ -27,8 +27,8 @@ log = logging.getLogger(__name__)
 
 MAX_OUTBOX = 16  # the camera gets a few small text messages; more means it isn't reading
 CLOSE_TIMEOUT = 2.0  # seconds close() waits for the socket to close
-MAX_GRAY_PER_SECOND = 10  # presence frames handed on; more are dropped
-GRAY_QUIET_SECONDS = 1.0  # a flood is logged again after this long without drops
+MAX_FRAMES_PER_SECOND = 10  # presence frames handed on; more are dropped
+FLOOD_QUIET_SECONDS = 1.0  # a flood is logged again after this long without drops
 KEEP_SNAPSHOTS = 5  # the last snapshots, in memory only (the Live tab shows them)
 SNAPSHOT_TIMEOUT = 3.0
 MAX_PENDING = 4  # snapshots waiting at once; more are refused as busy
@@ -117,8 +117,8 @@ class CameraLink:
 
 class CameraHub:
     """The one connected camera (the newest wins). On the event loop only, except
-    snapshot_threadsafe. on_frame(pixels, now) gets each gray presence frame (160x120,
-    one byte a pixel) while the stream is on; it runs on the loop and must be quick."""
+    snapshot_threadsafe. on_frame(pixels, now) gets each presence frame (160x120 RGB565,
+    two bytes a pixel, big-endian) while the stream is on; it runs on the loop and must be quick."""
 
     def __init__(
         self,
@@ -137,7 +137,7 @@ class CameraHub:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[bytes]] = {}
         self._kept: OrderedDict[int, bytes] = OrderedDict()
-        self._gray_times: deque[float] = deque()
+        self._frame_times: deque[float] = deque()
         self._last_drop: float | None = None
 
     @property
@@ -184,7 +184,7 @@ class CameraHub:
     def set_stream(self, on: bool) -> None:
         """Presence frames on or off, now and for every camera that connects later."""
         self._stream = bool(on)
-        self._gray_times.clear()
+        self._frame_times.clear()
         if self._link is not None:
             self._link.send(camera_protocol.stream(self._stream))
 
@@ -200,8 +200,8 @@ class CameraHub:
         """A parsed binary frame from `link`; ignored unless it is the attached camera."""
         if link is not self._link:
             return
-        if frame.kind == "gray":
-            self._on_gray(frame.payload)
+        if frame.kind == "rgb565":
+            self._on_presence_frame(frame.payload)
         elif frame.kind == "jpeg":
             future = self._pending.pop(frame.id, None)
             if future is None or future.done():
@@ -218,18 +218,18 @@ class CameraHub:
         if future is not None and not future.done():
             future.set_exception(CameraTimeout("the camera's capture failed"))
 
-    def _on_gray(self, pixels: bytes) -> None:
+    def _on_presence_frame(self, pixels: bytes) -> None:
         if not self._stream or self._on_frame is None:
             return
         now = self._clock()
-        while self._gray_times and self._gray_times[0] <= now - 1.0:
-            self._gray_times.popleft()
-        if len(self._gray_times) >= MAX_GRAY_PER_SECOND:
-            if self._last_drop is None or now - self._last_drop >= GRAY_QUIET_SECONDS:
+        while self._frame_times and self._frame_times[0] <= now - 1.0:
+            self._frame_times.popleft()
+        if len(self._frame_times) >= MAX_FRAMES_PER_SECOND:
+            if self._last_drop is None or now - self._last_drop >= FLOOD_QUIET_SECONDS:
                 log.warning("Camera frame flood: dropping")
             self._last_drop = now
             return
-        self._gray_times.append(now)
+        self._frame_times.append(now)
         try:
             self._on_frame(pixels, now)
         except Exception:

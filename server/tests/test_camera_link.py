@@ -11,7 +11,7 @@ import pytest
 
 from desk_buddy.camera import (
     KEEP_SNAPSHOTS,
-    MAX_GRAY_PER_SECOND,
+    MAX_FRAMES_PER_SECOND,
     MAX_PENDING,
     CameraHub,
     CameraLink,
@@ -23,7 +23,7 @@ from desk_buddy.camera import MAX_OUTBOX as CAMERA_OUTBOX
 from desk_buddy.events import EventBus
 from desk_buddy.fake_camera import FakeCamera
 from desk_buddy.fake_robot import FakeRobot
-from desk_buddy.link.camera_protocol import GRAY_BYTES, MAX_ID, CameraHello, Frame
+from desk_buddy.link.camera_protocol import MAX_ID, RGB565_BYTES, CameraHello, Frame
 from desk_buddy.link.switch import DeviceSwitch
 from desk_buddy.server import (
     CLOSE_BAD_TOKEN,
@@ -253,7 +253,7 @@ def test_without_a_camera_token_or_hub_the_camera_is_refused(hub_given):
     asyncio.run(run())
 
 
-def test_gray_frames_reach_on_frame_only_while_streaming_and_bad_ones_are_dropped():
+def test_presence_frames_reach_on_frame_only_while_streaming_and_bad_ones_are_dropped():
     async def run():
         frames = []
         hub = CameraHub(on_frame=lambda pixels, now: frames.append(pixels))
@@ -261,11 +261,11 @@ def test_gray_frames_reach_on_frame_only_while_streaming_and_bad_ones_are_droppe
             camera = await connected_camera(base, hub)
             hub.set_stream(True)
             assert await camera.recv() == {"type": "stream", "on": True}
-            await camera.send_gray(bytes(GRAY_BYTES - 1))  # wrong size: dropped
+            await camera.send_rgb565(bytes(RGB565_BYTES - 1))  # wrong size: dropped
             await camera.send_text("not json")  # bad: dropped, the link stays
-            await camera.send_gray(b"\x07" * GRAY_BYTES)
+            await camera.send_rgb565(b"\x07" * RGB565_BYTES)
             await until(lambda: frames)
-            assert frames == [b"\x07" * GRAY_BYTES]
+            assert frames == [b"\x07" * RGB565_BYTES]
             await camera.close()
 
     asyncio.run(run())
@@ -357,7 +357,7 @@ def test_the_token_never_reaches_the_log(caplog):
             await camera.connect()
             await until(lambda: hub.connected)
             await camera.send_text("bad")
-            await camera.send_gray(b"short")
+            await camera.send_rgb565(b"short")
             await camera.close()
             await until(lambda: not hub.connected)
 
@@ -372,34 +372,34 @@ def test_the_token_never_reaches_the_log(caplog):
 # --- The hub on its own ---
 
 
-def gray(byte=0):
-    return Frame("gray", 0, 160, 120, bytes([byte]) * GRAY_BYTES)
+def rgb(byte=0):
+    return Frame("rgb565", 0, 160, 120, bytes([byte]) * RGB565_BYTES)
 
 
 def jpeg(id_, data=JPEG):
     return Frame("jpeg", id_, 640, 480, data)
 
 
-def test_gray_frames_are_limited_to_ten_a_second(caplog):
+def test_presence_frames_are_limited_to_ten_a_second(caplog):
     clock = Clock()
     got = []
     hub = CameraHub(clock=clock, on_frame=lambda pixels, now: got.append(now))
     link = FakeLink()
     hub.attach(link)
-    hub.on_binary(link, gray())
+    hub.on_binary(link, rgb())
     assert got == []  # not streaming
     hub.set_stream(True)
-    for _ in range(MAX_GRAY_PER_SECOND + 1):
-        hub.on_binary(link, gray())
-    assert len(got) == MAX_GRAY_PER_SECOND
+    for _ in range(MAX_FRAMES_PER_SECOND + 1):
+        hub.on_binary(link, rgb())
+    assert len(got) == MAX_FRAMES_PER_SECOND
     assert "Camera frame flood: dropping" in caplog.text
     clock.now += 1.0
-    hub.on_binary(link, gray())
-    assert len(got) == MAX_GRAY_PER_SECOND + 1
+    hub.on_binary(link, rgb())
+    assert len(got) == MAX_FRAMES_PER_SECOND + 1
     hub.set_stream(False)
     clock.now += 1.0
-    hub.on_binary(link, gray())
-    assert len(got) == MAX_GRAY_PER_SECOND + 1
+    hub.on_binary(link, rgb())
+    assert len(got) == MAX_FRAMES_PER_SECOND + 1
 
 
 def test_a_failing_frame_hook_never_raises():
@@ -410,7 +410,7 @@ def test_a_failing_frame_hook_never_raises():
     link = FakeLink()
     hub.attach(link)
     hub.set_stream(True)
-    hub.on_binary(link, gray())  # logged, not raised
+    hub.on_binary(link, rgb())  # logged, not raised
 
 
 def test_no_camera_is_unavailable():
@@ -492,7 +492,7 @@ def test_on_frame_runs_on_the_loop_thread():
             camera = await connected_camera(base, hub)
             hub.set_stream(True)
             await camera.recv()
-            await camera.send_gray()
+            await camera.send_rgb565()
             await until(lambda: threads)
             assert threads == [threading.get_ident()]
             await camera.close()
@@ -521,7 +521,7 @@ def test_frames_from_a_link_that_isnt_attached_are_ignored():
         old, new = FakeLink("old"), FakeLink("new")
         hub.attach(new)
         hub.set_stream(True)
-        hub.on_binary(old, gray())
+        hub.on_binary(old, rgb())
         assert got == []
         task = asyncio.create_task(hub.snapshot(timeout=1))
         await asyncio.sleep(0)

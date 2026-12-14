@@ -23,7 +23,7 @@ Not now: face tracking with the head (the servos are off the robot for now), gat
 
 ```
 ESP32-S3-CAM (on CARL's face)            PC server
-  GC2145 → gray 160×120, ~4/s  ──WS /camera──▶  presence.py: YuNet (onnxruntime)
+  GC2145 → RGB565 160×120, ~4/s ──WS /camera──▶  presence.py: YuNet (onnxruntime)
   on request: colour JPEG       ◀── token ──     → face → gaze + here/away
                                                  look tool → JPEG → Claude + Live tab
 ```
@@ -44,14 +44,14 @@ Same pattern as `/robot`; documented in `docs/protocol.md`.
 - Close codes as the robot's: 4001 bad token, 4002 no valid hello, 4003 replaced (the newest camera wins), 1011 send-queue overflow. Hardening as the robot's: per-IP bad-token throttle, half-open cap, bounded send queue, bad messages logged once per burst.
 - Server → camera: `welcome {flip, rotate}`, `stream {on}` (presence frames on or off; off while the camera switch is off, so the board sends nothing), `snapshot {id}`.
 - Camera → server: binary frames with a small fixed header (kind, id, width, height) then the data:
-  - **gray**: exactly 160×120 bytes, about 4 a second; any other size, or more than 10 a second, is dropped.
+  - **rgb565** (changed 2026-12-14 from gray; see the plan's "Changes from the design"): exactly 160×120 colour pixels, two bytes each (big-endian RGB565, high byte first, as esp32-camera's buffers come out: 38,400 bytes, about 150 KB/s), about 4 a second; any other size, or more than 10 a second, is dropped.
   - **jpeg**: the answer to a snapshot, by its `id`; at most 60 KB (the server caps every WebSocket frame at 64 KB; the board lowers the JPEG quality until it fits) and starting with the JPEG marker. One nobody asked for is dropped.
   - Text `snapshot_failed {id}` when capture fails.
 
 ## Camera firmware
 
 - The sensor runs continuously at 640×480 RGB565 in PSRAM.
-- Presence: each frame shrunk on the board to 160×120 gray (4×4 block average) and sent only while `stream` is on.
+- Presence: each frame shrunk on the board to 160×120 RGB565 colour (4×4 block average per channel) and sent only while `stream` is on.
 - Snapshot: the current 640×480 frame converted to JPEG (quality about 80, roughly 30–60 KB): enough for "what am I holding?" and about a cent of image tokens.
 - Flip and rotate use the sensor's own mirror and flip registers, so every image is the right way round; set on the dashboard, sent in `welcome`.
 - Same pinned libraries as the robot (links2004 WebSockets 2.7.3, ArduinoJson 7.4.3): no new firmware dependency. The camera driver ships with the pinned Arduino core.
@@ -61,7 +61,7 @@ Same pattern as `/robot`; documented in `docs/protocol.md`.
 
 ## Presence
 
-- **Detection** on a worker thread: YuNet (ONNX, about 230 KB, MIT) on onnxruntime, already in the environment through Piper and faster-whisper, so no new Python dependency; the model is downloaded once into `%LOCALAPPDATA%\desk-buddy`, like Piper's voice. Gray frames are raw pixels, so numpy reads them with no JPEG decoder. Frames padded to 160×128; faces scoring 0.6 or more count, the biggest wins; its centre is smoothed with a short moving average. A frame that arrives while the last is still being processed is dropped.
+- **Detection** on a worker thread: YuNet (ONNX, about 230 KB, MIT) on onnxruntime, already in the environment through Piper and faster-whisper, so no new Python dependency; the model is downloaded once into `%LOCALAPPDATA%\desk-buddy`, like Piper's voice. Presence frames are raw RGB565 pixels, so numpy turns them into the BGR YuNet wants with no JPEG decoder (colour, because YuNet was trained on colour and scores faces far lower in gray). Frames padded to 160×128; faces scoring 0.6 or more count, the biggest wins; its centre is smoothed with a short moving average. A frame that arrives while the last is still being processed is dropped.
 - **Here / away:** here = a face seen in most of the last second; away = no face for `PRESENCE_AWAY` (default 3 min).
 - **Greeting:** on arriving after at least `PRESENCE_GREET_AFTER` (default 10 min) away, CARL says a canned line, editable on the Personality tab ("Welcome back."). It plays only when CARL is idle with no turn running, through the same queue as timer alerts; it never interrupts anything, a key press stops it, and it isn't remembered.
 - **Eyes follow:** while a face is seen and CARL is idle, listening or speaking, the look driver adds an offset to the current look's `gaze_x`/`gaze_y` (0 at the centre, ±40 px at the frame's edge, mirrored so CARL looks at the user). A new `look` only when the gaze moves more than about 4 px, at most 5 a second, blended over about 150 ms. Thinking keeps its own animation; with no face the gaze eases back to the look's own value; Eyes-tab previews always win. No robot firmware change: `gaze_x`/`gaze_y` already exist.
@@ -86,7 +86,7 @@ Same pattern as `/robot`; documented in `docs/protocol.md`.
 
 ## Privacy and safety
 
-Off by default; its own token; frames only ever in memory, never on disk; presence frames are small, gray and dropped after detection; only snapshots leave the PC, only through `look`, only when the user's question needs one; every snapshot is visible on the Live tab.
+Off by default; its own token; frames only ever in memory, never on disk; presence frames are small (160×120), colour and dropped after detection; only snapshots leave the PC, only through `look`, only when the user's question needs one; every snapshot is visible on the Live tab.
 
 ## Testing
 

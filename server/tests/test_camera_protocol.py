@@ -20,10 +20,10 @@ def frame(kind=2, reserved=0, id_=7, width=640, height=480, payload=b"\xff\xd8jp
     return cp.HEADER.pack(kind, reserved, id_, width, height) + payload
 
 
-GRAY = bytes(range(256)) * 75  # 19200 bytes
+RGB = bytes(range(256)) * 150  # 38400 bytes: 160x120 RGB565
 
 
-def gray(id_=0, width=160, height=120, payload=GRAY) -> bytes:
+def rgb(id_=0, width=160, height=120, payload=RGB) -> bytes:
     return frame(1, 0, id_, width, height, payload)
 
 
@@ -136,14 +136,20 @@ def test_jpeg_edges():
     assert f is not None and len(f.payload) == cp.MAX_JPEG
 
 
-def test_gray_good():
-    f = cp.parse_frame(gray())
+def test_rgb565_good():
+    assert cp.KIND_RGB565 == 1
+    assert cp.RGB565_BYTES == len(RGB) == 38400
+    f = cp.parse_frame(rgb())
     assert f is not None
-    assert (f.kind, f.id, f.width, f.height, f.payload) == ("gray", 0, 160, 120, GRAY)
+    assert (f.kind, f.id, f.width, f.height, f.payload) == ("rgb565", 0, 160, 120, RGB)
+
+
+def test_rgb565_frame_fits_the_frame_limit():
+    assert len(rgb()) <= cp.FRAME_LIMIT
 
 
 def test_frame_repr_leaves_out_the_payload():
-    assert len(repr(cp.parse_frame(gray()))) < 200
+    assert len(repr(cp.parse_frame(rgb()))) < 200
 
 
 @pytest.mark.parametrize(
@@ -165,14 +171,15 @@ def test_frame_repr_leaves_out_the_payload():
         frame(payload=b"\x89PNG"),  # wrong magic
         frame(payload=b"\xd8\xff"),
         frame(payload=b"\xff\xd8" + bytes(cp.MAX_JPEG - 1)),  # oversize
-        gray(payload=GRAY[:-1]),  # 19199 bytes
-        gray(payload=GRAY + b"\x00"),
-        gray(payload=b""),
-        gray(id_=1),
-        gray(width=120, height=160),
-        gray(width=161),
-        gray(height=119),
-        frame(1, 1, 0, 160, 120, GRAY),  # reserved on a gray frame
+        rgb(payload=RGB[:-1]),  # 38399 bytes
+        rgb(payload=RGB + b"\x00"),
+        rgb(payload=RGB[:19200]),  # the old gray size
+        rgb(payload=b""),
+        rgb(id_=1),
+        rgb(width=120, height=160),
+        rgb(width=161),
+        rgb(height=119),
+        frame(1, 1, 0, 160, 120, RGB),  # reserved on a presence frame
     ],
 )
 def test_frame_bad(data):
@@ -181,7 +188,7 @@ def test_frame_bad(data):
 
 def test_frame_accepts_a_memoryview_and_bytearray():
     assert cp.parse_frame(bytearray(frame())) is not None
-    assert cp.parse_frame(memoryview(gray())).payload == GRAY
+    assert cp.parse_frame(memoryview(rgb())).payload == RGB
 
 
 def test_frame_limit_matches_the_server():

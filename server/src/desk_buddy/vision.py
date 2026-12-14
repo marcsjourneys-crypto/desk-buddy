@@ -1,6 +1,8 @@
-"""Faces in the camera's 160x120 gray frames: YuNet (OpenCV Zoo, MIT) on onnxruntime,
-decoded in numpy. The model file is downloaded once into %LOCALAPPDATA%\\desk-buddy\\models
-and checked against a fixed SHA-256 every time it's found or fetched."""
+"""Faces in the camera's 160x120 colour frames: YuNet (OpenCV Zoo, MIT) on onnxruntime,
+decoded in numpy. The camera sends RGB565 (link/camera_protocol.py); rgb565_to_bgr turns
+it into the BGR array YuNet wants. The model file is downloaded once into
+%LOCALAPPDATA%\\desk-buddy\\models and checked against a fixed SHA-256 every time it's
+found or fetched."""
 
 from __future__ import annotations
 
@@ -104,11 +106,31 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def fit_input(gray: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
-    """The frame as the model's NCHW float32 input (gray in all three channels, 0-255),
-    and the whole factor it was scaled up by. A fixed input size gets the largest factor
-    that fits, padded with zeros at the bottom and right; a dynamic one gets the frame as
-    is, padded to multiples of 32."""
+def rgb565_to_bgr(data: bytes, width: int = FRAME_W, height: int = FRAME_H) -> np.ndarray:
+    """A big-endian RGB565 picture (two bytes a pixel, high byte first) as a (height,
+    width, 3) uint8 BGR array, each channel stretched to 0-255 by repeating its top bits
+    (a 5-bit 31 and a 6-bit 63 both become 255)."""
+    if len(data) != width * height * 2:
+        raise ValueError(
+            f"expected {width * height * 2} bytes for {width}x{height}, got {len(data)}"
+        )
+    v = np.frombuffer(data, ">u2").reshape(height, width)
+    r = (v >> 11).astype(np.uint8)
+    g = ((v >> 5) & 0x3F).astype(np.uint8)
+    b = (v & 0x1F).astype(np.uint8)
+    out = np.empty((height, width, 3), np.uint8)
+    out[..., 0] = (b << 3) | (b >> 2)
+    out[..., 1] = (g << 2) | (g >> 4)
+    out[..., 2] = (r << 3) | (r >> 2)
+    return out
+
+
+def fit_input(bgr: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
+    """The (120, 160, 3) BGR frame as the model's NCHW float32 input (B, G, R planes,
+    0-255, no normalisation: what YuNet wants), and the whole factor it was scaled up by.
+    A fixed input size gets the largest factor that fits (np.repeat, blocky), padded with
+    zeros at the bottom and right; a dynamic one gets the frame as is, padded to multiples
+    of 32."""
     height, width = shape[2], shape[3]
     if isinstance(height, int) != isinstance(width, int):
         raise ValueError(f"model input {shape} has one fixed and one dynamic dimension")
@@ -120,9 +142,9 @@ def fit_input(gray: np.ndarray, shape: Sequence[Any]) -> tuple[np.ndarray, int]:
     else:
         scale = 1
         pad_h, pad_w = -(-FRAME_H // 32) * 32, -(-FRAME_W // 32) * 32
-    big = np.repeat(np.repeat(gray, scale, axis=0), scale, axis=1)
+    big = np.repeat(np.repeat(bgr, scale, axis=0), scale, axis=1)
     tensor = np.zeros((1, 3, pad_h, pad_w), np.float32)
-    tensor[0, :, : big.shape[0], : big.shape[1]] = big
+    tensor[0, :, : big.shape[0], : big.shape[1]] = big.transpose(2, 0, 1)
     return tensor, scale
 
 
@@ -204,13 +226,16 @@ class FaceDetector:
         self._shape = list(model_input.shape)
         self._names = [o.name for o in self._session.get_outputs()]
 
-    def detect(self, gray: np.ndarray) -> list[Face]:
-        """Faces in a (120, 160) uint8 frame, largest first."""
-        if gray.shape != (FRAME_H, FRAME_W):
-            raise ValueError(f"expected a {FRAME_W}x{FRAME_H} frame, got {gray.shape}")
-        if gray.dtype != np.uint8:
-            raise ValueError(f"expected a uint8 frame, got {gray.dtype}")
-        tensor, scale = fit_input(gray, self._shape)
+    def detect(self, bgr: np.ndarray) -> list[Face]:
+        """Faces in a (120, 160, 3) uint8 BGR frame (rgb565_to_bgr), largest first."""
+        if bgr.shape != (FRAME_H, FRAME_W, 3):
+            raise ValueError(
+                f"expected a {FRAME_W}x{FRAME_H} BGR frame of shape "
+                f"{(FRAME_H, FRAME_W, 3)}, got {bgr.shape}"
+            )
+        if bgr.dtype != np.uint8:
+            raise ValueError(f"expected a uint8 frame, got {bgr.dtype}")
+        tensor, scale = fit_input(bgr, self._shape)
         results = self._session.run(self._names, {self._input: tensor})
         outputs = dict(zip(self._names, results, strict=True))
         pad_h, pad_w = tensor.shape[2], tensor.shape[3]

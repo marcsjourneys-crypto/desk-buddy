@@ -1,7 +1,7 @@
 """Presence: is the user at the desk, and where is their face?
 
 Presence turns the face detector's results (vision.Face boxes in the camera's 160x120
-gray frames) into a PresenceView and calls on_change(view) whenever `here` or the gaze
+colour frames) into a PresenceView and calls on_change(view) whenever `here` or the gaze
 changes. It is pure apart from its injected clock (the default `now`) and not thread-safe:
 everything is called on the event loop. PresenceRunner runs the detector on a worker
 thread and hands each result back to the loop.
@@ -47,7 +47,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from desk_buddy.vision import FRAME_H, FRAME_W, Face
+from desk_buddy.vision import FRAME_H, FRAME_W, Face, rgb565_to_bgr
 
 log = logging.getLogger(__name__)
 
@@ -207,11 +207,12 @@ class Presence:
 
 
 class Detector(Protocol):
-    def detect(self, gray: np.ndarray) -> list[Face]: ...
+    def detect(self, bgr: np.ndarray) -> list[Face]: ...
 
 
 class PresenceRunner:
-    """Runs the detector on one worker thread. submit() is called on the loop; a frame
+    """Runs the detector on one worker thread. submit() is called on the loop with the
+    camera's RGB565 bytes, turned into BGR on the worker (rgb565_to_bgr); a frame
     that arrives while the last is still being processed is dropped. Each result goes back
     to the loop with loop.call_soon_threadsafe and is fed there only if presence.reset()
     hasn't been called since the frame was submitted and the runner isn't closed, so a
@@ -241,8 +242,7 @@ class PresenceRunner:
     def _work(self, gen: int, pixels: bytes, now: float) -> None:
         try:
             try:
-                gray = np.frombuffer(pixels, np.uint8).reshape(FRAME_H, FRAME_W)
-                faces = self._detector.detect(gray)
+                faces = self._detector.detect(rgb565_to_bgr(pixels))
             except Exception as e:
                 kind = type(e).__name__
                 if kind not in self._failed:

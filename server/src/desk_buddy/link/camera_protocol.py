@@ -3,6 +3,12 @@
 Text frames are JSON objects with a "type"; pictures are binary frames: an 8-byte
 little-endian header (kind, reserved, id, width, height) and then the data. Parsing never
 raises: a bad message is None, and nothing here ever shows the token.
+
+A presence frame (kind 1) is 160x120 colour, RGB565: two bytes a pixel, rows from the top
+left, each pixel **big-endian** (high byte first: RRRRRGGG GGGBBBBB), which is how
+esp32-camera's RGB565 frame buffers come out. The firmware task must confirm the order on
+the real board: the wrong one shows as wrong colours, not as an error. (Changed 2026-12-14
+from one gray byte a pixel: YuNet finds faces much better in colour.)
 """
 
 from __future__ import annotations
@@ -22,11 +28,11 @@ MAX_SENSOR_CHARS = 20
 MAX_ID = 65535
 
 HEADER = struct.Struct("<BBHHH")  # kind, reserved (0), id, width, height
-KIND_GRAY = 1
+KIND_RGB565 = 1
 KIND_JPEG = 2
-GRAY_WIDTH = 160
-GRAY_HEIGHT = 120
-GRAY_BYTES = GRAY_WIDTH * GRAY_HEIGHT
+RGB565_WIDTH = 160
+RGB565_HEIGHT = 120
+RGB565_BYTES = RGB565_WIDTH * RGB565_HEIGHT * 2  # 38400
 MAX_JPEG_SIDE = 2048
 MAX_JPEG = FRAME_LIMIT - HEADER.size
 JPEG_MAGIC = b"\xff\xd8"
@@ -46,7 +52,7 @@ class CameraHello:
 
 @dataclass(frozen=True)
 class Frame:
-    kind: str  # "gray" (presence, id 0) or "jpeg" (a snapshot's answer)
+    kind: str  # "rgb565" (presence, id 0) or "jpeg" (a snapshot's answer)
     id: int
     width: int
     height: int
@@ -106,7 +112,7 @@ def parse_text(text: str) -> tuple[str, int] | None:
 
 
 def parse_frame(data: bytes | bytearray | memoryview) -> Frame | None:
-    """A binary frame: a gray presence frame or a JPEG snapshot, else None."""
+    """A binary frame: an RGB565 presence frame or a JPEG snapshot, else None."""
     data = bytes(data)
     if len(data) < HEADER.size or len(data) > FRAME_LIMIT:
         return None
@@ -114,12 +120,12 @@ def parse_frame(data: bytes | bytearray | memoryview) -> Frame | None:
     payload = data[HEADER.size :]
     if reserved != 0:
         return None
-    if kind == KIND_GRAY:
-        if id_ != 0 or (width, height) != (GRAY_WIDTH, GRAY_HEIGHT):
+    if kind == KIND_RGB565:
+        if id_ != 0 or (width, height) != (RGB565_WIDTH, RGB565_HEIGHT):
             return None
-        if len(payload) != GRAY_BYTES:
+        if len(payload) != RGB565_BYTES:
             return None
-        return Frame("gray", id_, width, height, payload)
+        return Frame("rgb565", id_, width, height, payload)
     if kind == KIND_JPEG:
         if id_ == 0 or not 1 <= width <= MAX_JPEG_SIDE or not 1 <= height <= MAX_JPEG_SIDE:
             return None

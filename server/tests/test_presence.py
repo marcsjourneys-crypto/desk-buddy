@@ -350,14 +350,14 @@ class BlockingDetector:
         self.release = threading.Event()
         self.seen: list[np.ndarray] = []
 
-    def detect(self, gray):
-        self.seen.append(gray)
+    def detect(self, bgr):
+        self.seen.append(bgr)
         self.started.set()
         assert self.release.wait(5)
         return [face()]
 
 
-PIXELS = bytes(range(256)) * 75  # 160*120 bytes
+PIXELS = bytes(range(256)) * 150  # 160x120 RGB565, two bytes a pixel
 
 
 def test_runner_detects_on_a_worker_and_feeds_on_the_loop():
@@ -370,8 +370,9 @@ def test_runner_detects_on_a_worker_and_feeds_on_the_loop():
         runner.submit(PIXELS, 1.5)
         assert loop.called.wait(5)
         assert loop.fed() == [([face()], 1.5)]
-        assert det.seen[0].shape == (120, 160) and det.seen[0].dtype == np.uint8
-        assert det.seen[0][0, 1] == 1
+        assert det.seen[0].shape == (120, 160, 3) and det.seen[0].dtype == np.uint8
+        # Pixel (0, 1) is bytes 02 03: 0x0203, so r=0, g=16, b=3, as BGR 24, 65, 0.
+        assert tuple(det.seen[0][0, 1]) == (24, 65, 0)
     finally:
         runner.close()
 
@@ -404,7 +405,7 @@ def test_runner_survives_a_detector_exception_and_logs_once(caplog):
             self.n = 0
             self.done = threading.Event()
 
-        def detect(self, gray):
+        def detect(self, bgr):
             self.n += 1
             if self.n <= 2:
                 self.done.set()
@@ -521,7 +522,7 @@ def test_a_long_detector_error_is_trimmed_in_the_log(caplog):
         def __init__(self) -> None:
             self.done = threading.Event()
 
-        def detect(self, gray):
+        def detect(self, bgr):
             self.done.set()
             raise ValueError("x" * 1000)
 

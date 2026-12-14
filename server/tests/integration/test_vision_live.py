@@ -3,7 +3,7 @@ import time
 import numpy as np
 import pytest
 
-from desk_buddy.vision import FaceDetector, find_model
+from desk_buddy.vision import FaceDetector, find_model, rgb565_to_bgr
 
 pytestmark = pytest.mark.integration
 
@@ -17,9 +17,9 @@ def test_the_real_model_finds_no_face_in_a_blank_frame(tmp_path):
     for o in session.get_outputs():
         print(f"output {o.name} {o.shape}")
 
-    blank = np.zeros((120, 160), np.uint8)
+    blank = rgb565_to_bgr(bytes(38400))  # a black colour frame, as the camera sends it
     assert detector.detect(blank) == []
-    assert detector.detect(np.full((120, 160), 128, np.uint8)) == []
+    assert detector.detect(np.full((120, 160, 3), 128, np.uint8)) == []
 
     runs = 20
     start = time.perf_counter()
