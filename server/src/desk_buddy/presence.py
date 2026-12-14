@@ -22,7 +22,7 @@ The states (`here`):
 face seen before the user went away (or since the first frame, if no face was ever seen).
 A lone face while away (a false detection) neither brings the user back nor shortens it.
 The first "here" after unknown has no arrived_after, so CARL never greets at startup.
-wants_greeting(view) says whether the absence was at least `greet_after`.
+wants_greeting(view) says whether the absence was at least `greet_after` (0 = never).
 
 The gaze is gaze_offset() of the moving average of the largest face's centre over the
 last GAZE_FRAMES frames with a face, rounded to 0.1 px: the offset the look driver adds
@@ -54,7 +54,8 @@ log = logging.getLogger(__name__)
 WINDOW = 1.0  # seconds of frames that decide "here"
 MIN_FACE_FRAMES = 2  # and at least this many of them with a face
 GAZE_FRAMES = 3  # the gaze averages the largest face's centre over this many frames
-GAZE_HOLD = 0.5  # seconds without a face before the gaze is None
+# Seconds without a face before the gaze is None: one dropped frame at 4/s keeps it.
+GAZE_HOLD = 0.75
 GAZE_MAX = 40.0  # px: the gaze offset at the frame's edge
 GAZE_DECIMALS = 1  # gaze compared (and reported) rounded to 0.1 px
 
@@ -101,6 +102,7 @@ class Presence:
         self._greet_after = greet_after
         self._on_change = on_change
         self._view = UNKNOWN
+        self._gen = 0
         self._clear()
 
     def _clear(self) -> None:
@@ -115,22 +117,34 @@ class Presence:
     def view(self) -> PresenceView:
         return self._view
 
+    @property
+    def generation(self) -> int:
+        """Goes up on every reset(), so a detection started before it can be dropped."""
+        return self._gen
+
     def configure(self, away_after: float, greet_after: float) -> None:
         """New settings; the next frame or tick applies them."""
         self._away_after = away_after
         self._greet_after = greet_after
 
     def wants_greeting(self, view: PresenceView) -> bool:
-        """Whether this view is an arrival after at least greet_after away."""
-        return view.arrived_after is not None and view.arrived_after >= self._greet_after
+        """Whether this view is an arrival after at least greet_after away (0 = never)."""
+        return (
+            self._greet_after > 0
+            and view.arrived_after is not None
+            and view.arrived_after >= self._greet_after
+        )
 
     def reset(self) -> None:
-        """Unknown again: the camera went or was switched off."""
+        """Unknown again: the camera went or was switched off. Results of detections
+        started before it are dropped (see generation)."""
+        self._gen += 1
         self._clear()
         self._publish(UNKNOWN)
 
     def feed(self, faces: Sequence[Face], now: float | None = None) -> None:
-        """One frame's faces, largest first (FaceDetector.detect's order)."""
+        """One frame's faces, largest first (FaceDetector.detect's order). `now` is the
+        frame's arrival time on the same clock as tick()'s (the loop's monotonic time)."""
         now = self._clock() if now is None else now
         if self._started is None:
             self._started = now
@@ -157,7 +171,8 @@ class Presence:
         self._publish(self._make_view(now, arrived_after))
 
     def tick(self, now: float | None = None) -> None:
-        """Called every second: away and the gaze lapse happen even with no frames."""
+        """Called every second: away and the gaze lapse happen even with no frames. `now`
+        is on the same clock as feed()'s."""
         now = self._clock() if now is None else now
         if self._started is None:
             return
@@ -198,9 +213,11 @@ class Detector(Protocol):
 class PresenceRunner:
     """Runs the detector on one worker thread. submit() is called on the loop; a frame
     that arrives while the last is still being processed is dropped. Each result goes back
-    to the loop with loop.call_soon_threadsafe(presence.feed, faces, now); once the loop
-    is closed (or after close()) results are dropped silently. A detector failure skips
-    the frame and is logged once per kind of exception."""
+    to the loop with loop.call_soon_threadsafe and is fed there only if presence.reset()
+    hasn't been called since the frame was submitted and the runner isn't closed, so a
+    late result never revives a camera that was switched off. Once the loop is closed
+    results are dropped silently. A detector failure skips the frame and is logged once
+    per kind of exception."""
 
     def __init__(self, detector: Detector, presence: Presence, loop: Any) -> None:
         self._detector = detector
@@ -215,12 +232,13 @@ class PresenceRunner:
     def submit(self, pixels: bytes, now: float) -> None:
         if self._closed or not self._busy.acquire(blocking=False):
             return
+        gen = self._presence.generation
         try:
-            self._future = self._pool.submit(self._work, pixels, now)
+            self._future = self._pool.submit(self._work, gen, pixels, now)
         except RuntimeError:  # the pool was shut down
             self._busy.release()
 
-    def _work(self, pixels: bytes, now: float) -> None:
+    def _work(self, gen: int, pixels: bytes, now: float) -> None:
         try:
             try:
                 gray = np.frombuffer(pixels, np.uint8).reshape(FRAME_H, FRAME_W)
@@ -230,21 +248,32 @@ class PresenceRunner:
                 if kind not in self._failed:
                     self._failed.add(kind)
                     log.warning(
-                        "Presence: the face detector failed (%s: %s); frame skipped", kind, e
+                        "Presence: the face detector failed (%s: %s); frame skipped",
+                        kind,
+                        str(e)[:200],
                     )
                 return
             if self._closed:
                 return
             try:
-                self._loop.call_soon_threadsafe(self._presence.feed, faces, now)
+                self._loop.call_soon_threadsafe(self._feed_if, gen, faces, now)
             except RuntimeError:  # the loop is closed
                 pass
         finally:
             self._busy.release()
 
+    def _feed_if(self, gen: int, faces: list[Face], now: float) -> None:
+        """On the loop: feeds the result unless a reset or close() came after its submit."""
+        if self._closed or gen != self._presence.generation:
+            return
+        self._presence.feed(faces, now)
+
     def close(self) -> None:
         """Stops taking frames; a detection in flight finishes and its result is dropped."""
         self._closed = True
+        # One worker and submit() refuses while busy, so nothing is ever queued: the
+        # cancel only matters in theory (a cancelled job would never release _busy, but
+        # the runner is closed by then).
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _wait_idle(self, timeout: float = 5.0) -> None:

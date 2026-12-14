@@ -134,7 +134,14 @@ def test_gaze_smooths_over_three_faces():
     assert r.view.gaze == (-40.0, 0.0)
 
 
-def test_gaze_gone_after_half_a_second_without_a_face_but_still_here():
+def test_one_dropped_frame_keeps_the_smoothing():
+    r = here_rig()  # four centred faces
+    r.frames(1, None)  # one frame dropped at 4 a second
+    r.frames(1, [face(160, 60)])
+    assert r.view.gaze == pytest.approx((-13.3, 0.0))  # averaged with the earlier faces
+
+
+def test_gaze_gone_after_gaze_hold_without_a_face_but_still_here():
     r = here_rig()
     last_face = r.now - STEP
     r.p.tick(last_face + GAZE_HOLD - 0.01)
@@ -263,6 +270,7 @@ def test_arrived_after_ignores_a_lone_face_while_away():
 
 def test_wants_greeting():
     r = Rig()
+    assert r.p.wants_greeting(PresenceView(True, None, GREET + 1))
     assert not r.p.wants_greeting(PresenceView(True, None, None))
     assert not r.p.wants_greeting(PresenceView(True, None, GREET - 1))
     assert r.p.wants_greeting(PresenceView(True, None, GREET))
@@ -304,6 +312,12 @@ def test_configure_changes_away_and_greet():
     assert not r.p.wants_greeting(PresenceView(True, None, 19.0))
 
 
+def test_greet_after_zero_means_never():
+    r = Rig(greet=0.0)
+    assert not r.p.wants_greeting(PresenceView(True, None, 0.0))
+    assert not r.p.wants_greeting(PresenceView(True, None, 10_000.0))
+
+
 # --- the runner --------------------------------------------------------------------------
 
 
@@ -318,6 +332,16 @@ class FakeLoop:
             raise RuntimeError("Event loop is closed")
         self.calls.append((fn, args))
         self.called.set()
+
+    def run(self) -> None:
+        """Runs the queued callbacks, as the loop would."""
+        calls, self.calls = self.calls, []
+        for fn, args in calls:
+            fn(*args)
+
+    def fed(self) -> list[tuple]:
+        """(faces, now) of each queued result."""
+        return [args[-2:] for _, args in self.calls]
 
 
 class BlockingDetector:
@@ -345,7 +369,7 @@ def test_runner_detects_on_a_worker_and_feeds_on_the_loop():
     try:
         runner.submit(PIXELS, 1.5)
         assert loop.called.wait(5)
-        assert loop.calls == [(p.feed, ([face()], 1.5))]
+        assert loop.fed() == [([face()], 1.5)]
         assert det.seen[0].shape == (120, 160) and det.seen[0].dtype == np.uint8
         assert det.seen[0][0, 1] == 1
     finally:
@@ -365,9 +389,10 @@ def test_runner_drops_a_frame_while_busy():
         assert loop.called.wait(5)
         loop.called.clear()
         det.started.clear()
+        runner._wait_idle()
         runner.submit(PIXELS, 1.5)  # the worker is free again
         assert loop.called.wait(5)
-        assert [args[1] for _, args in loop.calls] == [1.0, 1.5]
+        assert [now for _, now in loop.fed()] == [1.0, 1.5]
         assert len(det.seen) == 2
     finally:
         runner.close()
@@ -399,7 +424,7 @@ def test_runner_survives_a_detector_exception_and_logs_once(caplog):
                 runner._wait_idle()
             runner.submit(PIXELS, 3.0)
             assert loop.called.wait(5)
-        assert loop.calls == [(p.feed, ([], 3.0))]
+        assert loop.fed() == [([], 3.0)]
         assert caplog.text.count("ValueError") == 1
     finally:
         runner.close()
@@ -436,3 +461,78 @@ def test_runner_close_is_clean_and_later_frames_are_dropped():
     runner.close()  # twice is fine
     assert loop.calls == []  # the in-flight result is dropped after close
     assert len(det.seen) == 1
+
+
+def test_a_result_in_flight_during_reset_is_dropped():
+    views = []
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=views.append)
+    det = BlockingDetector()
+    loop = FakeLoop()
+    runner = PresenceRunner(det, p, loop)
+    try:
+        runner.submit(PIXELS, 1.0)
+        assert det.started.wait(5)
+        p.reset()  # the camera was switched off
+        det.release.set()
+        runner._wait_idle()
+        loop.run()
+        p.tick(1.0 + AWAY * 2)
+        assert p.view.here is None
+        assert views == []
+    finally:
+        runner.close()
+
+
+def test_a_result_after_close_is_dropped_on_the_loop():
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=lambda v: None)
+    det = BlockingDetector()
+    det.release.set()
+    loop = FakeLoop()
+    runner = PresenceRunner(det, p, loop)
+    runner.submit(PIXELS, 1.0)
+    assert loop.called.wait(5)
+    runner.close()
+    loop.run()
+    p.tick(1.0 + AWAY * 2)
+    assert p.view.here is None
+
+
+def test_results_still_feed_after_a_reset():
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=lambda v: None)
+    det = BlockingDetector()
+    det.release.set()
+    loop = FakeLoop()
+    runner = PresenceRunner(det, p, loop)
+    try:
+        p.reset()
+        for t in (1.0, 1.25):
+            loop.called.clear()
+            runner.submit(PIXELS, t)
+            assert loop.called.wait(5)
+            runner._wait_idle()
+        loop.run()
+        assert p.view.here is True
+    finally:
+        runner.close()
+
+
+def test_a_long_detector_error_is_trimmed_in_the_log(caplog):
+    class Loud:
+        def __init__(self) -> None:
+            self.done = threading.Event()
+
+        def detect(self, gray):
+            self.done.set()
+            raise ValueError("x" * 1000)
+
+    det = Loud()
+    p = Presence(clock=lambda: 0.0, away_after=AWAY, greet_after=GREET, on_change=lambda v: None)
+    runner = PresenceRunner(det, p, FakeLoop())
+    try:
+        with caplog.at_level(logging.WARNING):
+            runner.submit(PIXELS, 1.0)
+            assert det.done.wait(5)
+            runner._wait_idle()
+        assert "x" * 200 in caplog.text and "x" * 201 not in caplog.text
+    finally:
+        runner.close()
