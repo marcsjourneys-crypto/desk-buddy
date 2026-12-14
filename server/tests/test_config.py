@@ -505,6 +505,83 @@ def test_robot_token_is_not_in_repr():
     assert "x" * 20 not in repr(s)
 
 
+def test_camera_defaults():
+    s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k"})
+    assert s.camera_token == ""
+    assert (s.camera, s.eyes_follow, s.camera_flip, s.camera_rotate) == (
+        False,
+        True,
+        False,
+        False,
+    )
+    assert (s.presence_away, s.presence_greet_after) == (3, 10)
+
+
+def test_camera_settings_are_read():
+    s = load_settings(
+        env_path=None,
+        environ={
+            "ANTHROPIC_API_KEY": "k",
+            "CAMERA_TOKEN": "c" * 16,
+            "CAMERA": "on",
+            "EYES_FOLLOW": "off",
+            "PRESENCE_AWAY": "60",
+            "PRESENCE_GREET_AFTER": "0",
+            "CAMERA_FLIP": "on",
+            "CAMERA_ROTATE": "on",
+        },
+    )
+    assert s.camera_token == "c" * 16
+    assert (s.camera, s.eyes_follow, s.camera_flip, s.camera_rotate) == (True, False, True, True)
+    assert (s.presence_away, s.presence_greet_after) == (60, 0)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("CAMERA", "maybe"),
+        ("EYES_FOLLOW", "maybe"),
+        ("CAMERA_FLIP", "maybe"),
+        ("CAMERA_ROTATE", "maybe"),
+        ("PRESENCE_AWAY", "0"),
+        ("PRESENCE_AWAY", "61"),
+        ("PRESENCE_AWAY", "two"),
+        ("PRESENCE_GREET_AFTER", "-1"),
+        ("PRESENCE_GREET_AFTER", "241"),
+    ],
+)
+def test_bad_camera_values_are_clear_errors(key, value):
+    with pytest.raises(ConfigError, match=key):
+        load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", key: value})
+
+
+def test_camera_settings_are_on_the_dashboard_but_the_token_is_not():
+    from desk_buddy.config import DASHBOARD_KEYS
+
+    keys = ["CAMERA", "EYES_FOLLOW", "PRESENCE_AWAY", "PRESENCE_GREET_AFTER", "CAMERA_FLIP"]
+    for key in [*keys, "CAMERA_ROTATE"]:
+        assert key in ENV_KEYS and key in DASHBOARD_KEYS
+    assert "CAMERA_TOKEN" in ENV_KEYS and "CAMERA_TOKEN" not in DASHBOARD_KEYS
+    s = load_settings(
+        env_path=None,
+        environ={"ANTHROPIC_API_KEY": "k"},
+        dashboard={"CAMERA_TOKEN": "d" * 20, "PRESENCE_AWAY": "5"},
+    )
+    assert s.camera_token == "" and s.presence_away == 5
+
+
+def test_camera_token_must_be_long_enough_and_never_leaks():
+    with pytest.raises(ConfigError, match="CAMERA_TOKEN") as excinfo:
+        load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "CAMERA_TOKEN": "s3cret"})
+    assert "s3cret" not in str(excinfo.value)
+
+
+def test_camera_token_is_not_in_repr():
+    s = load_settings(env_path=None, environ={"ANTHROPIC_API_KEY": "k", "CAMERA_TOKEN": "y" * 20})
+    assert s.camera_token == "y" * 20
+    assert "y" * 20 not in repr(s)
+
+
 def test_server_host_and_port_are_read():
     s = load_settings(
         env_path=None,

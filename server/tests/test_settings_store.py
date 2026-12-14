@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from desk_buddy.config import Settings
+from desk_buddy.config import DASHBOARD_KEYS, Settings
 from desk_buddy.settings_store import EDITABLE, LiveSettings, SettingsStore
 
 SECRET_KEY = "sk-ant-PLANTED-SECRET-0001"
@@ -61,6 +61,37 @@ def test_web_search_is_its_own_group_and_applies_at_the_next_question(store):
     assert entry(store, "WEB_SEARCH")["source"] == "dashboard"
     settings, errors = store.update({"WEB_SEARCH_MAX": 9})
     assert settings is None and "WEB_SEARCH_MAX" in errors
+
+
+def test_the_camera_group_applies_at_once(store):
+    camera = [e for e in store.view() if e["group"] == "Camera"]
+    assert [e["key"] for e in camera] == [
+        "CAMERA",
+        "EYES_FOLLOW",
+        "PRESENCE_AWAY",
+        "PRESENCE_GREET_AFTER",
+        "CAMERA_FLIP",
+        "CAMERA_ROTATE",
+    ]
+    assert {e["applies"] for e in camera} == {"at once"}
+    kinds = {e["key"]: (e["kind"], e["value"]) for e in camera}
+    assert kinds["CAMERA"] == ("switch", False)
+    assert kinds["EYES_FOLLOW"] == ("switch", True)
+    assert kinds["PRESENCE_AWAY"] == ("int", 3)
+    assert kinds["PRESENCE_GREET_AFTER"] == ("int", 10)
+    assert "CAMERA_TOKEN" not in {e["key"] for e in store.view()}
+    assert {e.key for e in EDITABLE} == DASHBOARD_KEYS
+    settings, errors = store.update({"CAMERA": True, "PRESENCE_GREET_AFTER": 0})
+    assert errors == {}
+    assert (settings.camera, settings.presence_greet_after) == (True, 0)
+    for bad in ({"PRESENCE_AWAY": 0}, {"PRESENCE_AWAY": 61}, {"PRESENCE_GREET_AFTER": 241}):
+        settings, errors = store.update(bad)
+        assert settings is None and list(errors) == list(bad)
+
+
+def test_the_camera_token_can_never_be_set_from_the_dashboard(store):
+    settings, errors = store.update({"CAMERA_TOKEN": "z" * 20})
+    assert settings is None and "CAMERA_TOKEN" in errors
 
 
 def test_the_view_never_holds_a_secret(store):

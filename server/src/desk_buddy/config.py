@@ -52,6 +52,13 @@ ENV_KEYS = (
     "WAKE_THRESHOLD",
     "FOLLOW_UP_SECONDS",
     "WAKE_END_SILENCE",
+    "CAMERA_TOKEN",
+    "CAMERA",
+    "EYES_FOLLOW",
+    "PRESENCE_AWAY",
+    "PRESENCE_GREET_AFTER",
+    "CAMERA_FLIP",
+    "CAMERA_ROTATE",
 )
 
 # The keys the dashboard may set (never secrets, hosts or ports). See settings_store.
@@ -81,6 +88,12 @@ DASHBOARD_KEYS = frozenset(
         "WAKE_THRESHOLD",
         "FOLLOW_UP_SECONDS",
         "WAKE_END_SILENCE",
+        "CAMERA",
+        "EYES_FOLLOW",
+        "PRESENCE_AWAY",
+        "PRESENCE_GREET_AFTER",
+        "CAMERA_FLIP",
+        "CAMERA_ROTATE",
     }
 )
 
@@ -106,6 +119,9 @@ MIN_TOKEN_CHARS = 16
 MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD = 0.5, 0.99  # as protocol.wake_config
 MAX_FOLLOW_UP_SECONDS = 15.0
 MIN_END_SILENCE, MAX_END_SILENCE = 0.4, 2.0
+# The camera: minutes with no face before "away", and away long enough to be welcomed back.
+MIN_PRESENCE_AWAY, MAX_PRESENCE_AWAY = 1, 60
+MAX_PRESENCE_GREET_AFTER = 240  # 0 = never greet
 
 
 def app_data_dir() -> Path:
@@ -164,6 +180,13 @@ class Settings:
     wake_threshold: float | None = None  # blank: the robot's own (NVS) threshold
     follow_up_seconds: float = 5.0  # listening after a hands-free reply; 0 = off
     wake_end_silence: float = 0.8  # silence that ends a hands-free question
+    camera_token: str = field(default="", repr=False)  # blank = camera link off
+    camera: bool = False  # the dashboard's switch: use the camera
+    eyes_follow: bool = True  # the eyes follow the face the camera sees
+    presence_away: int = 3  # minutes with no face before "away"
+    presence_greet_after: int = 10  # minutes away before a welcome back; 0 = never
+    camera_flip: bool = False  # mirror the picture
+    camera_rotate: bool = False  # turn the picture upside down
 
     @property
     def active_smart_model(self) -> str:
@@ -332,7 +355,7 @@ def _load(
         obsidian_ideas_folder=_vault_folder(
             get, "OBSIDIAN_IDEAS_FOLDER", Settings.obsidian_ideas_folder
         ),
-        robot_token=_robot_token(get),
+        robot_token=_token(get, "ROBOT_TOKEN"),
         server_host=get("SERVER_HOST", Settings.server_host),
         server_port=_port(get, "SERVER_PORT", Settings.server_port),
         computer_control=_switch(get, "COMPUTER_CONTROL", Settings.computer_control),
@@ -353,6 +376,17 @@ def _load(
         wake_end_silence=_float_between(
             get, "WAKE_END_SILENCE", Settings.wake_end_silence, MIN_END_SILENCE, MAX_END_SILENCE
         ),
+        camera_token=_token(get, "CAMERA_TOKEN"),
+        camera=_switch(get, "CAMERA", Settings.camera),
+        eyes_follow=_switch(get, "EYES_FOLLOW", Settings.eyes_follow),
+        presence_away=_int_between(
+            get, "PRESENCE_AWAY", Settings.presence_away, MIN_PRESENCE_AWAY, MAX_PRESENCE_AWAY
+        ),
+        presence_greet_after=_int_between(
+            get, "PRESENCE_GREET_AFTER", Settings.presence_greet_after, 0, MAX_PRESENCE_GREET_AFTER
+        ),
+        camera_flip=_switch(get, "CAMERA_FLIP", Settings.camera_flip),
+        camera_rotate=_switch(get, "CAMERA_ROTATE", Settings.camera_rotate),
     )
 
 
@@ -417,11 +451,12 @@ def _wake_threshold(get: Callable[[str, str], str]) -> float | None:
     return _float_between(get, "WAKE_THRESHOLD", 0.0, MIN_WAKE_THRESHOLD, MAX_WAKE_THRESHOLD)
 
 
-def _robot_token(get: Callable[[str, str], str]) -> str:
-    """Never put the token itself in an error message."""
-    token = get("ROBOT_TOKEN", "")
+def _token(get: Callable[[str, str], str], key: str) -> str:
+    """Blank (that link off), or at least MIN_TOKEN_CHARS. Never put the token itself in an
+    error message."""
+    token = get(key, "")
     if token and len(token) < MIN_TOKEN_CHARS:
-        raise ConfigError(f"ROBOT_TOKEN must be at least {MIN_TOKEN_CHARS} characters")
+        raise ConfigError(f"{key} must be at least {MIN_TOKEN_CHARS} characters")
     return token
 
 

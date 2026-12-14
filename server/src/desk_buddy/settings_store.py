@@ -114,6 +114,18 @@ EDITABLE: tuple[Editable, ...] = (
         "float",
         "Silence that ends a question, seconds (0.4-2.0)",
     ),
+    Editable("CAMERA", "Camera", AT_ONCE, "switch", "Use the camera"),
+    Editable("EYES_FOLLOW", "Camera", AT_ONCE, "switch", "Eyes follow me"),
+    Editable("PRESENCE_AWAY", "Camera", AT_ONCE, "int", "Asleep after (minutes away)"),
+    Editable(
+        "PRESENCE_GREET_AFTER",
+        "Camera",
+        AT_ONCE,
+        "int",
+        "Welcome back after (minutes away; 0 = never)",
+    ),
+    Editable("CAMERA_FLIP", "Camera", AT_ONCE, "switch", "Mirror the picture"),
+    Editable("CAMERA_ROTATE", "Camera", AT_ONCE, "switch", "Turn the picture upside down"),
     Editable("STT_MODEL", "Speech recognition and keys", AFTER_RESTART, "text", "Whisper model"),
     Editable(
         "STT_DEVICE", "Speech recognition and keys", AFTER_RESTART, "choice", "Device", STT_DEVICES
