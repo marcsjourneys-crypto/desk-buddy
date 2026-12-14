@@ -24,13 +24,17 @@
   }
 
   async function api(method, path, body, extra = {}) {
-    // Every request carries the token: changes need it, and so does listing the apps.
-    const options = { method, headers: { "X-CARL-Token": TOKEN }, ...extra };
+    // Every request carries the token: changes need it, and so do listing the apps and
+    // the camera's snapshots. `raw: true` hands back the response itself (a picture),
+    // whatever its status.
+    const { raw = false, ...rest } = extra;
+    const options = { method, headers: { "X-CARL-Token": TOKEN }, ...rest };
     if (body !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
     const response = await fetch(path, options);
+    if (raw) return response;
     let data = null;
     try {
       data = await response.json();
@@ -135,14 +139,22 @@
     const list = $(listId);
     const stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     list.append(item);
-    while (list.children.length > MAX_ITEMS) list.firstElementChild.remove();
+    while (list.children.length > MAX_ITEMS) dropItem(list.firstElementChild);
     $(emptyId).hidden = true;
     if (stick) list.scrollTop = list.scrollHeight;
   }
 
+  // Remove a line, letting go of any snapshot it shows (its blob URL).
+  function dropItem(item) {
+    for (const img of item.querySelectorAll("img.snapshot-img")) {
+      if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+    }
+    item.remove();
+  }
+
   function clearLists() {
     $("transcript").replaceChildren();
-    $("actions").replaceChildren();
+    for (const item of [...$("actions").children]) dropItem(item);
     $("transcript-empty").hidden = false;
     $("actions-empty").hidden = false;
   }
@@ -196,6 +208,37 @@
     );
   }
 
+  // The look tool's picture, under its `look` line (the newest one without a picture, else
+  // the newest line). Fetched with the token and shown through a blob URL, revoked when
+  // the line goes. The server keeps only the last few: an older id is a 404.
+  function snapshot(event) {
+    const id = event.snapshot_id;
+    if (!Number.isInteger(id) || id < 1) return;
+    const lines = [...$("actions").children].reverse();
+    const isLook = (li) => {
+      const tool = li.querySelector(".tool");
+      return tool !== null && tool.textContent === "look" && !li.querySelector(".snapshot");
+    };
+    const line = lines.find(isLook) || lines[0];
+    if (!line) return;
+    const holder = el("div", { class: "snapshot", text: "(loading the picture)" });
+    line.append(holder);
+    api("GET", `/api/camera/snapshot/${id}`, undefined, { raw: true, cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) {
+          holder.textContent = response.status === 404 ? "(no longer kept)" : "(couldn't load the picture)";
+          return;
+        }
+        const blob = await response.blob();
+        if (!holder.isConnected) return; // the line went meanwhile: no URL to leak
+        const url = URL.createObjectURL(blob);
+        holder.replaceChildren(el("img", { class: "snapshot-img", src: url, alt: "What CARL saw" }));
+      })
+      .catch(() => {
+        holder.textContent = "(couldn't load the picture)";
+      });
+  }
+
   function handle(event) {
     switch (event.type) {
       case "state":
@@ -246,6 +289,9 @@
       case "action":
         action(event);
         break;
+      case "snapshot":
+        snapshot(event);
+        break;
       case "control":
         if (event.action === "stop") say("note", "Stopped from the dashboard", "", event.ts);
         else if (event.action === "forget") say("note", "Forgot everything (dashboard)", "", event.ts);
@@ -253,6 +299,12 @@
       case "robot":
         loadStatus();
         refreshRobotLooks();
+        break;
+      case "camera":
+        // Not kept: only open pages get it, and loadStatus covers a page opened later.
+        cameraStatus.connected = event.connected === true;
+        cameraStatus.sensor = typeof event.sensor === "string" ? event.sensor : "";
+        renderCameraChip();
         break;
       case "builder":
         // The skill builder's progress and its "done": for the Apps tab, never the Live lists.
@@ -432,9 +484,28 @@
     return el("li", { class: `chip ${on ? "on" : "off"}`, text: label, title });
   }
 
+  // The camera's chip, next to the robot's: hidden unless CAMERA_TOKEN is set.
+  const cameraStatus = { enabled: false, connected: false, sensor: "" };
+  let cameraChip = null;
+
+  function renderCameraChip() {
+    if (cameraChip === null) return;
+    const on = cameraStatus.connected;
+    cameraChip.hidden = !cameraStatus.enabled;
+    cameraChip.className = `chip ${on ? "on" : "off"}`;
+    cameraChip.textContent = on
+      ? `camera linked${cameraStatus.sensor ? ` (${cameraStatus.sensor})` : ""}`
+      : "camera not linked";
+  }
+
   async function loadStatus() {
     try {
       const s = await api("GET", "/api/status");
+      const camera = s.camera || {};
+      cameraStatus.enabled = camera.enabled === true;
+      cameraStatus.connected = camera.connected === true;
+      cameraStatus.sensor = typeof camera.sensor === "string" ? camera.sensor : "";
+      cameraChip = chip("", false);
       const robot = s.robot || {};
       const robotText = !robot.enabled
         ? "robot off"
@@ -447,8 +518,10 @@
         chip(s.notes ? "notes on" : "notes off", s.notes),
         chip(s.computer_control ? "computer control on" : "computer control off", s.computer_control),
         chip(robotText, robot.connected),
+        cameraChip,
         chip(`v${s.version}`, true),
       );
+      renderCameraChip();
       setBanner("expressions", s.expressions_error || null); // a corrupt expressions file
       if (s.state && eye.online) setState(s.state);
     } catch (_) {

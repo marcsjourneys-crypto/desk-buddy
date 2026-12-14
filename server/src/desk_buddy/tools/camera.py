@@ -4,7 +4,7 @@ A plain tool, like the timers: it changes nothing on the computer, so it runs ou
 ActionGuard, with no yes and no limits. It runs on the tool thread and asks the hub on the
 event loop (`snapshot_threadsafe`). The picture goes to Claude only; the Live tab gets a
 `look` action line (ok, refused with the switch off, or failed) and, for a picture, a
-`snapshot {id}` event (never the bytes), and fetches the picture from the hub by its id.
+`snapshot {snapshot_id}` event (never the bytes), and fetches the picture from the hub by its id.
 """
 
 from __future__ import annotations
@@ -91,7 +91,8 @@ class CameraTools:
         publish_action(self._bus, LOOK, "", "ok", "ok")
         if self._bus is not None:
             try:
-                self._bus.publish("snapshot", keep=True, id=snap.id)
+                # Not `id`: the bus gives every event its own `id`, which would replace it.
+                self._bus.publish("snapshot", keep=True, snapshot_id=snap.id)
             except Exception:
                 log.debug("Dashboard snapshot event failed", exc_info=True)
         return TAKEN, ToolImage("image/jpeg", snap.jpeg)

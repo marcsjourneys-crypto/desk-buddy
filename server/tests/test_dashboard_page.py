@@ -851,3 +851,38 @@ def test_every_canned_line_has_a_label():
     for name in LINE_NAMES:
         assert re.search(rf"\n\s+{name}: \"", labels), name
     assert 'welcome_back: "Welcome back (after you\'ve been away)"' in labels
+
+
+def test_a_snapshot_is_fetched_with_the_token_and_shown_through_a_blob_url():
+    body = _fn("snapshot")
+    assert "event.snapshot_id" in body  # never `id`: the bus sets that on every event
+    assert 'api("GET", `/api/camera/snapshot/${id}`, undefined, { raw: true' in body
+    assert "if (raw) return response;" in _fn("api")  # api() sends the token
+    assert "URL.createObjectURL(blob)" in body
+    assert '"(no longer kept)"' in body and "404" in body
+    assert "isConnected" in body  # a line removed meanwhile never gets a URL
+    assert 'case "snapshot":' in JS
+
+
+def test_every_removed_line_lets_go_of_its_snapshot():
+    drop = _fn("dropItem")
+    assert "URL.revokeObjectURL" in drop
+    # Trimming and clearing both go through dropItem; nothing else removes a line.
+    assert "dropItem(list.firstElementChild)" in _fn("addItem")
+    assert "dropItem(item)" in _fn("clearLists")
+    assert 'replaceChildren();\n    for (const item of [...$("actions")' in JS
+    assert '$("actions").replaceChildren()' not in JS
+
+
+def test_the_camera_chip_sits_next_to_the_robots_and_follows_camera_events():
+    status = _fn("loadStatus")
+    assert status.index("chip(robotText") < status.index("cameraChip,")
+    assert "renderCameraChip()" in status
+    chip = _fn("renderCameraChip")
+    assert "cameraStatus.enabled" in chip and ".hidden" in chip
+    assert 'case "camera":' in JS
+
+
+def test_the_thumbnail_is_kept_small():
+    assert ".action .snapshot-img" in CSS
+    assert "width: 160px" in CSS

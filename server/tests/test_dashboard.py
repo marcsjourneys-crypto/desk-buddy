@@ -1983,3 +1983,149 @@ def test_get_and_put_still_work_without_the_pose_driver(tmp_path):
     put, get = asyncio.run(run())
     assert put[0] == 200 and get[0] == 200
     assert json.loads(get[2])["library"]["head"]["asleep"] == pose_json(tilt=-20)
+
+
+# --- the camera: snapshots on the Live tab ---
+
+JPEG = b"\xff\xd8\xff\xe0PLANTED-SNAPSHOT-BYTES\xff\xd9"
+
+
+class FakeHub:
+    def __init__(self, kept=None, connected=True, sensor="GC2145"):
+        self.kept = dict(kept or {})
+        self.connected = connected
+        self.sensor = sensor
+
+    def get(self, id_):
+        return self.kept.get(id_)
+
+
+def get_raw(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+def test_a_kept_snapshot_comes_back_as_a_jpeg_that_is_never_cached(tmp_path):
+    async def run():
+        async with running(tmp_path, camera=FakeHub({7: JPEG})) as d:
+            return await asyncio.to_thread(
+                get_raw, d.base + "/api/camera/snapshot/7", {"X-CARL-Token": TOKEN}
+            )
+
+    status, headers, body = asyncio.run(run())
+    assert status == 200
+    assert body == JPEG
+    assert headers["content-type"] == "image/jpeg"
+    assert headers["cache-control"] == "no-store"
+    assert headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"X-CARL-Token": "wrong"}, {"Origin": "ORIGIN"}],
+    ids=["none", "wrong", "origin-only"],
+)
+def test_a_snapshot_needs_the_token(tmp_path, headers):
+    async def run():
+        async with running(tmp_path, camera=FakeHub({7: JPEG})) as d:
+            sent = {k: (d.origin if v == "ORIGIN" else v) for k, v in headers.items()}
+            return await asyncio.to_thread(get_raw, d.base + "/api/camera/snapshot/7", sent)
+
+    status, _, body = asyncio.run(run())
+    assert status == 403
+    assert JPEG not in body
+
+
+def test_a_snapshot_needs_our_host(tmp_path):
+    async def run():
+        async with running(tmp_path, camera=FakeHub({7: JPEG})) as d:
+            return await asyncio.to_thread(
+                get_raw,
+                d.base + "/api/camera/snapshot/7",
+                {"X-CARL-Token": TOKEN, "Host": f"evil.example:{d.port}"},
+            )
+
+    status, _, body = asyncio.run(run())
+    assert status == 403
+    assert JPEG not in body
+
+
+@pytest.mark.parametrize(
+    ("hub", "path"),
+    [
+        ("hub", "8"),  # never kept, or no longer
+        ("none", "7"),  # no camera hub at all
+        ("hub", "seven"),
+        ("hub", "-7"),
+        ("hub", "7.0"),
+        ("hub", "99999999999999999999"),
+    ],
+)
+def test_an_unknown_snapshot_is_a_404_with_no_detail(tmp_path, hub, path):
+    extra = {"camera": FakeHub({7: JPEG})} if hub == "hub" else {}
+
+    async def run():
+        async with running(tmp_path, **extra) as d:
+            return await asyncio.to_thread(
+                get_raw, f"{d.base}/api/camera/snapshot/{path}", {"X-CARL-Token": TOKEN}
+            )
+
+    status, _, body = asyncio.run(run())
+    assert status == 404
+    assert body == b""
+
+
+def test_the_policy_allows_blob_pictures(tmp_path):
+    async def run():
+        async with running(tmp_path) as d:
+            return await call("GET", d.base + "/")
+
+    _, headers, _ = asyncio.run(run())
+    assert "img-src 'self' data: blob:;" in headers["content-security-policy"]
+
+
+def test_the_status_says_whether_the_camera_is_on_never_its_token():
+    s = Settings(anthropic_api_key=SECRETS[0], camera_token=SECRETS[4])
+    common = {"voice": "sapi", "tools": (), "robot": None, "state": "idle", "dashboard_port": 1}
+    linked = build_status(s, camera=FakeHub(), **common)
+    assert linked["camera"] == {"enabled": True, "connected": True, "sensor": "GC2145"}
+    gone = build_status(s, camera=FakeHub(connected=False, sensor=""), **common)
+    assert gone["camera"] == {"enabled": True, "connected": False, "sensor": ""}
+    no_hub = build_status(s, **common)
+    assert no_hub["camera"] == {"enabled": True, "connected": False, "sensor": ""}
+    off = build_status(Settings(anthropic_api_key="k"), **common)
+    assert off["camera"]["enabled"] is False
+    for status in (linked, gone, no_hub):
+        assert SECRETS[4] not in json.dumps(status)
+
+
+def test_no_snapshot_bytes_reach_any_event(tmp_path):
+    from desk_buddy.tools.camera import CameraTools
+
+    class Hub(FakeHub):
+        def snapshot_threadsafe(self, loop, timeout):
+            from desk_buddy.camera import Snapshot
+
+            self.kept[9] = JPEG
+            return Snapshot(9, JPEG)
+
+    hub = Hub()
+
+    async def run():
+        async with running(tmp_path, camera=hub) as d:
+            tools = CameraTools(hub, asyncio.get_running_loop(), d.bus, enabled=lambda: True)
+            await asyncio.to_thread(tools.look)
+            history = json.dumps(d.bus.recent())
+            async with connect(f"ws://127.0.0.1:{d.port}/api/events", origin=d.origin) as ws:
+                sent = [await asyncio.wait_for(ws.recv(), 2) for _ in range(2)]
+            return history, sent
+
+    history, sent = asyncio.run(run())
+    assert '"snapshot"' in history and '"snapshot_id": 9' in history
+    for text in (history, *sent):
+        assert "PLANTED-SNAPSHOT-BYTES" not in text
+        assert "UExBTlRFRC1TTkFQU0hPVC1CWVRFU" not in text  # nor as base64

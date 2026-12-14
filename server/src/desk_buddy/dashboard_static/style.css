@@ -66,6 +66,7 @@ code, pre, textarea, input, select { font-family: "Cascadia Mono", Consolas, ui-
   color: var(--muted);
 }
 .chip.on { border-color: var(--teal); color: var(--text); }
+.chip[hidden] { display: none; }
 
 .conn { font-size: 12px; padding: 2px 9px; border-radius: 999px; }
 .conn.on { background: #2f4a3a; color: var(--green); }
@@ -155,6 +156,15 @@ code, pre, textarea, input, select { font-family: "Cascadia Mono", Consolas, ui-
 .action.cancelled .outcome, .action.expired .outcome { color: var(--muted); }
 .action .args { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .action .result { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.action .snapshot { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.action .snapshot-img {
+  display: block;
+  width: 160px;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+}
 
 /* ------------------------------------------------------------------ forms */
 

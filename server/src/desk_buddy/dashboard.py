@@ -10,8 +10,8 @@ browser could still try to reach it, so:
 - every change (PUT/POST/DELETE) must carry our Origin and the X-CARL-Token header, a random
   per-process token put into the page we serve (CSRF);
 - listing Windows' apps (it starts PowerShell), listing the skills (it reads the skill
-  folders) and the skill builder's view (it reads the draft) need the X-CARL-Token header
-  too;
+  folders), the skill builder's view (it reads the draft) and the camera's snapshots need
+  the X-CARL-Token header too;
 - the event WebSocket must carry our Origin;
 - anything else gets a 403.
 
@@ -27,6 +27,7 @@ import contextlib
 import hmac
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -38,6 +39,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 import desk_buddy
 from desk_buddy import skills_setup
 from desk_buddy.apps_store import AppsStore, ListError
+from desk_buddy.camera import CameraHub
 from desk_buddy.config import ConfigError, Settings
 from desk_buddy.events import EventBus
 from desk_buddy.expressions import (
@@ -72,6 +74,7 @@ CHANGES = ("PUT", "POST", "DELETE", "PATCH")
 # A Talk held on the page longer than this is let go by the server (a lost release).
 TALK_MAX_HOLD = 60.0
 TALK_ACTIONS = ("down", "up")
+SNAPSHOT_ID = re.compile(r"[0-9]{1,5}")  # the camera's ids are 1..65535
 
 
 def build_status(
@@ -84,10 +87,12 @@ def build_status(
     dashboard_port: int,
     computer_control: bool | None = None,
     expressions_error: str | None = None,
+    camera: Any = None,
 ) -> dict[str, Any]:
     """What the page's status bar shows. Whether things are on, never their secrets.
     `computer_control` is what's in force now (turning it off applies at once).
-    `expressions_error`: why the expressions file couldn't be used (a banner on any tab)."""
+    `expressions_error`: why the expressions file couldn't be used (a banner on any tab).
+    `camera`: the CameraHub, if there is one (whether a camera is connected, its sensor)."""
     names = set(tools)
     if computer_control is None:
         computer_control = settings.computer_control
@@ -102,6 +107,11 @@ def build_status(
             "enabled": bool(settings.robot_token),
             "connected": robot is not None,
             "fw_version": getattr(robot, "fw_version", None) or None,
+        },
+        "camera": {
+            "enabled": bool(settings.camera_token),
+            "connected": camera is not None and bool(camera.connected),
+            "sensor": (camera.sensor or "") if camera is not None and camera.connected else "",
         },
         "dashboard": f"http://{HOST}:{dashboard_port}",
         "expressions_error": expressions_error,
@@ -130,6 +140,7 @@ def create_dashboard(
     expressions: ExpressionStore | None = None,
     look_driver: LookDriver | None = None,
     pose_driver: PoseDriver | None = None,
+    camera: CameraHub | None = None,
 ) -> FastAPI:
     """The dashboard app. Without `apps`, there is no Apps API; without `skills`, no
     Skills API. `skill_runner` is None when uv wasn't found (skills can't be approved);
@@ -145,12 +156,13 @@ def create_dashboard(
     expression library) and `look_driver` (what the eyes show, and the preview), the
     Eyes API answers 503; a closing event socket ends the look driver's preview.
     `pose_driver` (the head's poses) runs the head's preview; without it only the two
-    pose-preview endpoints answer 503, and the view says no robot takes poses."""
+    pose-preview endpoints answer 503, and the view says no robot takes poses. `camera`
+    serves the look tool's kept snapshots to the Live tab (without it, every one is a 404)."""
     app = FastAPI(title="CARL dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{HOST}:{port}", f"localhost:{port}"}
     origins = {f"http://{h}" for h in hosts}
     csp = (
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
         f"connect-src 'self' ws://{HOST}:{port} ws://localhost:{port}; "
         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
     )
@@ -199,6 +211,22 @@ def create_dashboard(
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         return status()
+
+    # --- the camera's snapshots ---
+
+    @app.get("/api/camera/snapshot/{id_}")
+    async def get_snapshot(id_: str, request: Request) -> Response:
+        # A picture of the room, so it needs the page's token like listing the apps does
+        # (a foreign page can't send that header without a preflight we never allow).
+        sent = request.headers.get("x-carl-token", "").encode()
+        if not hmac.compare_digest(sent, token.encode()):
+            return _refused("Only the dashboard page can see the snapshots.")
+        jpeg = None
+        if camera is not None and SNAPSHOT_ID.fullmatch(id_):
+            jpeg = camera.get(int(id_))
+        if jpeg is None:  # never taken, no longer kept, no camera, or not an id
+            return Response(status_code=404)
+        return Response(jpeg, media_type="image/jpeg")
 
     # --- settings ---
 
