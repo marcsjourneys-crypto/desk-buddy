@@ -996,7 +996,6 @@ def test_cancel_welcome_removes_it_and_leaves_timer_alerts_alone():
     orch, parts, _ = rig()
 
     async def scenario():
-        waiting_welcome(orch)
         await orch.handle("down")
         orch.queue_alert(PASTA)
         orch._alerts.append((0.0, OLD_WELCOME, False))

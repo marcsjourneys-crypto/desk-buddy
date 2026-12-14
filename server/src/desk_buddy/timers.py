@@ -68,7 +68,7 @@ class Alert:
     after a short wait, never puts it back after a reset, and never lets it take the
     place of a follow-up window."""
 
-    kind: str  # "timer", "pomodoro" or "welcome"
+    kind: str  # "timer", "pomodoro" or loop.WELCOME_KIND
     text: str
     chime: bool = True
     emotion: str = ALERT_EMOTION

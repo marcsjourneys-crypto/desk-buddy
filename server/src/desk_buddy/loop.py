@@ -214,8 +214,9 @@ class Orchestrator:
         self._last_frame = 0.0  # loop time of the last robot mic frame
         self._follow_ups = 0  # follow-up windows in a row
         self._warned_no_model = False
-        # Timer alerts waiting to play, oldest first, with the clock time each was
-        # queued and whether a reset already put it back once; at most one per kind.
+        # Alerts (timers, the pomodoro, the welcome back) waiting to play, oldest first,
+        # with the clock time each was queued and whether a reset already put it back
+        # once; at most one per kind.
         self._chime = chime
         self._alerts: list[tuple[float, Alert, bool]] = []
         # True while a "reset" drops everything: an alert cut off then is put back.
@@ -625,7 +626,7 @@ class Orchestrator:
             if not asyncio.current_task().cancelling():
                 self._set_state(State.IDLE)
 
-    # --- timer alerts ---
+    # --- alerts ---
 
     def queue_alert(self, alert: Alert) -> None:
         """Play `alert` (a timer or pomodoro ran out, or the welcome back) as soon as
